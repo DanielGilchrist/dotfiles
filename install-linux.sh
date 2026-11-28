@@ -140,6 +140,15 @@ else
   rustup update stable
 fi
 
+rustup component add rust-analyzer
+
+if ! command_exists emmylua_ls; then
+  echo "Installing emmylua_ls..."
+  cargo install --locked emmylua_ls
+else
+  echo "emmylua_ls is already installed."
+fi
+
 if ! command_exists tree-sitter; then
   echo "Installing tree-sitter-cli..."
   cargo install --locked tree-sitter-cli

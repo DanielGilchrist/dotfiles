@@ -133,6 +133,7 @@ install_brew_package btop
 install_brew_package rainfrog
 install_brew_package arduino-cli
 install_brew_package lua-language-server
+install_brew_package emmylua_ls
 install_brew_package jetbrains/utils/kotlin-lsp kotlin-lsp
 install_brew_package difftastic difft
 install_brew_package 1jehuang/mmdr/mmdr mmdr
@@ -170,6 +171,8 @@ else
   echo "rustup is already installed, updating stable toolchain..."
   rustup update stable
 fi
+
+rustup component add rust-analyzer
 
 if ! command_exists tree-sitter; then
   echo "Installing tree-sitter-cli..."
