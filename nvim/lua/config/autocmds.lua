@@ -71,9 +71,6 @@ for _, ac in ipairs(term_acs) do
   end
 end
 
--- Crystal treesitter registration
-vim.treesitter.language.register("crystal", { "cr" })
-
 -- Dashboard command
 vim.api.nvim_create_user_command("Dashboard", function ()
   Snacks.dashboard()

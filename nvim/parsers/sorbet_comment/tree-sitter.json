@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "sorbet_comment",
+      "camelcase": "SorbetComment",
+      "scope": "source.sorbet_comment",
+      "path": ".",
+      "file-types": []
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Sorbet annotations written in Ruby comments"
+  }
+}
