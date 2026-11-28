@@ -20,6 +20,7 @@ return {
           local diff = S.section_diff({ trunc_width = 75 })
           local diagnostics = S.section_diagnostics({ trunc_width = 75 })
           local lsp = S.section_lsp({ trunc_width = 75 })
+          local lsp_activity = require("lsp.activity").status()
           local filename = S.section_filename({ trunc_width = 140 })
           local fileinfo = S.section_fileinfo({ trunc_width = 120 })
           local location = S.section_location({ trunc_width = 75 })
@@ -31,7 +32,7 @@ return {
 
           return S.combine_groups({
             { hl = mode_hl, strings = { mode } },
-            { hl = "MiniStatuslineDevinfo", strings = { git, diff, diagnostics, lsp } },
+            { hl = "MiniStatuslineDevinfo", strings = { git, diff, diagnostics, lsp, lsp_activity } },
             "%<",
             { hl = "MiniStatuslineFilename", strings = { filename } },
             "%=",

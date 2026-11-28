@@ -83,6 +83,8 @@ local function combined_hover()
   end
 end
 
+require("lsp.activity").setup()
+
 vim.diagnostic.config({
   virtual_text = false
 })
