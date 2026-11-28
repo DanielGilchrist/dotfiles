@@ -5,10 +5,10 @@ function cdg --description "Change directory to a specified gem"
     end
 
     set -l gem_name $argv[1]
-    set -l ruby_version (asdf current ruby | awk '{print $2}')
+    set -l ruby_version (mise current ruby 2>/dev/null)
 
     if test -z "$ruby_version"
-        echo "No Ruby version found. Make sure asdf and Ruby plugin are properly installed."
+        echo "No Ruby version found. Make sure mise has Ruby installed."
         return 1
     end
 

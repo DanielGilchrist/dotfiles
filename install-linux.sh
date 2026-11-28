@@ -19,17 +19,6 @@ install_package() {
   fi
 }
 
-install_asdf_plugin() {
-  local plugin="$1"
-  local url="$2"
-  if ! asdf plugin list | grep -q "^$plugin$"; then
-    echo "Installing asdf $plugin plugin..."
-    asdf plugin add "$plugin" "$url"
-  else
-    echo "asdf $plugin plugin already installed."
-  fi
-}
-
 is_dotfiles_repo() {
   if [ -d "$CONFIG_DIR/.git" ]; then
     cd "$CONFIG_DIR"
@@ -78,7 +67,7 @@ install_package neovim nvim
 install_package wl-clipboard wl-copy
 install_package github-cli gh
 gh extension list 2>/dev/null | grep -q dlvhdr/gh-dash || gh extension install dlvhdr/gh-dash
-install_package asdf-vm asdf
+install_package mise
 install_package ttf-jetbrains-mono-nerd
 install_package claude-code claude
 
@@ -113,10 +102,8 @@ fi
 # Uncomment if you want to try anyway:
 # install_package watchman
 
-install_asdf_plugin ruby https://github.com/asdf-vm/asdf-ruby.git
-install_asdf_plugin crystal https://github.com/asdf-community/asdf-crystal.git
-install_asdf_plugin nodejs https://github.com/asdf-vm/asdf-nodejs.git
-install_asdf_plugin golang https://github.com/asdf-community/asdf-golang.git
+echo "Installing mise tools..."
+mise install
 
 # heucristic (Crystal LSP) needs llvm-config to build its semantic helper
 if pacman -Qq llvm >/dev/null 2>&1; then

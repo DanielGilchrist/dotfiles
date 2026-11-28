@@ -1,8 +1,7 @@
 _if_installed /opt/homebrew/bin/brew shellenv | source
 
-if type -q asdf
-    asdf completion fish | source
-    set -gx JAVA_HOME (asdf where java 2>/dev/null)
+if type -q mise
+    set -gx JAVA_HOME (mise where java 2>/dev/null)
 end
 
 alias nproc="sysctl -n hw.logicalcpu"

@@ -32,7 +32,7 @@
     "webfetch": "ask",
     "external_directory": {
       "~/repos/**": "allow",
-      "~/.asdf/installs/**": "allow",
+      "~/.local/share/mise/installs/**": "allow",
       "~/worktrees/**": "allow"
     },
     "bash": {

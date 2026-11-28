@@ -5,7 +5,7 @@ function heucristic_install --description "Clone heucristic if missing, then bui
   end
 
   pushd "$dir"
-  asdf install; and script/install
+  mise install; and script/install
   set -l code $status
   popd
   return $code

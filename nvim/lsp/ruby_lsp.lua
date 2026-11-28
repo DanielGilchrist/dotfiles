@@ -79,7 +79,7 @@ local function open_file(command, _ctx)
 end
 
 return {
-  cmd = lsp_utils.asdf_shim("ruby-lsp"),
+  cmd = lsp_utils.mise_shim("ruby-lsp"),
   filetypes = { "ruby", "eruby" },
   root_markers = { "Gemfile", ".git" },
   workspace_required = true,

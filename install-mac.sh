@@ -30,17 +30,6 @@ install_brew_cask() {
   fi
 }
 
-install_asdf_plugin() {
-  local plugin="$1"
-  local url="$2"
-  if ! asdf plugin list | grep -q "^$plugin$"; then
-    echo "Installing asdf $plugin plugin..."
-    asdf plugin add $plugin $url
-  else
-    echo "asdf $plugin plugin already installed."
-  fi
-}
-
 is_dotfiles_repo() {
   if [ -d "$CONFIG_DIR/.git" ]; then
     cd "$CONFIG_DIR"
@@ -100,7 +89,7 @@ defaults write com.github.wez.wezterm ApplePressAndHoldEnabled -bool false
 install_brew_package neovim nvim
 install_brew_package gh
 gh extension install dlvhdr/gh-dash
-install_brew_package asdf
+install_brew_package mise
 install_brew_cask font-jetbrains-mono-nerd-font
 install_brew_cask nikitabobko/tap/aerospace
 install_brew_cask claude-code claude
@@ -145,10 +134,8 @@ if command_exists mmdr && ! command_exists mmdc; then
   ln -sf "$(command -v mmdr)" "$(brew --prefix)/bin/mmdc"
 fi
 
-install_asdf_plugin ruby https://github.com/asdf-vm/asdf-ruby.git
-install_asdf_plugin crystal https://github.com/asdf-community/asdf-crystal.git
-install_asdf_plugin nodejs https://github.com/asdf-vm/asdf-nodejs.git
-install_asdf_plugin golang https://github.com/asdf-community/asdf-golang.git
+echo "Installing mise tools..."
+mise install
 
 # heucristic needs LLVM to build its macro helper. Homebrew's llvm is keg-only,
 # so llvm-config isn't on PATH and command_exists can't detect it.

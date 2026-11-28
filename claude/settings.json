@@ -119,7 +119,7 @@
   "defaultMode": "acceptEdits",
   "additionalDirectories": [
     "~/repos",
-    "~/.asdf/installs",
+    "~/.local/share/mise/installs",
     "~/worktrees"
   ],
   "mcpServers": {

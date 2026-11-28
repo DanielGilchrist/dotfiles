@@ -12,11 +12,11 @@ function M.disable_format(client)
   capabilities.documentRangeFormattingProvider = false
 end
 
---- Get the path to a command via asdf shims
+--- Get the path to a command via mise shims
 ---@param command string The command name
----@return string[] # Array with the full path to the asdf shim
-function M.asdf_shim(command)
-  return { vim.fs.normalize("~/.asdf/shims/" .. command) }
+---@return string[] # Array with the full path to the mise shim
+function M.mise_shim(command)
+  return { vim.fs.normalize("~/.local/share/mise/shims/" .. command) }
 end
 
 --- Check if a gem is available in the current bundle
