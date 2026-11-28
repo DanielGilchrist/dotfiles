@@ -1,12 +1,40 @@
 local is = require("utils.is")
 local notify = require("utils.notify")
 
+local HOVER_BORDER_ROWS = 2
+
+---@return boolean
+local function hover_fits()
+  local rows_above = vim.fn.winline() - 1
+  local rows_below = vim.fn.winheight(0) - rows_above
+  return math.max(rows_above, rows_below) > HOVER_BORDER_ROWS
+end
+
 local function combined_hover()
-  local clients = vim.lsp.get_clients({ bufnr = 0 })
+  local attached = vim.lsp.get_clients({ bufnr = 0 })
+  if #attached == 0 then
+    notify.warn("No LSP attached")
+    return
+  end
+
+  local starting = vim.tbl_filter(function (client) return not client.initialized end, attached)
+  local clients = vim.tbl_filter(function (client) return client:supports_method("textDocument/hover", 0) end, attached)
+  if #clients == 0 then
+    local names = vim.tbl_map(function (client) return client.name end, starting)
+    notify.warn(#names > 0 and ("LSP still starting: " .. table.concat(names, ", ")) or "No attached LSP supports hover")
+    return
+  end
+
   local results = {}
-  local handle_count = 0
+  local errors = {}
+  local handle_count = #clients
 
   local function open_hover_window()
+    if not hover_fits() then
+      notify.warn("No room for hover in this window")
+      return
+    end
+
     table.sort(results, function (a, b) return #a.contents < #b.contents end)
 
     local lines = {}
@@ -49,36 +77,37 @@ local function combined_hover()
     return value
   end
 
+  local function settle()
+    handle_count = handle_count - 1
+    if handle_count > 0 then return end
+
+    if is.not_empty(results) then
+      open_hover_window()
+    elseif is.not_empty(errors) then
+      notify.error(table.concat(errors, "\n"))
+    else
+      notify.info("No hover information")
+    end
+  end
+
   for _, client in ipairs(clients) do
-    if client:supports_method("textDocument/hover", 0) then
-      handle_count = handle_count + 1
+    local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
 
-      local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
-
-      client:request("textDocument/hover", params, function (err, result)
-        if is.not_empty(err) then
-          notify.error(vim.inspect(err))
-          return
-        end
-
+    local sent = client:request("textDocument/hover", params, function (err, result)
+      if err then
+        table.insert(errors, client.name .. ": " .. err.message)
+      else
         local contents = extract_contents(result)
-
         if contents then
           table.insert(results, { name = client.name, contents = contents })
         end
+      end
+      settle()
+    end)
 
-        handle_count = handle_count - 1
-
-        if handle_count ~= 0 then
-          return
-        end
-
-        if is.empty(results) then
-          return
-        end
-
-        open_hover_window()
-      end)
+    if not sent then
+      table.insert(errors, client.name .. ": request could not be sent")
+      settle()
     end
   end
 end
