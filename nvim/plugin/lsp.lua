@@ -113,12 +113,13 @@ vim.api.nvim_create_autocmd("LspAttach", {
     ---@param lhs  string
     ---@param rhs  string | function
     ---@param desc string
-    local map = function (mode, lhs, rhs, desc)
-      vim.keymap.set(mode, lhs, rhs, { buf = buf, desc = desc })
+    ---@param opts? vim.keymap.set.Opts
+    local map = function (mode, lhs, rhs, desc, opts)
+      vim.keymap.set(mode, lhs, rhs, vim.tbl_extend("force", { buf = buf, desc = desc }, opts or {}))
     end
 
     map("n", "gd", function () Snacks.picker.lsp_definitions() end, "Go to Definition")
-    map("n", "gr", function () Snacks.picker.lsp_references() end, "References")
+    map("n", "gr", function () Snacks.picker.lsp_references() end, "References", { nowait = true })
     map("n", "gI", function () Snacks.picker.lsp_implementations() end, "Go to Implementation")
     map("n", "gy", function () Snacks.picker.lsp_type_definitions() end, "Go to Type Definition")
     map("n", "gD", vim.lsp.buf.declaration, "Go to Declaration")

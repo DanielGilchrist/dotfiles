@@ -1,6 +1,7 @@
 return {
   opts = {
     hidden = true,
+    show_delay = 100,
     sources = {
       files = {
         hidden = true
