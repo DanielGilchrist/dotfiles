@@ -25,7 +25,7 @@ set -gx RAINFROG_CONFIG "$CONFIG_DIR/rainfrog"
 
 set -gx OPENCODE_DISABLE_CLAUDE_CODE true
 
-if type -q mise; and not set -q MISE_SHELL
+if type -q mise
   if status is-interactive
     mise activate fish | source
   else

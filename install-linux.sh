@@ -77,7 +77,6 @@ install_package fzf
 install_package lazygit
 install_package zellij
 install_package jq
-install_package crystalline-bin crystalline
 install_package spotatui-bin spotatui
 install_package imagemagick magick
 install_package ghostscript gs
@@ -103,7 +102,7 @@ fi
 # install_package watchman
 
 echo "Installing mise tools..."
-mise install
+mise install -y
 
 # heucristic (Crystal LSP) needs llvm-config to build its semantic helper
 if pacman -Qq llvm >/dev/null 2>&1; then

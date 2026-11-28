@@ -90,6 +90,8 @@ install_brew_package neovim nvim
 install_brew_package gh
 gh extension install dlvhdr/gh-dash
 install_brew_package mise
+install_brew_package pkgconf pkg-config
+install_brew_package openssl@4 /opt/homebrew/opt/openssl@4/bin/openssl
 install_brew_cask font-jetbrains-mono-nerd-font
 install_brew_cask nikitabobko/tap/aerospace
 install_brew_cask claude-code claude
@@ -100,7 +102,6 @@ install_brew_package fzf
 install_brew_package lazygit
 install_brew_package zellij
 install_brew_package jq
-install_brew_package crystalline
 
 if ! command_exists spotatui; then
   echo "Installing spotatui..."
@@ -135,7 +136,7 @@ if command_exists mmdr && ! command_exists mmdc; then
 fi
 
 echo "Installing mise tools..."
-mise install
+mise install -y
 
 # heucristic needs LLVM to build its macro helper. Homebrew's llvm is keg-only,
 # so llvm-config isn't on PATH and command_exists can't detect it.

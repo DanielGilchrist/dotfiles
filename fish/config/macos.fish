@@ -4,6 +4,8 @@ if type -q mise
     set -gx JAVA_HOME (mise where java 2>/dev/null)
 end
 
+set -gx PKG_CONFIG_PATH /opt/homebrew/opt/openssl@4/lib/pkgconfig
+
 alias nproc="sysctl -n hw.logicalcpu"
 
 set -gx HOMEBREW_NO_AUTO_UPDATE 1
