@@ -2190,14 +2190,7 @@ fn draw_peek(frame: &mut Frame<'_>, m: &Model, terminal: Rect) {
     let (cols, rows) = size.map_or((terminal.width, terminal.height), |s| {
         (s.cols.get(), s.rows.get())
     });
-    let width = cols.saturating_add(2).min(screen.width);
-    let height = rows.saturating_add(2).min(screen.height);
-    let area = Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    );
+    let PeekFrame { area, screen_crops } = PeekFrame::over(screen, (cols, rows));
     frame.render_widget(Clear, area);
     let title = m.snapshot().and_then(|s| s.entry(name)).map_or_else(
         || vec![Span::raw(name.to_string())],
@@ -2227,7 +2220,7 @@ fn draw_peek(frame: &mut Frame<'_>, m: &Model, terminal: Rect) {
         .border_style(accent())
         .title_top(Line::from(title_spans))
         .title_top(Line::from(if fits { keys } else { Vec::new() }).right_aligned());
-    if cropped {
+    if screen_crops {
         block = block.title_bottom(Line::styled(" cropped, showing the bottom ", dim()));
     }
     let inner = block.inner(area);
@@ -2255,6 +2248,33 @@ enum Shown<'a> {
     Live(&'a agent_term::Terminal<Box<dyn agent_term::Emulator>>),
     Watching,
     Attaching,
+}
+
+/// Where the peek float sits: centred, and no taller than
+/// three quarters of the screen so it reads as floating over the
+/// TUI. A taller terminal is cropped to its bottom rows, where the prompt is.
+struct PeekFrame {
+    area: Rect,
+    screen_crops: bool,
+}
+
+impl PeekFrame {
+    fn over(screen: Rect, (cols, rows): (u16, u16)) -> Self {
+        let max_height = screen.height - screen.height / 4;
+        let wanted_width = cols.saturating_add(2);
+        let wanted_height = rows.saturating_add(2);
+        let width = wanted_width.min(screen.width);
+        let height = wanted_height.min(max_height);
+        Self {
+            area: Rect::new(
+                screen.x + (screen.width - width) / 2,
+                screen.y + (screen.height - height) / 2,
+                width,
+                height,
+            ),
+            screen_crops: wanted_width > screen.width || wanted_height > screen.height,
+        }
+    }
 }
 
 fn shown<'a>(m: &'a Model, peek: &'a Peek) -> Shown<'a> {
@@ -2467,6 +2487,22 @@ mod tests {
         let before = shown(&form);
         form.task.push(' ');
         assert_eq!(shown(&form).len(), before.len() + 1);
+    }
+
+    #[test]
+    fn the_peek_is_at_most_three_quarters_of_the_screen_tall_and_only_says_cropped_when_the_screen_crops()
+     {
+        use super::*;
+        let screen = Rect::new(0, 0, 200, 60);
+        let tall = PeekFrame::over(screen, (150, 57));
+        assert_eq!(tall.area, Rect::new(24, 7, 152, 45));
+        assert!(!tall.screen_crops);
+        let short = PeekFrame::over(screen, (80, 20));
+        assert_eq!(short.area, Rect::new(59, 19, 82, 22));
+        assert!(!short.screen_crops);
+        let huge = PeekFrame::over(screen, (220, 70));
+        assert_eq!(huge.area, Rect::new(0, 7, 200, 45));
+        assert!(huge.screen_crops);
     }
 
     #[test]
