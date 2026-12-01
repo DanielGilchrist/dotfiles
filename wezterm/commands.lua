@@ -78,6 +78,21 @@ local function find_any(text, patterns)
   return false
 end
 
+---@param text     string
+---@param patterns string[]
+---@return integer
+local function count_matches(text, patterns)
+  local count = 0
+
+  for _, pattern in ipairs(patterns) do
+    for _ in string.gmatch(text, pattern) do
+      count = count + 1
+    end
+  end
+
+  return count
+end
+
 ---@param pane Pane
 ---@param ...  string
 ---@return boolean
@@ -116,7 +131,8 @@ local retry_delay_ms = 2000
 
 --- Run <command> and poll until a success or failure pattern shows up in
 --- output produced *after* the command was sent (older scrollback — e.g. a
---- previous failed attempt — is ignored via the byte offset). On failure the
+--- previous failed attempt — is ignored by counting matches present before
+--- the command was sent). On failure the
 --- command is re-run until it succeeds or max_tries (default 1) is exhausted.
 --- Returns true on success, false once every try has failed.
 ---@param pane             Pane
@@ -133,17 +149,19 @@ local function run_command_and_wait(pane, command, success_patterns, failure_pat
       wezterm.sleep_ms(retry_delay_ms)
     end
 
-    local offset = #pane_text(pane)
+    local initial_text = pane_text(pane)
+    local initial_successes = count_matches(initial_text, success_patterns)
+    local initial_failures = count_matches(initial_text, failure_patterns)
     run_command(pane, command)
 
     while true do
-      local text = pane_text(pane):sub(offset + 1)
+      local text = pane_text(pane)
 
-      if find_any(text, success_patterns) then
+      if count_matches(text, success_patterns) > initial_successes then
         return true
       end
 
-      if find_any(text, failure_patterns) then
+      if count_matches(text, failure_patterns) > initial_failures then
         break
       end
 
@@ -310,9 +328,9 @@ local function spawn_dev_tab(original_window, region, cd_command)
 
   wait_for_text_for(tunnel_pane, "Welcome to fish")
 
-  if region == regions.APAC or region == regions.EU then
-    run_command(tunnel_pane, commands.Start)
-    wait_for_text_for(tunnel_pane, "Your dev box", "is ready to be used")
+  if not run_command_and_wait(tunnel_pane, commands.Start, { "is ready to be used" }, { "is not running", "An error occurred" }, 10) then
+    notify(gui_window, "OpenWorkTabs", "Error! bin/dev start couldn't start the dev box.")
+    return
   end
 
   run_command(tunnel_pane, commands.Tunnel)
