@@ -462,17 +462,23 @@ impl Client {
         if bytes.is_empty() {
             return;
         }
-        match self.posture {
-            Posture::Owning => {
-                for chunk in Payload::split(bytes) {
-                    self.uplink.typing(&Command::Input(chunk));
-                }
-            }
-            Posture::Demoted => {
+        match (self.posture, self.role) {
+            (Posture::Owning, _) => self.input(bytes),
+            (Posture::Demoted, _) => {
                 self.send(&Command::Claim(self.size));
                 self.posture = Posture::Owning;
             }
-            Posture::Waiting | Posture::Displaced | Posture::Watching => {}
+            (Posture::Waiting | Posture::Displaced, Role::Preview { .. }) => {
+                self.send(&Command::Claim(self.size));
+                self.input(bytes);
+            }
+            (Posture::Waiting | Posture::Displaced | Posture::Watching, _) => {}
+        }
+    }
+
+    fn input(&self, bytes: &[u8]) {
+        for chunk in Payload::split(bytes) {
+            self.uplink.typing(&Command::Input(chunk));
         }
     }
 
@@ -495,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_window_that_was_demoted_claims_on_a_key() {
+    fn a_watching_window_or_preview_waits_and_only_a_demoted_window_is_demoted() {
         let polite = Posture::at_welcome(window(Take::Politely), Standing::Watcher);
         assert_eq!(polite, Posture::Waiting);
         assert_eq!(Posture::demoted(window(Take::Over)), Posture::Demoted);

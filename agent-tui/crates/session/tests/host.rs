@@ -150,6 +150,33 @@ fn a_window_taking_over_demotes_the_owner_who_claims_back_with_a_keypress_equiva
 }
 
 #[test]
+fn a_preview_claiming_from_a_preview_is_promoted_and_redrawn() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host("previewrepaint", "echo READY; while :; do sleep 0.05; done");
+    let mut first = open(&host, preview(20, 60));
+    assert_eq!(first.welcome.standing, Standing::Owner);
+    let mut second = open(&host, preview(20, 60));
+    assert_eq!(second.welcome.standing, Standing::Watcher);
+    assert!(second.wait_screen(WAIT, |text| text.contains("READY")));
+    let before = second.output_bytes;
+    second.send(&Command::Claim(size(20, 60)));
+    assert_eq!(second.next_event(WAIT), Some(HostFrame::Promoted));
+    assert!(
+        eventually(WAIT, || {
+            let _ = second.next_event(Duration::from_millis(20));
+            second.output_bytes > before
+        }),
+        "the claimant is sent the screen again though the program printed nothing"
+    );
+    let Some(HostFrame::Demoted { by }) =
+        first.wait_event(WAIT, |frame| matches!(frame, HostFrame::Demoted { .. }))
+    else {
+        panic!("the preview that owned should be told");
+    };
+    assert_eq!(by.client, second.welcome.you);
+}
+
+#[test]
 fn a_preview_cannot_claim_from_a_window() {
     let sandbox = Sandbox::new();
     let host = sandbox.host("previewclaim", SLEEPS);

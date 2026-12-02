@@ -373,6 +373,53 @@ fn a_demoted_window_claims_ownership_with_its_first_key_and_that_key_is_not_type
 }
 
 #[test]
+fn a_preview_beside_another_preview_claims_with_its_first_key_and_that_key_is_typed() {
+    let sandbox = Sandbox::new();
+    let host = echoing(&sandbox, "previews");
+    let preview = Role::Preview {
+        size: size(24, 80),
+        colours: None,
+    };
+    let mut first = Conn::open(&host.socket, preview).expect("owns");
+    assert_eq!(first.welcome.standing, Standing::Owner);
+    let mut second = Running::start(&host.socket, preview, ctrl_backslash());
+    assert!(second.shows("READY"));
+    second.type_bytes(b"typed");
+    assert!(second.shows("typed"));
+    assert!(matches!(
+        first.wait_event(WAIT, |frame| matches!(frame, HostFrame::Demoted { .. })),
+        Some(HostFrame::Demoted { .. })
+    ));
+    second.type_bytes(CTRL_BACKSLASH);
+    second.end().0.expect("attached");
+}
+
+#[test]
+fn a_preview_cannot_type_into_a_session_a_window_owns() {
+    let sandbox = Sandbox::new();
+    let host = echoing(&sandbox, "previewwindow");
+    let mut window = Conn::open(&host.socket, owner()).expect("owns");
+    assert!(window.wait_screen(WAIT, |text| text.contains("READY")));
+    let mut preview = Running::start(
+        &host.socket,
+        Role::Preview {
+            size: size(24, 80),
+            colours: None,
+        },
+        ctrl_backslash(),
+    );
+    assert!(preview.shows("READY"));
+    preview.type_bytes(b"ignored");
+    window.send(&Command::Input(
+        Payload::new(b"seen".to_vec()).expect("fits"),
+    ));
+    assert!(preview.shows("seen"));
+    assert!(!preview.screen.text().contains("ignored"));
+    preview.type_bytes(CTRL_BACKSLASH);
+    preview.end().0.expect("attached");
+}
+
+#[test]
 fn a_read_only_client_types_nothing_and_cannot_claim() {
     let sandbox = Sandbox::new();
     let host = echoing(&sandbox, "readonly");

@@ -395,7 +395,7 @@ impl Core {
                 OwnerCall::Shared(call) => self.shared_call(client, call, held, now),
             },
             Ok(Admitted::Watcher(call)) => match call {
-                WatcherCall::Claim(size) => self.claim(client, size),
+                WatcherCall::Claim(size) => self.claim(client, size, now),
                 WatcherCall::Shared(call) => self.shared_call(client, call, held, now),
             },
             Ok(Admitted::Control(call)) => match call {
@@ -473,11 +473,12 @@ impl Core {
         }
     }
 
-    fn claim(&mut self, client: ClientRef, size: TermSize) {
+    fn claim(&mut self, client: ClientRef, size: TermSize, now: Instant) {
         match self.seating.claim(client, size) {
             Ok(change) => {
                 self.tell(client, &HostFrame::Promoted);
                 self.apply(change);
+                self.repaint(client, now);
             }
             Err(_) => self.tell(
                 client,
@@ -485,6 +486,26 @@ impl Core {
                     command: agent_host::CommandKind::Claim,
                 },
             ),
+        }
+    }
+
+    /// Redraws the screen on a client that just took ownership: a displaced
+    /// preview drew nothing while it watched, and the program repaints only
+    /// when the size changes.
+    fn repaint(&mut self, client: ClientRef, now: Instant) {
+        let replay = self.egress.clean(&self.screen.replay(), Recipient::Owner);
+        self.note_refusals(replay.refused, now);
+        let Some(attached) = self.seating.attached(client) else {
+            return;
+        };
+        let mut delivery = attached.outbox.send(&HostFrame::Resync);
+        if delivery == Delivery::Queued {
+            delivery = attached
+                .outbox
+                .deliver_replay(&output_frames(&replay.bytes));
+        }
+        if delivery != Delivery::Queued {
+            self.drop_failed(client, delivery);
         }
     }
 
