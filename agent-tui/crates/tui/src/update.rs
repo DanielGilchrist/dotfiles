@@ -40,6 +40,7 @@ use crate::worker::{
     ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError,
 };
 
+mod marks;
 mod restart;
 
 /// How long the pane shows a finished agent, terminal focused, before it
@@ -483,6 +484,7 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
         Overlay::Comment(CommentDraft { text: typed, .. }) => {
             typed.insert_str(&pasted_text(text));
         }
+        Overlay::Broadcast(_) => marks::paste(m, &pasted_text(text)),
         Overlay::None => {
             if let Some(forwarded) = forward_paste(m, text) {
                 return forwarded;
@@ -494,7 +496,8 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
         | Overlay::Confirm(_)
         | Overlay::Help(_)
         | Overlay::Actions(_)
-        | Overlay::Planning { .. } => {
+        | Overlay::Planning { .. }
+        | Overlay::Gathering(_) => {
             m.info("paste not taken: Esc closes this first");
         }
     }
@@ -582,6 +585,9 @@ fn on_removal_planned(
     ticket: Ticket,
     result: Result<RemovalPlan, Cause>,
 ) -> Vec<Effect> {
+    if marks::awaits_removal(m, ticket) {
+        return marks::on_removal_planned(m, ticket, result);
+    }
     if !waiting_on(m, ticket, |p| matches!(p, Planning::Removal(_))) {
         return Vec::new();
     }
@@ -1552,6 +1558,8 @@ fn forget_gone(m: &mut Model) {
     for (name, tracked) in &mut m.agents {
         if known.contains(name) {
             tracked.listed();
+        } else {
+            tracked.mark = crate::marks::Mark::Unmarked;
         }
     }
     let gone: Vec<SessionName> = m
@@ -2594,6 +2602,14 @@ fn agents_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             .selected_entry()
             .map(|e| e.name().clone())
             .map(|name| select(m, &name)),
+        KeyCode::Char('V') => {
+            marks::toggle(m);
+            Some(Vec::new())
+        }
+        KeyCode::Esc => {
+            marks::clear(m);
+            Some(Vec::new())
+        }
         _ => None,
     }
 }
@@ -2719,7 +2735,8 @@ pub(crate) fn nav_or_peek_command(m: &mut Model, key: &KeyEvent) -> Option<Vec<E
 /// What `key` does in NAV, or `None` when nothing is bound to it here.
 fn nav_command(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
     let selected = m.selected_entry().cloned();
-    on_panel_key(m, key.code)
+    marks::bulk_key(m, key)
+        .or_else(|| on_panel_key(m, key.code))
         .or_else(|| scroll_key(m, key))
         .or_else(|| view_key(m, key))
         .or_else(|| overlay_key(m, key, selected.as_ref()))
@@ -3248,13 +3265,22 @@ fn typeable(m: &Model, name: &SessionName) -> Result<(), String> {
 }
 
 fn unreachable_says(name: &SessionName, why: Unreachable) -> String {
+    let state = unreachable_state(name, why);
     match why {
-        Unreachable::NotRunning => format!("{name} isn't running · ⏎ starts it"),
+        Unreachable::NotRunning => format!("{state} · ⏎ starts it"),
+        Unreachable::Own | Unreachable::Restarting => state,
+        Unreachable::Unreported => {
+            format!("{state}, so a menu open in it can't be known · ⏎ enters")
+        }
+    }
+}
+
+fn unreachable_state(name: &SessionName, why: Unreachable) -> String {
+    match why {
+        Unreachable::NotRunning => format!("{name} isn't running"),
         Unreachable::Own => format!("{name} is where this TUI runs"),
         Unreachable::Restarting => format!("{name} is restarting"),
-        Unreachable::Unreported => format!(
-            "{name} hasn't reported through hooks, so a menu open in it can't be known · ⏎ enters"
-        ),
+        Unreachable::Unreported => format!("{name} hasn't reported through hooks"),
     }
 }
 
@@ -3265,6 +3291,9 @@ fn refusal(name: &SessionName, hold: Hold) -> String {
 /// The worker typed the message sent under `ticket`, or didn't. What was
 /// written stays with the agent to be edited, and nothing opens on its own.
 fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), SendError>) {
+    if m.broadcast.awaits(to, ticket) {
+        return marks::on_sent(m, to, ticket, result);
+    }
     let Some(tracked) = m.agents.get_mut(to) else {
         return;
     };
@@ -3489,6 +3518,13 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
             on_new_key(m, &key)
         }
         Overlay::Talk(to) => on_talk_key(m, to, &key),
+        Overlay::Broadcast(to) => marks::on_broadcast_key(m, to, &key),
+        Overlay::Gathering(gathering) => {
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'q')) {
+                m.overlay = Overlay::Gathering(gathering);
+            }
+            Vec::new()
+        }
         Overlay::Comment(draft) => on_comment_key(m, draft, &key),
         Overlay::Switcher(query) => on_switcher_key(m, query, &key),
         Overlay::Picker(query) => on_picker_key(m, query, &key),
@@ -3911,6 +3947,12 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
         (confirm @ (Confirm::Restart(_) | Confirm::Restarts(_)), code) => {
             restart::on_restart_key(m, confirm, code)
         }
+        (
+            confirm @ (Confirm::MarkedKills(_)
+            | Confirm::MarkedRemovals(_)
+            | Confirm::MarkedRestarts(_)),
+            code,
+        ) => marks::on_confirm_key(m, confirm, code),
         (Confirm::Remove(proposal), KeyCode::Char(key)) => match proposal.answer(key) {
             Ok(Answer::Remove(approved)) => remove(m, approved),
             Ok(Answer::KillOnly(running)) => {
@@ -10091,6 +10133,7 @@ mod tests {
     mod elsewhere;
     mod entering;
     mod focus_chords;
+    mod marks;
     mod nav_key;
     mod nav_toggle;
     mod paste;

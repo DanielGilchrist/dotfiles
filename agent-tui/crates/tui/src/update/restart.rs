@@ -58,6 +58,9 @@ pub(super) fn on_restart_planned(
     ticket: Ticket,
     result: Result<RestartApproval, Cause>,
 ) -> Vec<Effect> {
+    if super::marks::awaits_restart(m, ticket) {
+        return super::marks::on_restart_planned(m, ticket, result);
+    }
     if !waiting_on(m, ticket, |p| matches!(p, Planning::Restart(_))) {
         return Vec::new();
     }
@@ -141,7 +144,7 @@ pub(super) fn on_restart_key(
 /// Hands approved restarts to the restart thread. Cards read restarting from
 /// now until each answers. An agent already restarting isn't handed over
 /// twice.
-fn begin(m: &mut Model, mut restarts: Vec<Restart>) -> Vec<Effect> {
+pub(super) fn begin(m: &mut Model, mut restarts: Vec<Restart>) -> Vec<Effect> {
     restarts.retain(|go| !m.restarting(&go.name()));
     if restarts.is_empty() {
         return Vec::new();

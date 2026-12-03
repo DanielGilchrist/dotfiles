@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
-use agent_core::model::{Entry, EntryKind, Head};
+use agent_core::model::{Entry, EntryKind, Head, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
 use agent_core::ops::Deletes;
 use ratatui::backend::Backend;
@@ -24,12 +24,13 @@ use agent_term::{CommandsShown, Remainder, truncate_end};
 
 use crate::cause::Cause;
 use crate::keymap::{self, Situation, Spelling};
+use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
     AgentStatus, Areas, Blocked, Confirm, Derived, Drawn, Enter, Field, FleetAsk, Focus, FormKind,
     HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
-    Overlay, Pane, Peek, Phase, Planning, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk,
-    Row, Screen, StatusKind, Submission, Unsent, View, Waiting, Watch, WatchView, Windows,
-    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
+    Overlay, Pane, Peek, Phase, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk, Row, Screen,
+    StatusKind, Submission, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
+    elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
 use crate::track::Compose;
@@ -397,7 +398,18 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
                 draft.rev.as_ref(),
             );
         }
-        Overlay::Planning { planning, .. } => draw_planning(frame, m.clock.wall, planning),
+        Overlay::Planning { planning, .. } => {
+            draw_checking(frame, m.clock.wall, &planning.title(), planning.checking());
+        }
+        Overlay::Gathering(gathering) => {
+            draw_checking(
+                frame,
+                m.clock.wall,
+                &gathering.title(),
+                gathering.checking(),
+            );
+        }
+        Overlay::Broadcast(to) => draw_broadcast(frame, m, to),
     }
     drawn
 }
@@ -702,6 +714,18 @@ fn status_counts(m: &Model, focus: &Focus<'_>, nav: &str) -> Vec<Span<'static>> 
         };
         counts.splice(0..0, [Span::raw(key), Span::raw(" ")]);
     }
+    if let Some(marks) = m.marks() {
+        counts.splice(
+            0..0,
+            [
+                Span::styled(format!("{} marked", marks.count()), accent()),
+                Span::raw("  "),
+            ],
+        );
+        if counts.len() == 2 {
+            counts.pop();
+        }
+    }
     let comments = m.drafted();
     if comments > 0 {
         let lead = [
@@ -753,14 +777,18 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             ranked("⌃R", "use suggestion", 1),
         ]);
     } else if let Focus::Overlay(
-        Overlay::Switcher(_) | Overlay::Picker(_) | Overlay::Talk(_) | Overlay::Comment(_),
+        Overlay::Switcher(_)
+        | Overlay::Picker(_)
+        | Overlay::Talk(_)
+        | Overlay::Broadcast(_)
+        | Overlay::Comment(_),
     ) = focus
     {
         // The overlay's border carries its keys, so the footer doesn't
         // compete with it.
         hints.push(ranked("?", "keys", 9));
     } else {
-        hints.extend(table.iter().map(|h| ranked(&h.keys, h.label, h.rank)));
+        hints.extend(table.iter().map(|h| ranked(&h.keys, &h.label, h.rank)));
     }
 
     hints.sort_by_key(|hint| hint.spans[0].content == "?");
@@ -1591,6 +1619,9 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
         ),
         Confirm::Restart(ask) => restart_card(ask, now),
         Confirm::Restarts(ask) => restarts_card(ask, now),
+        Confirm::MarkedKills(bulk) => marked_kills_card(bulk),
+        Confirm::MarkedRemovals(bulk) => marked_removals_card(bulk),
+        Confirm::MarkedRestarts(bulk) => marked_restarts_card(bulk, now),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
             let mut body = vec![match plan.deletes() {
@@ -1830,6 +1861,116 @@ fn restarts_card(ask: &FleetAsk, now: SystemTime) -> Card {
     (fleet.title(), body, keys, warning())
 }
 
+/// The most marked agents a bulk confirmation lists one by one.
+const MARKED_LISTED: usize = 8;
+
+/// One row or more per agent a bulk confirmation goes ahead with, up to
+/// [`MARKED_LISTED`] agents, then a row per agent it leaves alone, after
+/// `lead` so its name lines up with the others'.
+fn marked_rows<T>(
+    bulk: &Bulk<T>,
+    lead: &str,
+    rows: impl Fn(&T) -> Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = bulk.go.iter().take(MARKED_LISTED).flat_map(rows).collect();
+    let more = bulk.go.count().get().saturating_sub(MARKED_LISTED);
+    if more > 0 {
+        lines.push(Line::styled(format!("+{more} more"), dim()));
+    }
+    lines.extend(bulk.skipped.iter().map(|skipped| {
+        Line::styled(
+            format!("{lead}{}  skipped · {}", skipped.name, skipped.why),
+            dim(),
+        )
+    }));
+    lines
+}
+
+fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
+    let n = bulk.go.count();
+    let mut body = marked_rows(bulk, "", |running| {
+        vec![Line::raw(running.name().to_string())]
+    });
+    body.push(Line::styled(
+        "Stops the sessions. Checkouts and branches stay.",
+        dim(),
+    ));
+    let keys = [
+        go_ahead("y/⏎", &format!("kill {n}")),
+        hints(&[("n/Esc", "cancel")]),
+    ]
+    .concat();
+    (format!("Kill {n} marked"), body, keys, warning())
+}
+
+fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
+    let n = bulk.go.count();
+    let danger = error().add_modifier(Modifier::BOLD);
+    let mut body = marked_rows(bulk, "", |proposal| {
+        let plan = proposal.plan();
+        let deletes = match plan.deletes() {
+            Deletes::Agent {
+                branch: Some(branch),
+                ..
+            } => format!("worktree and {branch}"),
+            Deletes::Agent { branch: None, .. } => "worktree".to_string(),
+            Deletes::Session => "session only".to_string(),
+        };
+        let mut rows = vec![Line::from(vec![
+            Span::raw(plan.name().to_string()),
+            Span::styled(format!("  {deletes}"), dim()),
+        ])];
+        rows.extend(
+            plan.hazards()
+                .iter()
+                .map(|h| Line::styled(format!("  {h}"), danger)),
+        );
+        rows
+    });
+    body.push(Line::styled(
+        "Deletes each session, worktree and branch.",
+        dim(),
+    ));
+    let (key, label, border) = if bulk.loses_work() {
+        ("Y", format!("discard and remove {n}"), error())
+    } else {
+        ("y", format!("remove {n}"), warning())
+    };
+    let keys = [go_ahead(key, &label), hints(&[("n/Esc", "cancel")])].concat();
+    (format!("Remove {n} marked"), body, keys, border)
+}
+
+fn marked_restarts_card(bulk: &Bulk<RestartAsk>, now: SystemTime) -> Card {
+    let n = bulk.go.count();
+    let mut body = marked_rows(bulk, "  ", |ask| {
+        let plan = ask.plan();
+        let mut spans = match ask.stops() {
+            Some(stops) => vec![
+                interrupt_glyph(stops, now),
+                Span::raw(format!(" {}  {}", plan.name(), stops.label())),
+            ],
+            None => vec![
+                Span::raw(format!("  {}", plan.name())),
+                Span::styled("  idle", dim()),
+            ],
+        };
+        if let Some(windows) = &ask.windows {
+            spans.push(Span::styled(
+                format!("  {} · its window disconnects", elsewhere_note(windows)),
+                warning(),
+            ));
+        }
+        vec![Line::from(spans)]
+    });
+    body.push(Line::styled("Conversations resume.", dim()));
+    let keys = [
+        go_ahead("y/⏎", &format!("restart {n}")),
+        hints(&[("n/Esc", "cancel")]),
+    ]
+    .concat();
+    (format!("Restart {n} marked?"), body, keys, warning())
+}
+
 fn unsent_words(unsent: Unsent) -> String {
     let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut parts = Vec::new();
@@ -1884,15 +2025,15 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
     frame.render_widget(paragraph.block(overlay_block(&title, keys, border)), area);
 }
 
-fn draw_planning(frame: &mut Frame<'_>, now: SystemTime, planning: &Planning) {
+fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &str, checking: &str) {
     let line = Line::from(vec![
         Span::raw(" "),
-        Span::styled(format!("{} {}", spinner(now), planning.checking()), dim()),
+        Span::styled(format!("{} {checking}", spinner(now)), dim()),
     ]);
     let width = u16::try_from(line.width() + 6).unwrap_or(u16::MAX);
     let area = centred(frame, width.max(30), 3);
     clear_around(frame, area);
-    let block = overlay_block(&planning.title(), hints(&[("Esc", "cancel")]), warning());
+    let block = overlay_block(title, hints(&[("Esc", "cancel")]), warning());
     frame.render_widget(Paragraph::new(line).block(block), area);
 }
 
@@ -2002,6 +2143,41 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
         |w| input_rows_of(text, &w, usize::from(input.height), sending),
     );
     frame.render_widget(Paragraph::new(rows), input);
+}
+
+/// `Send to 3 · a, b, c`, the names cut to `room` columns.
+fn broadcast_title(to: &Marks, room: usize) -> String {
+    let names: Vec<String> = to.iter().map(ToString::to_string).collect();
+    truncate_end(
+        &format!("Send to {} · {}", to.count(), names.join(", ")),
+        room,
+    )
+}
+
+fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
+    let empty = Message::default();
+    let text = match &m.broadcast {
+        Broadcast::Editing(text) => text,
+        Broadcast::Idle | Broadcast::Sending(_) => &empty,
+    };
+    let room = talk_room(frame.area());
+    let wrapped = room.map(|r| Wrapped::of(text.as_str(), r.columns));
+    let input_rows = room
+        .zip(wrapped.as_ref())
+        .map_or(1, |(r, w)| w.rows().len().clamp(1, r.rows.get()));
+    let height = u16::try_from(2 + input_rows).unwrap_or(u16::MAX);
+    let area = centred(frame, TALK_WIDTH, height);
+    clear_around(frame, area);
+    let title = broadcast_title(to, usize::from(area.width).saturating_sub(6));
+    let keys = hints(&[("⏎", "send"), ("alt-⏎", "newline"), ("Esc", "close")]);
+    let block = overlay_block(&title, keys, dim());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = wrapped.map_or_else(
+        || vec![Line::from(Span::styled(" › ", accent()))],
+        |w| input_rows_of(text, &w, usize::from(inner.height), false),
+    );
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
 /// The rows of the message from the viewport's top, which `height` rows

@@ -862,12 +862,12 @@ fn the_footer_says_move_here_on_the_banner_row_and_enter_otherwise() {
         crate::keymap::footer(&Situation::of(m), &crate::keymap::Spelling::default())
             .into_iter()
             .find(|h| h.keys == "⏎")
-            .map(|h| h.label)
+            .map(|h| h.label.into_owned())
     };
     let mut m = held_elsewhere_model();
-    assert_eq!(enter(&m), Some("move here"));
+    assert_eq!(enter(&m).as_deref(), Some("move here"));
     m.pane = Pane::Empty;
-    assert_eq!(enter(&m), Some("enter"));
+    assert_eq!(enter(&m).as_deref(), Some("enter"));
 }
 
 #[test]

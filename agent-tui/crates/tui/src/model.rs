@@ -30,6 +30,7 @@ use crate::cause::Cause;
 use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
+use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::touched::{self, Roots, TouchedFile};
@@ -1461,6 +1462,9 @@ pub enum Confirm {
     Remove(Proposal),
     Restart(Box<RestartAsk>),
     Restarts(Box<FleetAsk>),
+    MarkedKills(Bulk<Running>),
+    MarkedRemovals(Box<Bulk<Proposal>>),
+    MarkedRestarts(Box<Bulk<RestartAsk>>),
 }
 
 /// A restart that needs the user's word, because it would interrupt the
@@ -1664,6 +1668,15 @@ impl Proposal {
         }
     }
 
+    /// Goes ahead, discarding what a hazardous removal would lose, as its
+    /// primary key does once the user has seen the hazards.
+    pub fn go(self) -> Approved {
+        match self {
+            Self::Clean(approved) => approved,
+            Self::Hazardous(hazardous) => hazardous.force(),
+        }
+    }
+
     /// The keys on offer, in display order. [`Proposal::answer`] accepts
     /// exactly these.
     pub fn offers(&self) -> Vec<Offer> {
@@ -1684,10 +1697,7 @@ impl Proposal {
     /// What `key` does, or the proposal back if it isn't on offer.
     pub fn answer(self, key: char) -> Result<Answer, Self> {
         if key == self.primary().0 {
-            return Ok(Answer::Remove(match self {
-                Self::Clean(approved) => approved,
-                Self::Hazardous(hazardous) => hazardous.force(),
-            }));
+            return Ok(Answer::Remove(self.go()));
         }
         match (key, self.plan().running().cloned()) {
             (KILL_ONLY, Some(running)) => Ok(Answer::KillOnly(running)),
@@ -1748,6 +1758,11 @@ pub enum Overlay {
     Actions(SessionName),
     /// The box for the message in the agent's `Compose`.
     Talk(SessionName),
+    /// The box for the message in `Model::broadcast`, to these agents.
+    Broadcast(Marks),
+    /// Working out what a bulk confirmation will say. It replaces this
+    /// when the last answer arrives.
+    Gathering(Box<Gathering>),
     /// A comment being typed on lines of a diff, for an agent's draft review.
     Comment(CommentDraft),
     /// Working out what the confirmation will say. It replaces this when
@@ -2189,6 +2204,7 @@ pub struct Model {
     /// What the main view [0] reads when it isn't the terminal.
     pub docs: Documents,
     pub screen: Screen,
+    pub broadcast: Broadcast,
 }
 
 impl Model {
@@ -2253,6 +2269,7 @@ impl Model {
             peek: None,
             docs: Documents::default(),
             screen: Screen::Split,
+            broadcast: Broadcast::Idle,
         }
     }
 
@@ -2809,6 +2826,30 @@ impl Model {
         self.agents.get(name).map_or(&[], |t| t.draft.as_slice())
     }
 
+    /// The marked agents the snapshot lists, in its order.
+    pub fn marks(&self) -> Option<Marks> {
+        let snapshot = self.snapshot()?;
+        Marks::of(
+            snapshot
+                .entries()
+                .map(|(_, entry)| entry.name())
+                .filter(|name| self.mark(name) == Mark::Marked)
+                .cloned(),
+        )
+    }
+
+    pub fn mark(&self, name: &SessionName) -> Mark {
+        self.tracked(name).map_or(Mark::Unmarked, |t| t.mark)
+    }
+
+    pub fn unmark<'a>(&mut self, names: impl IntoIterator<Item = &'a SessionName>) {
+        for name in names {
+            if let Some(tracked) = self.agents.get_mut(name) {
+                tracked.mark = Mark::Unmarked;
+            }
+        }
+    }
+
     /// How many comments are drafted across every agent.
     pub fn drafted(&self) -> usize {
         self.agents.values().map(|t| t.draft.len()).sum()
@@ -2823,7 +2864,8 @@ impl Model {
                 .values()
                 .filter_map(|t| t.compose.as_ref())
                 .filter(|c| c.holds_work())
-                .count(),
+                .count()
+                + usize::from(self.broadcast.holds_work()),
             restarts: self.restarts.as_ref().map_or(0, Batch::queued),
         }
     }

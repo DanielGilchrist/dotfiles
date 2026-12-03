@@ -124,6 +124,7 @@ pub struct Tracked {
     pub probed: Option<Probed>,
     /// Its changed files when that activity began.
     pub baseline: Baseline,
+    pub mark: crate::marks::Mark,
 }
 
 /// What reading an agent's worktree found, and when in its reports it was

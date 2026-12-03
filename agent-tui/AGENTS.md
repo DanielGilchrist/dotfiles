@@ -81,6 +81,7 @@ workers ──────┴─▶ Msg ──▶ update(&mut Model) ──▶ V
 - `keymap`: `BINDINGS`, the one table of NAV and peek keys, and `Situation`, what the labels depend on.
 - `palette`: the `[theme]` resolved against the terminal into a `Palette`.
 - `document`, `log`, `review`, `tree`, `touched`, `track`: what [0] reads, a log's entries and cursor, diff lines and drafted comments, [3]'s rows, the files an activity touched, and `Tracked`, everything kept per agent.
+- `marks`: an agent's `Mark` lives in its `Tracked`, so it goes with the agent, and `forget_gone` clears it once the snapshot stops listing it. `Model::marks` is the non-empty `Marks` (`Several<SessionName>`) in snapshot order, and every bulk action takes one. `Broadcast` is the bulk send (`Editing`, or `Sending` waiting on a ticket per agent until each answers), `Gathering` collects a plan per agent for `r` and `D` before the one `Bulk` confirmation (`Confirm::MarkedKills`, `MarkedRemovals`, `MarkedRestarts`). `update::marks::bulk_key` takes `s`, `r`, `d` and `D` while anything is marked, before the panels' keys.
 - `fixtures` (tests only): models built the way discovery builds them.
 
 ### Invariants

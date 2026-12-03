@@ -4,6 +4,7 @@ mod hint;
 mod keymap;
 mod keyspec;
 mod log;
+mod marks;
 mod model;
 mod output;
 mod palette;

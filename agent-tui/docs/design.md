@@ -53,6 +53,7 @@ Distilled from two research briefs (interaction, visual) on lazygit, helix, k9s,
 | open in another window (a terminal tab, an editor, SSH, tmux), on any card, not only the selected one | `⇄` in the right column | DIM |
 | open in another window while the TUI types into it | `⇄` in the right column | Yellow |
 | a file another agent changed too | `∩` before its counts in [3] | Yellow |
+| marked for a bulk action (`V`) | `+` last in the right column | Cyan BOLD |
 
 `⌁` is a single cell in WezTerm's font chain (`wezterm ls-fonts --text '⌁'` resolves it through the system fallback, Menlo, at the same advance as JetBrainsMono NF), so it needs no Nerd Font glyph. A background command is something the agent started and isn't waiting on, often a server or a watcher that never ends, so commands annotate a state and never make one: a finished activity stays `✓ done` while its commands run, and an idle agent stays `●`. They are drawn only for an agent with a live session, since a crash leaves its last listing behind.
 
@@ -113,7 +114,7 @@ Three panels stacked, each a plain list that picks what [0] shows: [1] the fleet
 ▌  Bash: pnpm test --filter triage
 ```
 
-- Line 1: gutter, glyph, name, then on the right the repo (DIM, only in Needs you and the Pinned tab, and not in the short form), the time in state and `⇄`. The right side never truncates, and the name yields down to 8 columns.
+- Line 1: gutter, glyph, name, then on the right the repo (DIM, only in Needs you and the Pinned tab, and not in the short form), the time in state, `⇄` and `+` when marked. The right side never truncates, and the name yields down to 8 columns.
 - Cards under a `▾` header (a repo, Needs you) are indented 2. The Pinned tab's pins have no header and aren't.
 - Line 2, indented under the name, cut with `…`: the question (default fg), the failure (`rate limited`, `overloaded`, `billing limit`, or the reason's first line), the tool and its target (a path keeps its end, `Edit  …/payroll/calc.ts`, and in the short form only its basename), `thinking`, `↳3 subagents · quiet 22s`, `handing back`, or the first line of the last message with markdown stripped. All DIM except the question. Settled agents (exited, no session, and idle with nothing running in the background) have no line 2. An idle agent with background commands has one naming them: `⌁ cargo test --workspace · 4m+` for one (the first printable non-blank line of the command cut with `…`, or its id when nothing in it prints, and how long it has run). The `+` marks the age as a lower bound, "at least, as of the last listing": it counts from the listing that first named the command to the latest, never the wall clock, and an idle agent gets no new listing, so the command may have ended since. It ends every age shown for a command (card, [2] row, [0]'s status). A command line with nothing visible in it (blank, control, formatting, filler or lone combining characters, one rule in `core::visible`) is dropped before it gets here, and so is a task whose id shows nothing, also when it is read back from a saved activity (which then drops only the commands). Core sees the raw text, so the TUI applies the same rule to what is drawn, the text with terminal escapes removed: a command is named by its first line that shows, else its id, and one with neither is left out and not counted, `⌁ 2 commands · cargo test…` for several (the longest running first, no duration). The short form keeps the command's first word: `⌁ cargo · 4m+`, `⌁ 2 · cargo`. Every other card keeps its line 2 and carries commands only as `⌁n` after its name, and the badge is left off when line 2 is the commands line.
 - Selection never changes a card's height, and the gutter covers both lines.
@@ -226,7 +227,8 @@ NAV. The table in `crates/tui/src/keymap.rs` is the source of truth for the foot
 | `v` | peek: float the selected agent's live terminal over everything, read-only (see Peek). `v` or `Esc` closes it |
 | `h` / `l`, `Tab` / `⇧Tab` | focus the previous / next left panel: [1], [2], [3], wrapping, skipping one that isn't drawn or has nothing to focus. From [0] it goes on from the panel [0] came from. In AGENT the key still reaches the agent |
 | `1` / `2` / `3` | focus [1] the fleet (and the terminal in [0] without typing into it), [2] the activity, [3] Changes |
-| `Esc` | back one level: a focused document in [0] to its panel, [2] or [3] to [1]. In [1] it does nothing |
+| `Esc` | back one level: a focused document in [0] to its panel, [2] or [3] to [1]. In [1] it clears every mark (see Marks) |
+| `V` | in [1], mark the agent under the cursor, or unmark it (see Marks). A repo row says `only agents can be marked` |
 | `j`/`k`, `↓`/`↑`, `g`/`G`, `Home`/`End` | move the selection in [1], the cursor over [2]'s rows or [3]'s rows. With [0] focused, scroll it and jump to its top and bottom (`G` reads `follow` while a transcript is paused). With [0] on a subagent's log, `j`/`k` move the entry cursor |
 | `J`/`K` | from [2] or [3], scroll [0] two rows without focusing it |
 | `⌃D`/`⌃U` | half a page of the list, or of [0] from [2] or [3]. In [1] with an agent's terminal shown in [0] they send it wheel notches (half its height at 3 lines a notch) when it asked for mouse reports, else they page the list |
@@ -251,6 +253,16 @@ NAV. The table in `crates/tui/src/keymap.rs` is the source of truth for the foot
 | `x` | actions overlay ("Run on <agent>"): the configured actions, one key each. `Esc` closes. After an action the TUI rechecks other windows shortly after, so a window the action opened pauses the pane promptly. |
 | `?` | keybindings (see Help) |
 | `q` | quit |
+
+### Marks
+
+`V` in [1] marks the agent under the cursor and `V` again unmarks it. Repo rows can't be marked. Marks work in every tab of [1] and across repos. A marked card has a Cyan BOLD `+` last in its right column, and the status bar counts `N marked` in Cyan at the left of the attention counts. Marks live only in memory, keyed by session name. A mark goes when `Esc` in [1] clears them all, when its agent leaves the list, or when a bulk action acts on its agent.
+
+While any agent is marked, `s`, `r`, `d` and `D` act on every marked agent instead of the selected one, from [1], [2], [3] and [0]. The peek's `s` still sends to the peeked agent. The footer says so: `s send to 3`, `r restart 3`, `d kill 3`, `D remove 3` and `Esc clear marks`. Other keys keep their meaning.
+
+- **`s`**: one box, titled `Send to 3 · a, b, c` (cut to fit), with `⏎ send  alt-⏎ newline  Esc close`. It has no quote, review comments, `⌃E` or `⌃V`, which belong to one agent's box, and each agent's own box is left alone. `Esc` keeps the text for the next `s`. On `⏎` each agent gets the single send's refusals (asking, booting, ended, not running, unreported), checked then and again by the worker. When every agent has answered, one status line says how it went, `sent 2 · ssp-base is asking (not sent)`, a warning when any was refused and an error when a write failed. Agents typed into are unmarked. The refused stay marked and the text stays, so a second `s` retries only them. While the worker has it, `s` says `still sending to N`.
+- **`d`**: one confirmation, `Kill 3 marked`, listing each agent that has a running session, then `<agent>  skipped · <why>` (DIM) for each it leaves alone (not running, this TUI's own session, restarting), with `y/⏎ kill 3`.
+- **`r`** and **`D`**: each marked agent's plan is made as for the single key, under `Restart 3 marked` or `Remove 3 marked` and `checking…`, which `Esc` cancels. Then one confirmation lists each agent with what its own confirmation would have said: for `r` its card glyph and state (or `idle`) and `⇄ in nvim · its window disconnects`, for `D` what it deletes and each hazard in BOLD Red. An agent whose plan can't be made is listed as skipped with why. `r` always confirms, even when every agent is idle, and hands the restarts to the same restart thread as `R`. `D` takes `y`, or `Y discard and remove 3` with a Red border when any would lose work. Up to 8 agents are listed, then `+n more`. When no marked agent can be acted on, the status bar says `can't kill a: not running · b: not running` and nothing opens.
 
 ## Choosing keys
 

@@ -7,8 +7,12 @@
 //! `{focus_right}` and `{actions}` placeholders in a key are the configured
 //! keys.
 
+use std::borrow::Cow;
+use std::num::NonZeroUsize;
+
 use crate::document::Hover;
 use crate::keyspec::Sendable;
+use crate::marks::Mark;
 use crate::model::{LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, View, Visibility};
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
@@ -111,6 +115,9 @@ pub struct Situation {
     pub next_tab: &'static str,
     /// What `]` names while [3] has the keys.
     pub next_changes_tab: &'static str,
+    /// How many agents are marked, which `s`, `r`, `d` and `D` then act on
+    /// outside the peek.
+    pub marked: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +186,7 @@ pub struct AgentKeys {
     pub window: Window,
     pub pin: Pin,
     pub draft: Draft,
+    pub mark: Mark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +353,12 @@ impl Situation {
         self.activity() == Some(ActivityDoc::Log)
     }
 
+    /// How many agents `s`, `r`, `d` and `D` act on instead of the
+    /// selected one.
+    fn bulk(&self) -> Option<NonZeroUsize> {
+        self.marked.filter(|_| self.ctx != Ctx::Peek)
+    }
+
     pub fn of(m: &Model) -> Self {
         let ctx = match m.panel {
             _ if m.peeking() => Ctx::Peek,
@@ -397,6 +411,7 @@ impl Situation {
                 View::Overview => "tab: agents",
                 View::Pinned => "tab: pinned",
             },
+            marked: m.marks().map(|marks| marks.count()),
         }
     }
 
@@ -493,6 +508,7 @@ impl Situation {
             } else {
                 Draft::Comments
             },
+            mark: m.mark(entry.name()),
         }
     }
 }
@@ -501,6 +517,11 @@ enum Label {
     Fixed(&'static str),
     /// `None` when the binding does nothing here.
     By(fn(&Situation) -> Option<&'static str>),
+    /// `verb n` while `n` agents are marked, else what `single` says.
+    Bulk {
+        verb: &'static str,
+        single: fn(&Situation) -> Option<&'static str>,
+    },
 }
 
 enum Rank {
@@ -548,13 +569,17 @@ impl Binding {
         !self.contexts.covers(PANELS)
     }
 
-    fn label_in(&self, s: &Situation) -> Option<&'static str> {
+    fn label_in(&self, s: &Situation) -> Option<Cow<'static, str>> {
         if !self.contexts.has(s.ctx) {
             return None;
         }
         match &self.label {
-            Label::Fixed(label) => Some(label),
-            Label::By(f) => f(s),
+            Label::Fixed(label) => Some(Cow::Borrowed(label)),
+            Label::By(f) => f(s).map(Cow::Borrowed),
+            Label::Bulk { verb, single } => match s.bulk() {
+                Some(n) => Some(Cow::Owned(format!("{verb} {n}"))),
+                None => single(s).map(Cow::Borrowed),
+            },
         }
     }
 
@@ -677,6 +702,25 @@ pub const BINDINGS: &[Binding] = &[
         Hidden,
         Say("show in [0]"),
         "Show the selected agent in [0] at once, without entering it. ⏎ or i enters.",
+    ),
+    Binding::new(
+        &["V"],
+        AGENTS,
+        RankBy(|s| s.on_agent().then_some(if s.marked.is_some() { 3 } else { 2 })),
+        By(|s| {
+            s.agent().map(|a| match a.mark {
+                Mark::Marked => "unmark",
+                Mark::Unmarked => "mark",
+            })
+        }),
+        "Mark the agent under the cursor, or unmark it. While any agent is marked, s, r, d and D act on every marked agent instead of the selected one, in any tab and across repos. Marks live until Esc in [1] clears them, the agent leaves the list, or an action acts on it.",
+    ),
+    Binding::new(
+        &["Esc"],
+        AGENTS,
+        At(6),
+        By(|s| s.marked.map(|_| "clear marks")),
+        "Clear every mark.",
     ),
     Binding::new(
         &["⏎"],
@@ -887,16 +931,22 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["s"],
         EVERYWHERE,
-        RankBy(|s| s.can(|a| a.send).then_some(7)),
-        By(|s| {
-            s.on_agent().then_some(if s.agent().is_some_and(|a| a.draft == Draft::Comments) {
-                "send review"
-            } else if s.reply == Quoting::Yes {
-                "reply"
-            } else {
-                "send"
-            })
+        RankBy(|s| match s.bulk() {
+            Some(_) => Some(8),
+            None => s.can(|a| a.send).then_some(7),
         }),
+        Label::Bulk {
+            verb: "send to",
+            single: |s| {
+                s.on_agent().then_some(if s.agent().is_some_and(|a| a.draft == Draft::Comments) {
+                    "send review"
+                } else if s.reply == Quoting::Yes {
+                    "reply"
+                } else {
+                    "send"
+                })
+            },
+        },
         "Compose a message to the selected agent without attaching. It is typed at once, and refused only while the agent is asking, its session is starting, or it ended. The box wraps and grows with the text. alt-Enter, ctrl-J and shift-Enter add a line, Enter sends, and the arrows move the caret. What you typed stays for the next s: Esc keeps it and ctrl-U clears it. With the entry cursor on an entry in [0]'s activity or a subagent's log it reads reply: the entry's first line shows above the input and goes before your message, only when you typed one. Backspace on empty text drops the quote. In a peek it always sends without a quote. Review comments drafted for the agent go after the message. ctrl-V in the box types the agent's image-paste key now (Claude Code documents Ctrl+V as pasting an image from the clipboard), under the same refusals and one at a time. Which machine's clipboard the agent reads isn't documented, and is presumably the one it runs on, which over SSH or for a remote agent is not your local clipboard. The key is written before the message. Its documentation doesn't say whether the attach is asynchronous or whether text typed after it stays with the image. The box and its text stay. A text paste in NAV opens the box with the pasted text, unsent.",
     ),
     Binding::new(
@@ -1021,22 +1071,40 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["d"],
         PANELS,
-        RankBy(|s| s.can(|a| a.kill).then_some(2)),
-        By(|s| s.can(|a| a.kill).then_some("kill")),
+        RankBy(|s| match s.bulk() {
+            Some(_) => Some(7),
+            None => s.can(|a| a.kill).then_some(2),
+        }),
+        Label::Bulk {
+            verb: "kill",
+            single: |s| s.can(|a| a.kill).then_some("kill"),
+        },
         "Kill the agent's session after confirming. The conversation survives and attaching resumes it.",
     ),
     Binding::new(
         &["D"],
         PANELS,
-        RankBy(|s| s.can(|a| a.remove).then_some(1)),
-        By(|s| s.can(|a| a.remove).then_some("remove")),
+        RankBy(|s| match s.bulk() {
+            Some(_) => Some(6),
+            None => s.can(|a| a.remove).then_some(1),
+        }),
+        Label::Bulk {
+            verb: "remove",
+            single: |s| s.can(|a| a.remove).then_some("remove"),
+        },
         "Remove the session, worktree and branch. It lists anything that would be lost and asks first.",
     ),
     Binding::new(
         &["r"],
         PANELS,
-        RankBy(|s| s.can(|a| a.restart).then_some(0)),
-        By(|s| s.can(|a| a.restart).then_some("restart")),
+        RankBy(|s| match s.bulk() {
+            Some(_) => Some(7),
+            None => s.can(|a| a.restart).then_some(0),
+        }),
+        Label::Bulk {
+            verb: "restart",
+            single: |s| s.can(|a| a.restart).then_some("restart"),
+        },
         "Restart the agent's harness so it runs the installed version, then resume its conversation. It asks first only if that would interrupt the agent or close another window showing it.",
     ),
     Binding::new(
@@ -1121,7 +1189,7 @@ pub const BINDINGS: &[Binding] = &[
 #[derive(Debug, Clone)]
 pub struct Row {
     pub keys: String,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub long: &'static str,
 }
 
@@ -1137,7 +1205,7 @@ pub fn keys_in(ctx: Ctx) -> Vec<&'static str> {
 
 pub struct FooterHint {
     pub keys: String,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub rank: u8,
 }
 
@@ -1226,14 +1294,15 @@ mod tests {
             window: Window::Here,
             pin: Pin::Unpinned,
             draft: Draft::Empty,
+            mark: Mark::Unmarked,
         }
     }
 
-    fn hint(s: &Situation, key: &str) -> Option<&'static str> {
+    fn hint(s: &Situation, key: &str) -> Option<String> {
         footer(s, &Spelling::default())
             .into_iter()
             .find(|h| h.keys == key)
-            .map(|h| h.label)
+            .map(|h| h.label.into_owned())
     }
 
     fn situation(ctx: Ctx) -> Situation {
@@ -1249,6 +1318,7 @@ mod tests {
             reply: Quoting::No,
             next_tab: "tab: agents",
             next_changes_tab: "tab: branch",
+            marked: None,
         }
     }
 
@@ -1260,8 +1330,8 @@ mod tests {
                 .find(|b| b.keys == ["[", "]"] && b.contexts.has(ctx))
                 .and_then(|b| b.label_in(&situation(ctx)))
         };
-        assert_eq!(label(Ctx::Agents), Some("tab: agents"));
-        assert_eq!(label(Ctx::Changes), Some("tab: branch"));
+        assert_eq!(label(Ctx::Agents).as_deref(), Some("tab: agents"));
+        assert_eq!(label(Ctx::Changes).as_deref(), Some("tab: branch"));
         assert_eq!(label(Ctx::Activity), None);
     }
 
@@ -1283,13 +1353,13 @@ mod tests {
             ..situation(Ctx::Main)
         };
         let enter = |s: &Situation| hint(s, "⏎");
-        assert_eq!(enter(&on_an_activity(None)), Some("fold"));
+        assert_eq!(enter(&on_an_activity(None)).as_deref(), Some("fold"));
         assert_eq!(
-            enter(&on_an_activity(Some(Jump::Subagent(AgentId::new("a"))))),
+            enter(&on_an_activity(Some(Jump::Subagent(AgentId::new("a"))))).as_deref(),
             Some("open subagent")
         );
         assert_eq!(
-            enter(&on_an_activity(Some(Jump::File("a.rs".into())))),
+            enter(&on_an_activity(Some(Jump::File("a.rs".into())))).as_deref(),
             Some("open diff")
         );
         let help = help(&on_an_activity(None), &Spelling::default(), "");
@@ -1311,7 +1381,7 @@ mod tests {
             }),
             ..situation(Ctx::Agents)
         };
-        assert_eq!(hint(&on(Avail::Offered), "r"), Some("restart"));
+        assert_eq!(hint(&on(Avail::Offered), "r").as_deref(), Some("restart"));
         assert_eq!(hint(&on(Avail::Absent), "r"), None);
         assert_eq!(hint(&on(Avail::Offered), "R"), None, "R is help only");
         let listed = help(&on(Avail::Offered), &Spelling::default(), "");
@@ -1339,8 +1409,14 @@ mod tests {
             }),
             ..situation(ctx)
         };
-        assert_eq!(label(&elsewhere(Ctx::Agents), "⏎"), Some("move here"));
-        assert_eq!(label(&elsewhere(Ctx::Peek), "⏎"), Some("leave paused"));
+        assert_eq!(
+            label(&elsewhere(Ctx::Agents), "⏎").as_deref(),
+            Some("move here")
+        );
+        assert_eq!(
+            label(&elsewhere(Ctx::Peek), "⏎").as_deref(),
+            Some("leave paused")
+        );
         assert_eq!(label(&elsewhere(Ctx::Main), "i"), None);
         let help = help(&elsewhere(Ctx::Agents), &Spelling::default(), "");
         assert!(
@@ -1418,11 +1494,11 @@ mod tests {
 
     const ALL_CHORDS: &str = "focus_left = 'alt-h'\nfocus_right = 'alt-l'\nactions = 'alt-x'";
 
-    fn chord_hints(ctx: Ctx, spelling: &Spelling) -> Vec<(String, &'static str)> {
+    fn chord_hints(ctx: Ctx, spelling: &Spelling) -> Vec<(String, String)> {
         footer(&situation(ctx), spelling)
             .into_iter()
             .filter(|h| h.keys.contains("alt-"))
-            .map(|h| (h.keys, h.label))
+            .map(|h| (h.keys, h.label.into_owned()))
             .collect()
     }
 
@@ -1452,7 +1528,7 @@ mod tests {
     #[test]
     fn the_focus_chords_are_a_footer_hint_only_where_they_do_something() {
         let on = spelt(ALL_CHORDS);
-        let hint = |keys: &str, label: &'static str| (keys.to_string(), label);
+        let hint = |keys: &str, label: &str| (keys.to_string(), label.to_string());
         for ctx in [Ctx::Agents, Ctx::Activity, Ctx::Changes] {
             assert!(
                 chord_hints(ctx, &on).contains(&hint("alt-l", "to [0]")),

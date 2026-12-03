@@ -502,6 +502,9 @@ impl<'m> Deck<'m> {
         let mut time = time_in_state(status, m.clock.wall);
         let mut markers = Vec::new();
         markers.extend(elsewhere_marker(m, entry.name()));
+        if m.mark(entry.name()) == crate::marks::Mark::Marked {
+            markers.push(Span::styled(MARKED, accent().add_modifier(Modifier::BOLD)));
+        }
         let right = |repo: &Option<String>, time: &[Span<'static>]| {
             let mut right: Vec<Span<'static>> = repo
                 .iter()
@@ -756,6 +759,9 @@ fn settled_counts(m: &Model, repo: &Repo) -> (usize, usize) {
 /// The mark in a row's first column for what the cursor is on. It takes the
 /// place of the panel's padding, so rows keep their alignment.
 const GUTTER: &str = "▌";
+
+/// On the right of a marked card.
+const MARKED: &str = "+";
 
 fn listed(
     activity: &agent_core::activity::Activity,
@@ -3007,6 +3013,27 @@ mod tests {
         )))
     }
 
+    fn restart_of_the_marked(m: &Model) -> Overlay {
+        let world = agent_core::testing::World::new();
+        let busy = crate::model::RestartAsk {
+            go: crate::fixtures::restart_approval(&world, "payroll-fix", Doing::Working),
+            windows: Some(crate::model::Windows::unknown()),
+        };
+        let idle = crate::model::RestartAsk {
+            go: crate::fixtures::restart_approval(&world, "docs-sweep", Doing::Idle),
+            windows: m.company(&name("docs-sweep")).windows().cloned(),
+        };
+        Overlay::Confirm(crate::model::Confirm::MarkedRestarts(Box::new(
+            crate::marks::Bulk {
+                go: crate::marks::Several::of([busy, idle]).expect("two"),
+                skipped: vec![crate::marks::Skipped {
+                    name: name("heucristic0"),
+                    why: "this TUI runs in it".to_string(),
+                }],
+            },
+        )))
+    }
+
     #[test]
     fn the_restart_confirmations_fit_every_size_and_name_their_keys() {
         for size in SIZES {
@@ -3047,6 +3074,87 @@ mod tests {
                 assert!(all.contains(wanted), "{wanted:?} at {size:?}\n{all}");
             }
         }
+    }
+
+    fn kill_of_the_marked(m: &Model) -> Overlay {
+        let running = |agent: &str| {
+            m.snapshot()
+                .and_then(|s| s.entry(&name(agent)))
+                .and_then(|(_, e)| match m.reach(e) {
+                    crate::model::Reach::Other { kill, .. } => kill,
+                    _ => None,
+                })
+                .expect("live")
+        };
+        Overlay::Confirm(crate::model::Confirm::MarkedKills(crate::marks::Bulk {
+            go: crate::marks::Several::of([running("payroll-fix-3"), running("obs-layout-4")])
+                .expect("two"),
+            skipped: vec![crate::marks::Skipped {
+                name: name("leave-request-7"),
+                why: "not running".to_string(),
+            }],
+        }))
+    }
+
+    #[test]
+    fn the_bulk_boxes_fit_every_size_and_name_whom_they_act_on() {
+        for size in SIZES {
+            let screen = |overlay: fn(&Model) -> Overlay| {
+                let mut m = fleet(8);
+                for agent in ["obs-layout-4", "payroll-fix-3"] {
+                    m.track(&name(agent)).mark = crate::marks::Mark::Marked;
+                }
+                m.overlay = overlay(&m);
+                screen(&render(&mut m, size)).join("\n")
+            };
+            let restart = screen(restart_of_the_marked);
+            for wanted in [
+                "Restart 2 marked?",
+                "payroll-fix  working",
+                "its window disconnects",
+                "docs-sweep  idle",
+                "  heucristic0  skipped · this TUI runs in it",
+                "y/⏎ restart 2",
+                "n/Esc cancel",
+                "2 marked",
+            ] {
+                assert!(
+                    restart.contains(wanted),
+                    "{wanted:?} at {size:?}\n{restart}"
+                );
+            }
+            let kill = screen(kill_of_the_marked);
+            for wanted in [
+                "Kill 2 marked",
+                "leave-request-7  skipped · not running",
+                "y/⏎ kill 2",
+            ] {
+                assert!(kill.contains(wanted), "{wanted:?} at {size:?}\n{kill}");
+            }
+            let send = screen(|m| Overlay::Broadcast(m.marks().expect("two are marked")));
+            assert!(
+                send.contains("Send to 2 · "),
+                "the box names how many at {size:?}\n{send}"
+            );
+            assert!(send.contains("⏎ send"), "{size:?}\n{send}");
+        }
+    }
+
+    #[test]
+    fn a_marked_card_carries_the_mark_on_its_right() {
+        let mut m = fleet(8);
+        m.set_cursor(Cursor::Entry(name("rate-limit-1")));
+        m.track(&name("payroll-fix-3")).mark = crate::marks::Mark::Marked;
+        let rows = screen(&render(&mut m, (120, 40)));
+        let card = |agent: &str| {
+            rows.iter()
+                .find(|r| r.contains(agent))
+                .and_then(|r| r.split("││").next())
+                .map(|r| r.trim_end_matches('│').trim_end().to_string())
+                .expect("listed")
+        };
+        assert!(card("payroll-fix-3").ends_with('+'), "{rows:#?}");
+        assert!(!card("auth-refresh-2").ends_with('+'), "{rows:#?}");
     }
 
     fn restart_of_an_idle_agent_running(commands: &[(&str, &str)]) -> Overlay {
@@ -3337,7 +3445,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 8] = [
+            let cases: [Surface; 10] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::activity(), |_| Overlay::None),
                 (Focused::Agents, |_| {
@@ -3348,6 +3456,10 @@ mod tests {
                 (Focused::Agents, restart_of_the_fleet),
                 (Focused::Agents, restart_of_an_idle_agent_with_commands),
                 (command_row_of_a_delegating_agent(), |_| Overlay::None),
+                (Focused::Agents, restart_of_the_marked),
+                (Focused::Agents, |m| {
+                    Overlay::Broadcast(m.marks().expect("two are marked"))
+                }),
             ];
             for (panel, overlay) in cases {
                 let mut m = fleet(8);
@@ -3360,6 +3472,9 @@ mod tests {
                     );
                 }
                 m.palette = palette;
+                for agent in ["obs-layout-4", "payroll-fix-3"] {
+                    m.track(&name(agent)).mark = crate::marks::Mark::Marked;
+                }
                 for agent in ["docs-sweep-6", "obs-layout-4", "auth-refresh-2"] {
                     crate::fixtures::heard_output(
                         &mut m,
