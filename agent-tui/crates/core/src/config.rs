@@ -17,7 +17,7 @@
 //!
 //! [host]
 //! kind = "native"
-//! osc52 = "owner"
+//! osc52 = "off"
 //! ```
 
 use std::fmt;
@@ -185,8 +185,8 @@ impl Sources {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Osc52 {
-    #[default]
     Off,
+    #[default]
     Owner,
 }
 
@@ -578,9 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn the_hosts_clipboard_writes_are_off_unless_the_config_says_owner() {
+    fn the_hosts_clipboard_writes_go_to_the_owner_unless_the_config_says_off() {
         let config: Config = "".parse().expect("parses");
-        assert_eq!(config.host.osc52, Osc52::Off);
+        assert_eq!(config.host.osc52, Osc52::Owner);
         let config: Config = "[host]\nosc52 = 'owner'".parse().expect("parses");
         assert_eq!(config.host.osc52, Osc52::Owner);
         let config: Config = "[host]\nosc52 = 'off'".parse().expect("parses");

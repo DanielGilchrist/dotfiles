@@ -76,7 +76,7 @@ pub struct HostArgs {
     size: SizeArg,
     /// Whether the owner's terminal is sent the program's clipboard writes,
     /// which a starter takes from `[host] osc52` in the config
-    #[arg(long, value_name = "off|owner", default_value = "off")]
+    #[arg(long, value_name = "off|owner", default_value = "owner")]
     osc52: Osc52,
     /// The program and its arguments, recorded for the next start. Without
     /// one the recorded command runs
@@ -132,7 +132,7 @@ pub struct AttachArgs {
     #[arg(long)]
     start: bool,
     /// What `--start` passes the host it starts as `--osc52`
-    #[arg(long, value_name = "off|owner", default_value = "off")]
+    #[arg(long, value_name = "off|owner", default_value = "owner")]
     osc52: Osc52,
 }
 

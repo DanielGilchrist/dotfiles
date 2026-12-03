@@ -187,7 +187,7 @@ The host is the app's terminal, so it answers every query itself, attached or no
 | CursorStyle | Forwarded to every client, styles 0 to 6 |
 | Hyperlink | Forwarded to every client: schemes `http`, `https` and `mailto`, a URI of at most 2048 bytes, and no parameters beyond `id=` |
 | Title, TitleStack | Owner only: OSC 0 to 2, and `CSI 22 t` and `CSI 23 t` |
-| Clipboard | Owner only, and only with `[host] osc52 = "owner"`. Selections `c p q s 0` to `7`. A read (`?`) is always refused |
+| Clipboard | Owner only, unless `[host] osc52 = "off"` (the default is `"owner"`). Selections `c p q s 0` to `7`. A read (`?`) is always refused |
 | Answered(query) | Answered by the host and not forwarded (below) |
 | Everything else | Dropped: other `CSI t`, any unlisted OSC (OSC 1337 included, since wezterm's `SetUserVar` handlers run Lua keyed on the variable name), DCS, APC, PM, SOS, 8-bit controls and unlisted escapes |
 
