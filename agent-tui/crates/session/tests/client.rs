@@ -642,3 +642,44 @@ fn a_paste_without_its_end_does_not_leave_the_detach_key_dead_for_good() {
     client.type_bytes(CTRL_BACKSLASH);
     assert_eq!(client.end().0.expect("attached"), Ended::Detached);
 }
+
+#[test]
+fn a_preview_that_attaches_after_the_program_asked_for_kitty_keys_types_ctrl_enter_as_csi_u() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host(
+        "kittyenter",
+        r"
+            stty raw -echo
+            printf '\033[?1049h\033[<u\033[>5u\033[>4;2mup'
+            dd bs=1 count=7 2>/dev/null | od -An -tx1 | tr -d ' \n'
+            read x
+        ",
+    );
+    let watching = Running::start(
+        &host.socket,
+        Role::Watch {
+            purpose: Purpose::Window,
+        },
+        None,
+    );
+    assert!(watching.shows("up"));
+    let preview = Role::Preview {
+        size: size(24, 80),
+        colours: None,
+    };
+    let mut pane = Running::start(&host.socket, preview, None);
+    assert!(pane.shows("up"));
+    let mut emulator = agent_term::Vt100::new(size(24, 80));
+    agent_term::Emulator::feed(&mut emulator, &pane.screen.bytes());
+    let modes = agent_term::Emulator::modes(&emulator);
+    assert_eq!(modes.keyboard_flags, 5);
+    let ctrl_enter = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    pane.type_bytes(&agent_term::encode_key(ctrl_enter, modes));
+    assert!(pane.shows("1b5b31333b3575"));
+    pane.type_bytes(b"\n");
+    pane.end().0.expect("attached");
+    watching.end().0.expect("attached");
+}

@@ -159,7 +159,7 @@ It puts the tty in raw mode, sends `Hello`, writes the replay, then copies stdin
 
 ### The TUI gets every key
 
-Phase one keeps the pty: the TUI pane runs `agent session attach --as preview --detach-key none <name>`, a transparent pipe. Every key the TUI doesn't claim reaches the agent with no TUI code change. A later, optional direct socket transport inside `Terminal` removes a process and an emulator hop and lets the TUI encode kitty keys from the host's flags. Today `encode_key` (`crates/term/src/input.rs`) only legacy-encodes.
+Phase one keeps the pty: the TUI pane runs `agent session attach --as preview --detach-key none <name>`, a transparent pipe. Every key the TUI doesn't claim reaches the agent with no TUI code change. A later, optional direct socket transport inside `Terminal` removes a process and an emulator hop and lets the TUI encode kitty keys from the host's flags. Today `encode_key` (`crates/term/src/input.rs`) legacy-encodes, except a modified Enter, which is `CSI 13;{mods}u` once the pane's emulator has seen the program push kitty flags with the disambiguate bit (host replay included). The TUI can only send that for a Ctrl+Enter it can tell from Enter: a terminal reporting kitty keys, or one bound to send `CSI 13;5u` itself. Without either, WezTerm sends `\r` for Ctrl+Enter (its `modifyOtherKeys` encoding, `CSI 27;5;13~`, is one crossterm can't parse, so the TUI doesn't ask for it).
 
 ### Queries, escape policy and clipboard
 
