@@ -1181,12 +1181,25 @@ pub enum AgentStatus {
     },
 }
 
-/// When an agent's git facts were asked for, and how many events it had
-/// reported then.
+/// When an agent's git facts were asked for, how many events it had
+/// reported then, and how many changes no hook reports had been suspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inspection {
     pub events: Option<u64>,
+    pub unreported: Unreported,
     pub at: Instant,
+}
+
+/// How many times an agent's checkout may have changed with no hook to say
+/// so: the terminal came back from a program the TUI handed it to, or the
+/// agent was selected, since a program outside the TUI may have changed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unreported(u64);
+
+impl Unreported {
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
 }
 
 /// Why an activity failed, as far as the harness's reason says.
@@ -4342,9 +4355,20 @@ impl Model {
         if cursor.as_ref() != Some(&next) {
             if cursor.as_ref().and_then(Cursor::entry_name) != next.entry_name() {
                 self.panel = Panel::Agents;
+                if let Some(tracked) = next.entry_name().and_then(|n| self.agents.get_mut(n)) {
+                    tracked.unreported = tracked.unreported.next();
+                }
             }
             *cursor = Some(next);
             self.schedule_preview();
+        }
+    }
+
+    /// Every checkout may have changed while the terminal was handed to a
+    /// program, which fires no hook.
+    pub fn suspect_unreported_changes(&mut self) {
+        for tracked in self.agents.values_mut() {
+            tracked.unreported = tracked.unreported.next();
         }
     }
 

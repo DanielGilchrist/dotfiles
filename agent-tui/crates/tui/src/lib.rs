@@ -602,7 +602,7 @@ impl Runtime {
         if let Err(e) = edited {
             m.error(format!("{e:#}"));
         }
-        m.schedule_preview();
+        update::terminal_returned(m);
     }
 
     fn run_interactive(
@@ -625,7 +625,7 @@ impl Runtime {
             Ok(ended) => m.error(format!("{label} exited with {ended}")),
             Err(e) => m.error(format!("{label}: {e:#}")),
         }
-        m.schedule_preview();
+        update::terminal_returned(m);
     }
 
     fn edit_form_task(&self, m: &mut Model, terminal: &mut DefaultTerminal, task: &str) {

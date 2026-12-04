@@ -11,7 +11,7 @@ use agent_core::ports::{ActivityDetail, Log, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
 use crate::log::Nav;
-use crate::model::{Company, Inspection, Ticket};
+use crate::model::{Company, Inspection, Ticket, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
 use crate::tree::{ChangesScope, ChangesView, TreeRow};
@@ -100,6 +100,8 @@ pub struct Tracked {
     pub tree: Option<CachedTree>,
     /// When its facts were last asked for.
     pub inspection: Option<Inspection>,
+    /// How many changes to its checkout no hook reports have been suspected.
+    pub unreported: Unreported,
     /// Comments drafted on diffs, until sent.
     pub draft: Vec<crate::review::Comment>,
     /// What is being written to it, or sent and not yet answered. It stays

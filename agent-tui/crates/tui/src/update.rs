@@ -1608,9 +1608,9 @@ fn forget_gone(m: &mut Model) {
 }
 
 /// Asks for git facts about every agent with a checkout: soon after it
-/// reports something, and every [`SLOW_REFRESH`] regardless, since the
-/// user's own edits fire no hook. A checkout git can't read is only retried
-/// at the slow pace.
+/// reports something or a change no hook reports is suspected, and every
+/// [`SLOW_REFRESH`] regardless, since the user's own edits fire no hook. A
+/// checkout git can't read is only retried at the slow pace.
 fn inspect(m: &mut Model) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
@@ -1622,22 +1622,31 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
         .filter_map(|(_, entry)| {
             let events = m.activity(entry.name()).map(|a| a.events);
             let failing = matches!(m.facts(entry.name()), Some(Err(_)));
-            let due = m
-                .tracked(entry.name())
-                .and_then(|t| t.inspection)
-                .is_none_or(|last| {
-                    now >= last.at + SLOW_REFRESH
-                        || (!failing && last.events != events && now >= last.at + REINSPECT_AFTER)
-                });
+            let tracked = m.tracked(entry.name());
+            let unreported = tracked.map_or_default(|t| t.unreported);
+            let due = tracked.and_then(|t| t.inspection).is_none_or(|last| {
+                let moved_on = last.events != events || last.unreported != unreported;
+                now >= last.at + SLOW_REFRESH
+                    || (!failing && moved_on && now >= last.at + REINSPECT_AFTER)
+            });
             if !due {
                 return None;
             }
-            Some((entry.name().clone(), entry.path()?.to_path_buf(), events))
+            Some((
+                entry.name().clone(),
+                entry.path()?.to_path_buf(),
+                events,
+                unreported,
+            ))
         })
         .collect();
     due.into_iter()
-        .map(|(name, worktree, events)| {
-            m.track(&name).inspection = Some(Inspection { events, at: now });
+        .map(|(name, worktree, events, unreported)| {
+            m.track(&name).inspection = Some(Inspection {
+                events,
+                unreported,
+                at: now,
+            });
             Effect::Inspect {
                 name,
                 worktree,
@@ -1645,6 +1654,13 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
             }
         })
         .collect()
+}
+
+/// The terminal came back from a program it was handed to, such as an
+/// interactive action or `$EDITOR`, which may have changed any checkout.
+pub fn terminal_returned(m: &mut Model) {
+    m.suspect_unreported_changes();
+    m.schedule_preview();
 }
 
 /// Rings the queued bell once the rate limit allows.
@@ -4943,6 +4959,7 @@ mod tests {
         };
         m.track(&name("fix")).inspection = Some(Inspection {
             events: None,
+            unreported: crate::model::Unreported::default(),
             at: Instant::now(),
         });
         refreshed(&mut m, &["a.rs", "aa/z.rs", "b.rs", "c.rs"]);
@@ -6445,6 +6462,7 @@ mod tests {
         with_actions(&mut m);
         m.track(&name("fix")).inspection = Some(Inspection {
             events: None,
+            unreported: crate::model::Unreported::default(),
             at: m.clock.mono,
         });
         update(
@@ -6587,25 +6605,28 @@ mod tests {
         m
     }
 
+    fn inspected(m: &mut Model) -> Vec<String> {
+        let mut names: Vec<String> = tick(m)
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Inspect { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn inspected_earlier(m: &mut Model, secs: u64) {
+        for last in m.agents.values_mut().filter_map(|t| t.inspection.as_mut()) {
+            last.at -= Duration::from_secs(secs);
+        }
+    }
+
     #[test]
     fn every_checkout_is_inspected_and_again_soon_after_its_agent_reports() {
         let mut m = two_live();
-        let inspected = |m: &mut Model| {
-            let mut names: Vec<String> = tick(m)
-                .into_iter()
-                .filter_map(|e| match e {
-                    Effect::Inspect { name, .. } => Some(name.to_string()),
-                    _ => None,
-                })
-                .collect();
-            names.sort();
-            names
-        };
-        let earlier = |m: &mut Model, secs| {
-            for last in m.agents.values_mut().filter_map(|t| t.inspection.as_mut()) {
-                last.at -= Duration::from_secs(secs);
-            }
-        };
+        let earlier = inspected_earlier;
         assert_eq!(inspected(&mut m), ["api", "fix", "idle", "web"]);
         assert_eq!(inspected(&mut m), [""; 0]);
         m.activities
@@ -6624,6 +6645,40 @@ mod tests {
             ["api", "fix", "idle", "web"],
             "edits outside hooks are picked up"
         );
+    }
+
+    #[test]
+    fn every_checkout_is_read_again_once_the_terminal_comes_back_from_a_program() {
+        let mut m = two_live();
+        assert_eq!(inspected(&mut m), ["api", "fix", "idle", "web"]);
+        inspected_earlier(&mut m, 5);
+        assert_eq!(inspected(&mut m), [""; 0], "nothing reported a change");
+        terminal_returned(&mut m);
+        assert_eq!(
+            inspected(&mut m),
+            ["api", "fix", "idle", "web"],
+            "a program such as lazygit may have discarded files"
+        );
+        inspected_earlier(&mut m, 5);
+        assert_eq!(inspected(&mut m), [""; 0], "once is enough");
+    }
+
+    #[test]
+    fn selecting_an_agent_reads_its_checkout_again() {
+        let mut m = two_live();
+        m.set_cursor(Cursor::Entry(name("fix")));
+        assert_eq!(inspected(&mut m), ["api", "fix", "idle", "web"]);
+        m.set_cursor(Cursor::Entry(name("web")));
+        assert_eq!(
+            inspected(&mut m),
+            [""; 0],
+            "not straight after the last read"
+        );
+        inspected_earlier(&mut m, 5);
+        assert_eq!(inspected(&mut m), ["web"]);
+        assert_eq!(inspected(&mut m), [""; 0], "once per selection");
+        m.set_cursor(Cursor::Entry(name("fix")));
+        assert_eq!(inspected(&mut m), ["fix"]);
     }
 
     #[test]
@@ -8485,6 +8540,7 @@ mod tests {
             tracked.draft = vec![drafted("a.rs", "+x")];
             tracked.inspection = Some(Inspection {
                 events: None,
+                unreported: crate::model::Unreported::default(),
                 at: Instant::now(),
             });
             tracked.company = crate::fixtures::in_nvim();

@@ -3576,6 +3576,7 @@ mod tests {
         assert_eq!(changes_rows(&mut m), [" git not read yet"]);
         m.track(&who).inspection = Some(crate::model::Inspection {
             events: None,
+            unreported: crate::model::Unreported::default(),
             at: std::time::Instant::now(),
         });
         assert_eq!(changes_rows(&mut m), [" reading git…"]);
