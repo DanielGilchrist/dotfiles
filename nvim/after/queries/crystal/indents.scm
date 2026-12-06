@@ -17,6 +17,9 @@
   (begin)
   (block)
   (array)
+  (hash)
+  (tuple)
+  (named_tuple)
   (argument_list)
   (param_list)
 ] @indent.begin
