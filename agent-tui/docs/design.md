@@ -257,7 +257,7 @@ NAV. The table in `crates/tui/src/keymap.rs` is the source of truth for the foot
 
 ### Marks
 
-`V` in [1] marks the agent under the cursor and `V` again unmarks it. Repo rows can't be marked. Marks work in every tab of [1] and across repos. A marked card has a Cyan BOLD `+` last in its right column, and the status bar counts `N marked` in Cyan at the left of the attention counts. Marks live only in memory, keyed by session name. A mark goes when `Esc` in [1] clears them all, when its agent leaves the list, or when a bulk action acts on its agent.
+`V` in [1] marks the agent under the cursor and `V` again unmarks it. Repo rows can't be marked. Marks work in every tab of [1] and across repos. A marked card has a Cyan BOLD `+` last in its right column (a pinned card carries a DIM `⚲` in the same column, before `⇄`, except in the Pinned tab where every card is pinned), and the status bar counts `N marked` in Cyan at the left of the attention counts. Marks live only in memory, keyed by session name. A mark goes when `Esc` in [1] clears them all, when its agent leaves the list, or when a bulk action acts on its agent.
 
 While any agent is marked, `s`, `r`, `d` and `D` act on every marked agent instead of the selected one, from [1], [2], [3] and [0]. The peek's `s` still sends to the peeked agent. The footer says so: `s send to 3`, `r restart 3`, `d kill 3`, `D remove 3` and `Esc clear marks`. Other keys keep their meaning.
 

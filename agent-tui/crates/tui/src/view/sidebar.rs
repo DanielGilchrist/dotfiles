@@ -478,6 +478,7 @@ impl<'m> Deck<'m> {
             Span::raw(" "),
         ];
         let fixed = line_width(&left);
+        let shows_pin = entry.pin().is_some() && !matches!(title, Title::Pinned(_));
         let mut repo = None;
         match title {
             Title::Repo(name) => {
@@ -501,6 +502,9 @@ impl<'m> Deck<'m> {
         left.extend(commands.map(|n| Span::styled(format!(" {COMMAND_GLYPH}{n}"), dim())));
         let mut time = time_in_state(status, m.clock.wall);
         let mut markers = Vec::new();
+        if shows_pin {
+            markers.push(Span::styled(PINNED, dim()));
+        }
         markers.extend(elsewhere_marker(m, entry.name()));
         if m.mark(entry.name()) == crate::marks::Mark::Marked {
             markers.push(Span::styled(MARKED, accent().add_modifier(Modifier::BOLD)));
@@ -762,6 +766,7 @@ const GUTTER: &str = "▌";
 
 /// On the right of a marked card.
 const MARKED: &str = "+";
+const PINNED: &str = "⚲";
 
 fn listed(
     activity: &agent_core::activity::Activity,
@@ -3155,6 +3160,31 @@ mod tests {
         };
         assert!(card("payroll-fix-3").ends_with('+'), "{rows:#?}");
         assert!(!card("auth-refresh-2").ends_with('+'), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_pinned_card_carries_the_pin_on_its_right_outside_the_pinned_tab() {
+        let mut m = fleet(8);
+        let pinned: Vec<String> = m
+            .snapshot()
+            .expect("snapshot")
+            .pinned()
+            .iter()
+            .map(|(_, entry)| entry.label().to_string())
+            .collect();
+        assert!(!pinned.is_empty(), "the fleet pins someone");
+        let rows = screen(&render(&mut m, (120, 40)));
+        let listed = |label: &str| {
+            rows.iter()
+                .find(|r| r.contains(label))
+                .and_then(|r| r.split("││").next())
+                .map(|r| r.trim_end_matches('│').trim_end().to_string())
+                .expect("listed")
+        };
+        for label in &pinned {
+            assert!(listed(label).ends_with(PINNED), "{label}\n{rows:#?}");
+        }
+        assert!(!listed("rate-limit-1").contains(PINNED), "{rows:#?}");
     }
 
     fn restart_of_an_idle_agent_running(commands: &[(&str, &str)]) -> Overlay {

@@ -107,6 +107,7 @@
   },
   "feedbackDrafts": "off",
   "effortLevel": "medium",
+  "tui": "fullscreen",
   "claudeMdExcludes": [
     "CLAUDE.md",
     ".claude/CLAUDE.md",
@@ -134,6 +135,5 @@
       "type": "http",
       "url": "https://mcp.sentry.dev/mcp"
     }
-  },
-  "tui": "fullscreen"
+  }
 }
