@@ -20,5 +20,8 @@ return {
   cmd = { find_heucristic() },
   filetypes = { "crystal" },
   root_markers = { "shard.yml", ".git" },
+  init_options = {
+    deadCode = true,
+  },
   handlers = require("heucristic.status").handlers()
 }
