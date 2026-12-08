@@ -74,7 +74,7 @@ workers ──────┴─▶ Msg ──▶ update(&mut Model) ──▶ V
               view::draw(&Model) ──▶ Drawn ──▶ update::drawn
 ```
 
-- `model`: `Model`, the whole state. `Pane`, `Connection`, `Peek`, `Watcher`, `Overlay`, `Load`, `Ticket`, `Moment`.
+- `model`: `Model`, the whole state. `Pane`, `Connection`, `Peek`, `Watcher`, `Overlay`, `Load`, `Ticket`, `Moment`. `View` is [1]'s tab and `Tab` its tag, which `[` and `]` cycle. `View::NeedsYou` holds its `Inbox`: the rows taken when the tab was entered, to which `Model::settle` appends agents that come to need you, so no row moves or leaves while it shows. No other tab's listing depends on whether an agent needs you, so an agent's state never moves the cursor or the tab.
 - `update`: `update(m, msg) -> Vec<Effect>`, `tick_at(m, now)`, `settle`, `drawn`. Every decision is made here. `Effect` describes work, `Background` is what a new connection starts.
 - `worker`: `Msg`, `Job`, `Workers`, and `Queue<K, V>` serving keyed requests on thread pools.
 - `view`: `draw(frame, &Model) -> Drawn`. `view/sidebar.rs` draws [1], [2] and [3], `view/page.rs` and `view/log.rs` draw [0] when it reads a document.

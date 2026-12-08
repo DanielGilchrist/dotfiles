@@ -72,9 +72,22 @@ fn marks_last_across_tabs_and_repos() {
 }
 
 #[test]
+fn capital_v_marks_in_the_needs_you_tab_and_the_bulk_keys_act_there() {
+    let mut m = fleet(10);
+    m.show_view(crate::model::Tab::NeedsYou);
+    let mut first_two: Vec<String> = m.needs_you()[..2].iter().map(ToString::to_string).collect();
+    update(&mut m, key(KeyCode::Char('V')));
+    update(&mut m, key(KeyCode::Char('j')));
+    update(&mut m, key(KeyCode::Char('V')));
+    first_two.sort();
+    assert_eq!(marked(&m), first_two);
+    assert_eq!(hint(&m, "d").as_deref(), Some("kill 2"));
+}
+
+#[test]
 fn a_repo_row_cant_be_marked() {
     let mut m = fleet(10);
-    m.show_view(crate::model::View::Overview);
+    m.show_view(crate::model::Tab::Overview);
     let repo = m
         .snapshot()
         .expect("loaded")

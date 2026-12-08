@@ -1140,7 +1140,7 @@ fn pause_if_elsewhere(m: &mut Model) {
 /// Leaves `name`, selected, to its other window and says how to take it.
 fn stay_elsewhere(m: &mut Model, name: &SessionName) -> Vec<Effect> {
     m.set_pane(Pane::Elsewhere { name: name.clone() });
-    if m.cursor().and_then(Cursor::entry_name) != Some(name) {
+    if m.subject().and_then(Cursor::entry_name) != Some(name) {
         m.set_cursor(Cursor::Entry(name.clone()));
     }
     m.preview_at = None;
@@ -1302,7 +1302,7 @@ fn report(m: &mut Model, outcome: Outcome) {
 }
 
 /// New reports from the agents: queue a bell if one newly needs the user,
-/// and move the cursor off a Needs you row that's gone.
+/// and move the cursor off an agent that's gone.
 fn on_activities(m: &mut Model, activities: HashMap<SessionName, Activity>) -> Vec<Effect> {
     if newly_waiting(m, &activities) {
         let allowed = m.last_bell.map_or(m.clock.mono, |at| at + BELL_EVERY);
@@ -1825,9 +1825,7 @@ fn target(m: &mut Model, name: &SessionName) -> Result<Enter, Refusal> {
 fn focus_on(m: &mut Model, name: &SessionName) {
     m.overlay = Overlay::None;
     m.peek = None;
-    if !matches!(m.cursor(), Some(Cursor::Grouped(_, n)) if n == name) {
-        m.set_cursor(Cursor::Entry(name.clone()));
-    }
+    m.set_cursor(Cursor::Entry(name.clone()));
     m.preview_at = None;
 }
 
@@ -2855,6 +2853,9 @@ fn view_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('.') if m.view == View::Pinned => {
             m.info("pinned lists every pin · . filters the repo and agents tabs");
         }
+        KeyCode::Char('.') if matches!(m.view, View::NeedsYou(_)) => {
+            m.info("the inbox lists every waiting agent · . filters the repo and agents tabs");
+        }
         KeyCode::Char('.') => m.visibility = m.visibility.toggled(),
         _ => return None,
     }
@@ -2986,7 +2987,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
             m.overlay = Overlay::Confirm(Confirm::Quit(unsent));
         }
         KeyCode::Char('i') => return Some(enter_selected(m)),
-        KeyCode::Enter => match (m.cursor().cloned(), selected) {
+        KeyCode::Enter => match (m.subject().cloned(), selected) {
             (Some(Cursor::Repo(key)), _) => {
                 m.view = View::Focus;
                 m.select_repo(&key);
@@ -2995,7 +2996,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
                 let intent = enter_intent(m, entry.name());
                 return Some(activate(m, entry.name(), intent));
             }
-            (None | Some(Cursor::Entry(_) | Cursor::Grouped(..)), None) => {}
+            (None | Some(Cursor::Entry(_)), None) => {}
         },
         KeyCode::Char('m') => {
             if let Some(entry) = selected {
@@ -3029,6 +3030,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
                 .find(|name| Some(name) != here.as_ref());
             match next {
                 Some(name) => {
+                    m.show_needs_you();
                     m.info(format!("{name} needs you · ⏎ enters"));
                     return Some(select(m, &name));
                 }
@@ -4765,6 +4767,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Flat;
         with_scopes(&mut m);
+        m.panel = Panel::Changes { file: 0 };
         update(&mut m, key(KeyCode::Char(']')));
         m.panel = Panel::Changes { file: 1 };
         update(&mut m, key(KeyCode::Char('[')));
@@ -6682,7 +6685,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_agents_come_before_finished_ones_and_lead_the_overview() {
+    fn blocked_agents_come_before_finished_ones() {
         use agent_core::activity::State;
         let mut m = two_live();
         m.activities
@@ -6697,27 +6700,31 @@ mod tests {
             "asking beats an older done"
         );
         assert_eq!(m.attention().title(), "◆1 ✓1 · agent");
+    }
+
+    #[test]
+    fn an_agent_that_needs_you_stays_under_its_repo_in_the_agents_tab() {
+        let mut m = two_live();
         update(&mut m, key(KeyCode::Char('[')));
-        let rows = m.rows();
-        assert_eq!(rows[0], Row::Header(crate::model::Group::NeedsYou));
-        assert_eq!(
-            rows[1],
-            Row::Grouped(crate::model::Group::NeedsYou, name("fix"))
+        assert_eq!(m.view, View::Overview);
+        let before = m.rows();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(name("fix"), asking("rm?", 5))])),
         );
-        update(&mut m, key(KeyCode::Char('j')));
-        update(&mut m, key(KeyCode::Char('j')));
-        update(&mut m, key(KeyCode::Char('j')));
+        assert_eq!(m.rows(), before, "no row moves when an agent needs you");
         assert!(
-            !m.rows()
-                .iter()
-                .any(|r| matches!(r, Row::Entry { name, .. } if name.as_str() == "fix")),
-            "listed under Needs you, not again under its repo: {:?}",
+            m.rows().contains(&Row::Entry {
+                name: name("fix"),
+                place: crate::model::Placement::Nested,
+            }),
+            "{:?}",
             m.rows()
         );
     }
 
     #[test]
-    fn the_selection_follows_an_agent_into_and_out_of_needs_you() {
+    fn the_selection_stays_on_an_agent_as_it_comes_to_need_you_and_stops() {
         use agent_core::activity::State;
         let mut m = two_live();
         update(&mut m, key(KeyCode::Char('[')));
@@ -6726,38 +6733,42 @@ mod tests {
             &mut m,
             Msg::Activities(HashMap::from([(name("fix"), asking("rm?", 5))])),
         );
-        assert_eq!(
-            m.cursor(),
-            Some(&Cursor::Grouped(crate::model::Group::NeedsYou, name("fix")))
-        );
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+        assert_eq!(m.view, View::Overview);
         update(
             &mut m,
             Msg::Activities(HashMap::from([(name("fix"), reported(State::Idle, 0))])),
         );
         assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+        assert_eq!(m.view, View::Overview);
     }
 
     #[test]
-    fn tab_cycles_agents_repo_pinned_and_back() {
+    fn tab_cycles_needs_you_agents_repo_pinned_and_back() {
+        use crate::model::Tab;
         let mut m = model(&["fix"]);
         m.view = View::Overview;
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.view, View::Focus);
+        assert_eq!(m.view.tab(), Tab::Focus);
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.view, View::Pinned);
+        assert_eq!(m.view.tab(), Tab::Pinned);
         assert_eq!(
             m.cursor(),
             Some(&Cursor::Entry(name("fix"))),
             "the selected agent is pinned, so it stays selected"
         );
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.view, View::Overview);
+        assert_eq!(m.view.tab(), Tab::NeedsYou);
+        update(&mut m, key(KeyCode::Char(']')));
+        assert_eq!(m.view.tab(), Tab::Overview);
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.view, View::Pinned);
+        assert_eq!(m.view.tab(), Tab::NeedsYou);
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.view, View::Focus);
+        assert_eq!(m.view.tab(), Tab::Pinned);
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.view, View::Overview);
+        assert_eq!(m.view.tab(), Tab::Focus);
+        update(&mut m, key(KeyCode::Char('[')));
+        assert_eq!(m.view.tab(), Tab::Overview);
     }
 
     #[test]
@@ -6767,7 +6778,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_tab_lists_pins_then_the_other_agents_that_need_you() {
+    fn the_pinned_tab_lists_only_pins_whoever_needs_you() {
         let mut m = model(&["api"]);
         update(&mut m, key(KeyCode::Char(']')));
         let pin = Row::Entry {
@@ -6784,19 +6795,8 @@ mod tests {
             &mut m,
             Msg::Activities(HashMap::from([(name("fix"), asking("rm?", 5))])),
         );
-        assert_eq!(
-            m.rows(),
-            vec![
-                pin,
-                Row::Header(crate::model::Group::NeedsYou),
-                Row::Grouped(crate::model::Group::NeedsYou, name("fix")),
-            ]
-        );
-        assert_eq!(
-            m.extent().rows,
-            5,
-            "the Needs you header and all four entries, pinned or not"
-        );
+        assert_eq!(m.rows(), vec![pin]);
+        assert_eq!(m.extent().rows, 1, "only the pins");
     }
 
     #[test]
@@ -6818,11 +6818,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_pinned_tab_selects_nothing_and_a_repo_pick_leaves_it() {
+    fn an_empty_pinned_tab_highlights_nothing_and_a_repo_pick_leaves_it() {
         let mut m = model(&[]);
         update(&mut m, key(KeyCode::Char(']')));
         assert_eq!(m.rows(), Vec::new());
-        assert_eq!(m.cursor(), None, "nothing to select");
+        assert_eq!(m.cursor(), None, "no row to highlight");
         update(&mut m, key(KeyCode::Char('p')));
         assert!(matches!(m.overlay, Overlay::Picker(_)));
         for c in "api".chars() {
@@ -6834,7 +6834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_tab_falls_back_to_needs_you_when_nothing_is_pinned() {
+    fn the_pinned_tab_highlights_nothing_when_nothing_is_pinned_whoever_needs_you() {
         let mut m = model(&[]);
         update(
             &mut m,
@@ -6843,11 +6843,121 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("api")));
         update(&mut m, key(KeyCode::Char(']')));
         assert_eq!(m.view, View::Pinned);
-        assert_eq!(
-            m.cursor(),
-            Some(&Cursor::Grouped(crate::model::Group::NeedsYou, name("fix")))
+        assert_eq!(m.cursor(), None);
+    }
+
+    /// What [0], [2] and [3] follow: the agent they show, the session in
+    /// the pane and [3]'s files.
+    fn following(m: &Model) -> (Option<String>, Option<String>, Vec<String>) {
+        (
+            m.selected_entry().map(|e| e.name().to_string()),
+            m.pane.session().map(ToString::to_string),
+            tree_labels(m),
+        )
+    }
+
+    /// `fix` selected in the repo tab, shown in [0] with files in [3].
+    fn showing_fix(pins: &[&str]) -> Model {
+        let mut m = model(pins);
+        m.changes_view = ChangesView::Flat;
+        with_scopes(&mut m);
+        m.set_cursor(Cursor::Entry(name("fix")));
+        crate::fixtures::connect(&mut m, "fix", Mode::Nav);
+        m
+    }
+
+    fn after_the_preview(m: &mut Model) {
+        let due = later(m, crate::model::PREVIEW_DEBOUNCE);
+        tick_at(m, due);
+    }
+
+    #[test]
+    fn an_empty_needs_you_tab_keeps_showing_the_agent_selected_before() {
+        let mut m = showing_fix(&[]);
+        let before = following(&m);
+        assert_eq!(before.0.as_deref(), Some("fix"));
+        assert_eq!(before.1.as_deref(), Some("fix"));
+        assert!(!before.2.is_empty(), "[3] lists fix's files");
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        after_the_preview(&mut m);
+        assert_eq!(m.view.tab(), crate::model::Tab::NeedsYou);
+        assert_eq!(m.rows(), Vec::new());
+        assert_eq!(m.cursor(), None, "no row to highlight");
+        assert_eq!(following(&m), before);
+        update(&mut m, key(KeyCode::Char(']')));
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+    }
+
+    #[test]
+    fn an_empty_pinned_tab_keeps_showing_the_agent_selected_before() {
+        let mut m = showing_fix(&[]);
+        let before = following(&m);
+        update(&mut m, key(KeyCode::Char(']')));
+        after_the_preview(&mut m);
+        assert_eq!(m.view, View::Pinned);
+        assert_eq!(m.cursor(), None, "no row to highlight");
+        assert_eq!(following(&m), before);
+        let snapshot = m.snapshot().expect("loaded").clone();
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        assert_eq!(following(&m), before, "survives a refresh");
+    }
+
+    #[test]
+    fn unpinning_the_last_pin_keeps_showing_it() {
+        let mut m = showing_fix(&["fix"]);
+        update(&mut m, key(KeyCode::Char(']')));
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+        let before = following(&m);
+        update(
+            &mut m,
+            Msg::Snapshot(Ok((
+                model(&[]).snapshot().expect("loaded").clone(),
+                Vec::new(),
+            ))),
         );
-        assert!(m.items().contains(m.cursor().expect("selected")));
+        after_the_preview(&mut m);
+        assert_eq!(m.view, View::Pinned);
+        assert_eq!(m.cursor(), None);
+        assert_eq!(following(&m), before);
+    }
+
+    #[test]
+    fn keys_act_on_the_agent_an_empty_tab_keeps_showing() {
+        let mut m = showing_fix(&[]);
+        update(&mut m, key(KeyCode::Char(']')));
+        let effects = update(&mut m, key(KeyCode::Char('m')));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Job(Job::Pin(pinned))] if pinned.as_str() == "fix"
+        ));
+        update(&mut m, key(KeyCode::Char('V')));
+        assert!(m.marks().is_none(), "no card to put the mark on");
+    }
+
+    #[test]
+    fn a_row_arriving_in_an_empty_needs_you_tab_waits_for_the_user_to_select_it() {
+        let mut m = two_live();
+        m.set_cursor(Cursor::Entry(name("web")));
+        crate::fixtures::connect(&mut m, "web", Mode::Nav);
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        let before = following(&m);
+        assert_eq!(before.1.as_deref(), Some("web"));
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(name("fix"), asking("rm?", 5))])),
+        );
+        after_the_preview(&mut m);
+        assert_eq!(inbox(&m), ["fix"]);
+        assert_eq!(m.cursor(), None);
+        assert_eq!(following(&m), before, "nothing moves on its own");
+        update(&mut m, key(KeyCode::Char('j')));
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+        assert_eq!(
+            m.selected_entry().map(|e| e.name().to_string()).as_deref(),
+            Some("fix")
+        );
     }
 
     #[test]
@@ -6868,11 +6978,168 @@ mod tests {
     }
 
     #[test]
+    fn an_unpinned_agent_being_seen_never_moves_the_user_off_the_pinned_tab() {
+        use agent_core::activity::State;
+        let mut m = model(&["api"]);
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(
+                name("fix"),
+                reported(State::Done { summary: None }, 30),
+            )])),
+        );
+        update(&mut m, key(KeyCode::Char(']')));
+        assert_eq!(m.view, View::Pinned);
+        let hovered = m.cursor().cloned();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(name("fix"), reported(State::Idle, 0))])),
+        );
+        tick(&mut m);
+        assert_eq!(m.view, View::Pinned, "the tab is the user's to change");
+        assert_eq!(m.cursor().cloned(), hovered, "and so is the cursor");
+    }
+
+    fn waiting_on_fix_and_web() -> Model {
+        use agent_core::activity::State;
+        let mut m = two_live();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([
+                (name("fix"), asking("rm?", 5)),
+                (name("web"), reported(State::Done { summary: None }, 600)),
+            ])),
+        );
+        m
+    }
+
+    fn inbox(m: &Model) -> Vec<String> {
+        m.rows()
+            .iter()
+            .map(|row| match row {
+                Row::Entry {
+                    name,
+                    place: crate::model::Placement::Inbox,
+                } => name.to_string(),
+                other => panic!("not a Needs you row: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_needs_you_tab_lists_who_needs_you_in_the_order_a_visits_them() {
+        let mut m = waiting_on_fix_and_web();
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        assert_eq!(m.view.tab(), crate::model::Tab::NeedsYou);
+        assert_eq!(inbox(&m), ["fix", "web"]);
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+    }
+
+    #[test]
+    fn a_row_stays_put_in_the_needs_you_tab_when_its_agent_stops_needing_you() {
+        use agent_core::activity::State;
+        let mut m = waiting_on_fix_and_web();
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('j')));
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("web"))));
+        let mut seen = m.activities.clone().expect("reported");
+        seen.insert(name("web"), reported(State::Idle, 0));
+        seen.insert(name("fix"), reported(State::Idle, 0));
+        update(&mut m, Msg::Activities(seen));
+        tick(&mut m);
+        assert_eq!(m.view.tab(), crate::model::Tab::NeedsYou);
+        assert_eq!(inbox(&m), ["fix", "web"], "both keep their rows");
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("web"))));
+        assert_eq!(m.needs_you(), Vec::<SessionName>::new());
+    }
+
+    #[test]
+    fn an_agent_that_comes_to_need_you_in_the_needs_you_tab_is_added_at_the_bottom() {
+        use agent_core::activity::State;
+        let mut m = two_live();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(
+                name("web"),
+                reported(State::Done { summary: None }, 600),
+            )])),
+        );
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        assert_eq!(inbox(&m), ["web"]);
+        let mut next = m.activities.clone().expect("reported");
+        next.insert(name("fix"), asking("rm?", 5));
+        update(&mut m, Msg::Activities(next));
+        assert_eq!(
+            inbox(&m),
+            ["web", "fix"],
+            "after the rows already there, though asking comes first in `a`'s order"
+        );
+        assert_eq!(
+            m.cursor(),
+            Some(&Cursor::Entry(name("web"))),
+            "the cursor stays"
+        );
+    }
+
+    #[test]
+    fn leaving_the_needs_you_tab_and_coming_back_lists_it_afresh() {
+        use agent_core::activity::State;
+        let mut m = two_live();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(
+                name("web"),
+                reported(State::Done { summary: None }, 600),
+            )])),
+        );
+        update(&mut m, key(KeyCode::Char('[')));
+        update(&mut m, key(KeyCode::Char('[')));
+        let mut next = m.activities.clone().expect("reported");
+        next.insert(name("fix"), asking("rm?", 5));
+        update(&mut m, Msg::Activities(next.clone()));
+        assert_eq!(inbox(&m), ["web", "fix"]);
+        next.insert(name("web"), reported(State::Idle, 0));
+        update(&mut m, Msg::Activities(next));
+        assert_eq!(inbox(&m), ["web", "fix"]);
+        update(&mut m, key(KeyCode::Char(']')));
+        update(&mut m, key(KeyCode::Char('[')));
+        assert_eq!(inbox(&m), ["fix"], "only who needs you now, in order");
+    }
+
+    #[test]
+    fn a_lands_in_the_needs_you_tab_on_the_most_urgent_agent() {
+        let mut m = waiting_on_fix_and_web();
+        assert_eq!(m.view, View::Focus);
+        update(&mut m, key(KeyCode::Char('a')));
+        assert_eq!(m.view.tab(), crate::model::Tab::NeedsYou);
+        assert_eq!(inbox(&m), ["fix", "web"]);
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
+    }
+
+    #[test]
+    fn selecting_an_agent_the_needs_you_tab_lacks_moves_to_the_agents_tab() {
+        let mut m = two_live();
+        update(
+            &mut m,
+            Msg::Activities(HashMap::from([(name("fix"), asking("rm?", 5))])),
+        );
+        update(&mut m, key(KeyCode::Char('a')));
+        assert_eq!(m.view.tab(), crate::model::Tab::NeedsYou);
+        m.set_cursor(Cursor::Entry(name("web")));
+        assert_eq!(m.view, View::Overview);
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("web"))));
+    }
+
+    #[test]
     fn a_full_tab_cycle_comes_back_to_the_agent_the_pinned_tab_lacked() {
         let mut m = model(&["api"]);
         assert_eq!(m.cursor(), Some(&Cursor::Entry(name("fix"))));
         update(&mut m, key(KeyCode::Char(']')));
         assert_eq!(m.cursor(), Some(&Cursor::Entry(name("api"))));
+        update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Char(']')));
         assert_eq!(m.view, View::Focus);
@@ -6890,7 +7157,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_tab_opens_on_the_first_pin_not_a_needs_you_row() {
+    fn the_pinned_tab_opens_on_its_first_pin() {
         let mut m = model(&["web"]);
         update(
             &mut m,
@@ -6976,6 +7243,7 @@ mod tests {
         assert_eq!(m.cursor(), Some(&pin));
         update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Char(']')));
+        update(&mut m, key(KeyCode::Char(']')));
         assert_eq!(m.view, View::Focus);
         assert_eq!(m.cursor(), Some(&pin), "the gone agent is forgotten");
     }
@@ -7040,14 +7308,13 @@ mod tests {
     fn listed(m: &Model) -> Vec<String> {
         m.rows()
             .iter()
-            .filter_map(|row| match row {
-                Row::Entry { name, .. } => Some(name.to_string()),
-                Row::Repo { key, .. } => Some(format!(
+            .map(|row| match row {
+                Row::Entry { name, .. } => name.to_string(),
+                Row::Repo { key, .. } => format!(
                     "repo {}",
                     key.root()
                         .map_or(String::new(), |r| r.path().display().to_string())
-                )),
-                Row::Grouped(..) | Row::Header(_) | Row::Elsewhere(_) => None,
+                ),
             })
             .collect()
     }
@@ -7096,8 +7363,7 @@ mod tests {
         update(&mut m, key(KeyCode::Char('[')));
         assert_eq!(m.view, View::Overview);
         assert_eq!(listed(&m), ["repo /src/api", "fix"], "web has no session");
-        update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.view, View::Pinned);
+        m.show_view(crate::model::Tab::Pinned);
         assert_eq!(listed(&m), ["web"], "pins show whatever their state");
         assert_eq!(m.hidden(), 0, "the filter doesn't apply here");
     }

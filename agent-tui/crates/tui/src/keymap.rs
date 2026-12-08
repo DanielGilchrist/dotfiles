@@ -13,7 +13,7 @@ use std::num::NonZeroUsize;
 use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
-use crate::model::{LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, View, Visibility};
+use crate::model::{LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, View, Visibility};
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
 use agent_core::model::Entry;
@@ -238,7 +238,7 @@ pub enum Feed {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
-    /// The pinned tab lists every pin whatever the filter.
+    /// The pinned and needs you tabs list theirs whatever the filter.
     Absent,
     Offered(&'static str),
     /// Worth a footer slot of its own: something is hidden, or everything is shown.
@@ -406,10 +406,11 @@ impl Situation {
                     }
                 }
             },
-            next_tab: match m.view.next() {
-                View::Focus => "tab: repo",
-                View::Overview => "tab: agents",
-                View::Pinned => "tab: pinned",
+            next_tab: match m.view.tab().next() {
+                Tab::NeedsYou => "tab: inbox",
+                Tab::Focus => "tab: repo",
+                Tab::Overview => "tab: agents",
+                Tab::Pinned => "tab: pinned",
             },
             marked: m.marks().map(|marks| marks.count()),
         }
@@ -459,7 +460,7 @@ impl Situation {
     }
 
     fn toggle(m: &Model) -> Toggle {
-        if m.view == View::Pinned {
+        if matches!(m.view, View::Pinned | View::NeedsYou(_)) {
             return Toggle::Absent;
         }
         let label = match m.visibility {
@@ -874,7 +875,7 @@ pub const BINDINGS: &[Binding] = &[
         AGENTS,
         RankBy(|_| Some(6)),
         By(|s| Some(s.next_tab)),
-        "Cycle [1]'s tabs: the repo, all agents, pinned. The footer names the next one.",
+        "Cycle [1]'s tabs: needs you, all agents, the repo, pinned. The footer names the next one.",
     ),
     Binding::new(
         &["[", "]"],
@@ -905,7 +906,7 @@ pub const BINDINGS: &[Binding] = &[
             Toggle::Absent => None,
             Toggle::Offered(label) | Toggle::Worth(label) => Some(label),
         }),
-        "Show every checkout, or only those with a session. The pinned tab always lists every pin.",
+        "Show every checkout, or only those with a session. The pinned tab always lists every pin, and needs you every agent waiting.",
     ),
     Binding::new(
         &["Esc"],
@@ -1126,7 +1127,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         Hidden,
         Say("select next needing you"),
-        "Select the agent that needs you most, asking, then failed, then finished, and show it in [0]. ⏎ or i enters it. The count at the right edge says how many.",
+        "Go to the inbox on the agent that needs you most, asking, then failed, then finished, and show it in [0]. ⏎ or i enters it. The count at the right edge says how many.",
     ),
     Binding::new(
         &["{", "}"],

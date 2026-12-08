@@ -14,13 +14,13 @@ use agent_core::model::Unstartable;
 
 /// `V` in [1]: marks the agent under the cursor, or unmarks it.
 pub(super) fn toggle(m: &mut Model) {
-    match (m.selected_entry().map(|e| e.name().clone()), m.cursor()) {
-        (Some(name), _) => {
+    match m.cursor().cloned() {
+        Some(Cursor::Entry(name)) => {
             let tracked = m.track(&name);
             tracked.mark = tracked.mark.toggled();
         }
-        (None, Some(Cursor::Repo(_))) => m.info("only agents can be marked"),
-        (None, _) => m.info("select an agent to mark"),
+        Some(Cursor::Repo(_)) => m.info("only agents can be marked"),
+        None => m.info("select an agent to mark"),
     }
 }
 

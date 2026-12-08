@@ -28,8 +28,8 @@ use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
     AgentStatus, Areas, Blocked, Confirm, Derived, Drawn, Enter, Field, FleetAsk, Focus, FormKind,
     HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
-    Overlay, Pane, Peek, Phase, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk, Row, Screen,
-    StatusKind, Submission, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
+    Overlay, Pane, Peek, Phase, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk, Screen,
+    StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
     elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
@@ -42,10 +42,10 @@ mod page;
 mod sidebar;
 pub(crate) use sidebar::activity_message;
 
-const SIDEBAR_MAX: u16 = 48;
+const SIDEBAR_MAX: u16 = 60;
 const SIDEBAR_MIN: u16 = 28;
 /// The sidebar's share of the width, in percent, between the bounds above.
-const SIDEBAR_SHARE: u32 = 24;
+const SIDEBAR_SHARE: u32 = 28;
 
 const TASK_ROWS: usize = 6;
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -462,9 +462,12 @@ fn panel<'a>(
         .title_bottom(Line::from(corner).right_aligned())
 }
 
-/// The tab strip needs the repo name at its shortest, the two fixed tabs
-/// and the separators.
-const TABS_MIN: usize = 4 + NAME_MIN + 18;
+/// The tab strip needs `[1] `, the repo name at its shortest, the three
+/// fixed tabs with their separators, and room for a two-digit Inbox count.
+const TABS_MIN: usize = 4 + NAME_MIN + FIXED_TABS + 3;
+
+/// `Inbox`, `Agents`, `Pinned` and the three ` · ` between the four tabs.
+const FIXED_TABS: usize = 26;
 
 /// `[1]` then the tabs, lazygit-style: the active one BOLD, the others
 /// plain with a DIM `·` between. The form follows the width alone, so
@@ -475,47 +478,49 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         return vec![Span::raw("[1] "), Span::styled("Loading…", dim())];
     };
     let repo = m.selected().map(|(repo, _)| repo.name().into_owned());
-    let name = |view: View, room: usize| match view {
-        View::Focus => repo.as_deref().map(|r| truncate_end(r, room)),
-        View::Overview => Some("Agents".into()),
-        View::Pinned => Some("Pinned".into()),
+    let waiting = m.needs_you().len();
+    let name = |tab: Tab, room: usize| match tab {
+        Tab::NeedsYou if waiting > 0 => Some(format!("Inbox {waiting}")),
+        Tab::NeedsYou => Some("Inbox".into()),
+        Tab::Focus => repo.as_deref().map(|r| truncate_end(r, room)),
+        Tab::Overview => Some("Agents".into()),
+        Tab::Pinned => Some("Pinned".into()),
     };
     if width < TABS_MIN || repo.is_none() {
         let mut title = vec![Span::raw("[1]")];
-        if let Some(active) = name(m.view, width.saturating_sub(4)) {
+        if let Some(active) = name(m.view.tab(), width.saturating_sub(4)) {
             title.push(Span::raw(" "));
             title.push(Span::styled(active, bold()));
         }
         return title;
     }
     let mut tabs = vec![Span::raw("[1] ")];
-    for (i, view) in View::ALL.into_iter().enumerate() {
+    let counted = match waiting {
+        0 => 0,
+        n => n.to_string().len() + 1,
+    };
+    for (i, tab) in Tab::ALL.into_iter().enumerate() {
         if i > 0 {
             tabs.push(Span::styled(" · ", dim()));
         }
         // An explicit default colour keeps the inactive tabs out of the
         // focused panel's accent, which would read them as one title.
-        let style = if view == m.view {
+        let style = if tab == m.view.tab() {
             bold()
         } else {
             Style::new().fg(Color::Reset)
         };
-        tabs.extend(name(view, width - (TABS_MIN - NAME_MIN)).map(|n| Span::styled(n, style)));
+        let room = width.saturating_sub(4 + FIXED_TABS + counted).max(1);
+        tabs.extend(name(tab, room).map(|n| Span::styled(n, style)));
     }
     tabs
 }
 
 /// `3 of 7`: where the selection is in the list, in the border's colour.
-/// Agents listed from other repos count, though they can't be selected.
 /// While the filter hides entries, a DIM `+7 hidden` leads it when `width`
 /// has room.
 fn sidebar_count(m: &Model, border: Style, width: usize) -> Vec<Span<'static>> {
     let items = m.items();
-    let elsewhere = m
-        .rows()
-        .iter()
-        .filter(|r| matches!(r, Row::Elsewhere(_)))
-        .count();
     let mut corner = Vec::new();
     let hidden = m.hidden();
     if hidden > 0 && width >= HIDDEN_MIN {
@@ -526,7 +531,7 @@ fn sidebar_count(m: &Model, border: Style, width: usize) -> Vec<Span<'static>> {
             corner.push(Span::styled(" · ", dim()));
         }
         corner.push(Span::styled(
-            format!("{} of {}", i + 1, items.len() + elsewhere),
+            format!("{} of {}", i + 1, items.len()),
             border,
         ));
     }
@@ -627,8 +632,10 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             .windows()
             .map_or_else(|| banner(&Windows::unknown()), banner),
         (Load::Pending, ..) => Line::styled("Loading…", dim()),
-        (_, _, None) if m.view == View::Pinned => Line::styled("Nothing pinned", dim()),
-        (_, _, None) => action("n", "new agent".into()),
+        (_, _, None) => match nothing_listed(&m.view) {
+            Some(said) => Line::styled(said, dim()),
+            None => action("n", "new agent".into()),
+        },
         (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
             Reach::Own => Line::styled("this TUI runs here", dim()),
@@ -652,6 +659,15 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         },
     };
     centered(frame, area, vec![line]);
+}
+
+/// What a tab that can list nothing says when it does.
+fn nothing_listed(view: &View) -> Option<&'static str> {
+    match view {
+        View::Pinned => Some("Nothing pinned"),
+        View::NeedsYou(_) => Some("Nothing needs you"),
+        View::Overview | View::Focus => None,
+    }
 }
 
 /// A status-bar hint. Lower `rank` is dropped first when space runs out.

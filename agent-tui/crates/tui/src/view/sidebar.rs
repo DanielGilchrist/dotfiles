@@ -20,8 +20,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
-    line_width, name_style, palette, panel, scroll, sidebar_count, sidebar_focused, sidebar_title,
-    spinner, success, truncate_end, truncate_start, warning,
+    line_width, name_style, nothing_listed, palette, panel, scroll, sidebar_count, sidebar_focused,
+    sidebar_title, spinner, success, truncate_end, truncate_start, warning,
 };
 use crate::cause::Cause;
 use crate::model::{
@@ -353,14 +353,11 @@ enum Title {
     Label,
     /// By its label, indented under its open repo.
     Child,
-    /// By its label, with its repo on the right, under a Needs you header.
-    Grouped(String),
-    /// By its label, with its repo on the right and no header above it,
-    /// as in the Pinned tab.
+    /// By its label, with its repo on the right, as in the Needs you tab.
+    Inbox(String),
+    /// By its label, with its repo on the right, as in the Pinned tab,
+    /// where every card is pinned.
     Pinned(String),
-    /// Like [`Title::Grouped`], for an agent from another repo listed in
-    /// Focus. It never takes a second line, so it can't change the tier.
-    Elsewhere(String),
     /// By its repo, standing in for a repo with no other entry.
     Repo(String),
 }
@@ -368,8 +365,8 @@ enum Title {
 impl Title {
     fn indent(&self) -> &'static str {
         match self {
-            Self::Label | Self::Repo(_) | Self::Pinned(_) => "",
-            Self::Child | Self::Grouped(_) | Self::Elsewhere(_) => "  ",
+            Self::Label | Self::Repo(_) | Self::Pinned(_) | Self::Inbox(_) => "",
+            Self::Child => "  ",
         }
     }
 }
@@ -432,7 +429,7 @@ impl<'m> Deck<'m> {
         let heard = m.activity(entry.name()).map_or(m.clock.wall, |a| a.heard);
         let commands = m.commands(entry);
         let gist = Gist::of(&status, heard, m.clock.wall, commands.clone())
-            .filter(|_| !matches!(title, Title::Elsewhere(_)) && self.has_line2(entry.name()));
+            .filter(|_| self.has_line2(entry.name()));
         let subagents = match gist {
             Some(Gist::Delegating { .. }) => None,
             _ => m.subagents(entry),
@@ -458,7 +455,8 @@ impl<'m> Deck<'m> {
     }
 
     /// Glyph and name, then `↳n` while subagents run and `⌁n` while commands
-    /// do, each unless line 2 says so. On the right: the repo in a group, the time in state, the pin
+    /// do, each unless line 2 says so. On the right: the repo in the Needs
+    /// you and Pinned tabs, the time in state, the pin
     /// and a shared marker. When the name would get fewer than
     /// [`NAME_MIN`] columns, the repo goes first, then a finished agent's
     /// time.
@@ -487,7 +485,7 @@ impl<'m> Deck<'m> {
                     left.push(Span::styled(format!(" {branch}"), dim()));
                 }
             }
-            Title::Grouped(name) | Title::Elsewhere(name) | Title::Pinned(name) => {
+            Title::Inbox(name) | Title::Pinned(name) => {
                 left.push(Span::styled(entry.label().to_string(), style));
                 repo = match self.form {
                     Form::Long => Some(name),
@@ -539,19 +537,20 @@ impl<'m> Deck<'m> {
     }
 
     fn repo_line(&self, repo: &Repo, fold: Fold, selected: bool) -> Line<'static> {
-        let (live, exited) = match fold {
-            Fold::Closed => settled_counts(self.m, repo),
-            Fold::Open => (0, 0),
+        let counts = match fold {
+            Fold::Closed => RepoCounts::of(self.m, repo),
+            Fold::Open => RepoCounts::default(),
         };
-        let mut right = Vec::new();
-        for (n, g, style) in [(live, "●", Style::new()), (exited, "○", dim())] {
-            if n > 0 {
-                if !right.is_empty() {
-                    right.push(Span::raw("  "));
-                }
-                right.push(Span::styled(format!("{g} {n}"), style));
-            }
-        }
+        let strong = |style: Style| style.add_modifier(Modifier::BOLD);
+        let waiting = [
+            (counts.asking, "◆", strong(warning())),
+            (counts.failed, "!", strong(error())),
+            (counts.done, "✓", strong(success())),
+        ];
+        let settled = [
+            (counts.live, "●", Style::new()),
+            (counts.exited, "○", dim()),
+        ];
         let name = Span::styled(
             repo.name().into_owned(),
             if selected { bold() } else { Style::new() },
@@ -560,6 +559,14 @@ impl<'m> Deck<'m> {
             Fold::Open => "▾ ",
             Fold::Closed => "▸ ",
         };
+        let mut right = glyph_counts(&[&waiting[..], &settled[..]].concat());
+        if self
+            .content
+            .saturating_sub(arrow.width() + line_width(&right) + 1)
+            < NAME_MIN
+        {
+            right = glyph_counts(&waiting);
+        }
         justify(vec![Span::styled(arrow, dim()), name], right, self.content)
     }
 
@@ -740,24 +747,51 @@ fn time_in_state(status: &AgentStatus, now: SystemTime) -> Vec<Span<'static>> {
     }
 }
 
-/// A collapsed repo's live and exited agents, leaving out those already
-/// listed under Needs you.
-fn settled_counts(m: &Model, repo: &Repo) -> (usize, usize) {
-    repo.entries()
-        .iter()
-        .filter(|entry| m.active(entry))
-        .fold((0, 0), |(live, exited), entry| match m.status(entry) {
-            AgentStatus::Idle
-            | AgentStatus::Starting { .. }
-            | AgentStatus::Restarting
-            | AgentStatus::Working { .. }
-            | AgentStatus::Interrupted { .. } => (live + 1, exited),
-            AgentStatus::Exited => (live, exited + 1),
-            AgentStatus::NoSession
-            | AgentStatus::Asking { .. }
-            | AgentStatus::Failed { .. }
-            | AgentStatus::Done { .. } => (live, exited),
-        })
+/// Each nonzero count after its glyph, two spaces apart: `◆ 1  ● 2`.
+fn glyph_counts(counts: &[(usize, &'static str, Style)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (n, glyph, style) in counts {
+        if *n > 0 {
+            if !spans.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(format!("{glyph} {n}"), *style));
+        }
+    }
+    spans
+}
+
+/// A collapsed repo's agents by what their glyph would say: those that need
+/// you by kind, then the other live ones and the exited ones.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RepoCounts {
+    asking: usize,
+    failed: usize,
+    done: usize,
+    live: usize,
+    exited: usize,
+}
+
+impl RepoCounts {
+    fn of(m: &Model, repo: &Repo) -> Self {
+        let mut counts = Self::default();
+        for entry in repo.entries().iter().filter(|entry| m.active(entry)) {
+            let slot = match m.status(entry) {
+                AgentStatus::Asking { .. } => &mut counts.asking,
+                AgentStatus::Failed { .. } => &mut counts.failed,
+                AgentStatus::Done { .. } => &mut counts.done,
+                AgentStatus::Idle
+                | AgentStatus::Starting { .. }
+                | AgentStatus::Restarting
+                | AgentStatus::Working { .. }
+                | AgentStatus::Interrupted { .. } => &mut counts.live,
+                AgentStatus::Exited => &mut counts.exited,
+                AgentStatus::NoSession => continue,
+            };
+            *slot += 1;
+        }
+        counts
+    }
 }
 
 /// The mark in a row's first column for what the cursor is on. It takes the
@@ -1155,7 +1189,7 @@ struct Counted {
 /// The list's lines with the row each belongs to, the selected card's
 /// lines, and how much of its agent's gist that card shows.
 struct List {
-    lines: Vec<(Line<'static>, Option<Cursor>)>,
+    lines: Vec<(Line<'static>, Cursor)>,
     selected: Option<Range<usize>>,
     card: Shown,
 }
@@ -1169,48 +1203,37 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
     };
     for row in rows {
         let row_cursor = row.cursor();
-        let selected = row_cursor.is_some() && row_cursor.as_ref() == cursor;
+        let selected = Some(&row_cursor) == cursor;
         let lines = match row {
-            Row::Header(group) => vec![justify(
-                vec![
-                    Span::styled("▾ ", dim()),
-                    Span::styled(group.title(), dim()),
-                ],
-                Vec::new(),
-                deck.content,
-            )],
             Row::Repo { key, fold } => match snapshot.repo(key) {
                 Some(repo) => vec![deck.repo_line(repo, *fold, selected)],
                 None => continue,
             },
-            Row::Grouped(_, name) | Row::Entry { name, .. } | Row::Elsewhere(name) => {
+            Row::Entry { name, place } => {
                 let Some((repo, entry)) = snapshot.entry(name) else {
                     continue;
                 };
                 let repo_name = repo.name().into_owned();
-                let title = match row {
-                    Row::Entry {
-                        place: Placement::Solo,
-                        ..
-                    } => Title::Repo(repo_name),
-                    Row::Elsewhere(_) => Title::Elsewhere(repo_name),
-                    Row::Entry {
-                        place: Placement::Pinned,
-                        ..
-                    } if repo_name != entry.label() => Title::Pinned(repo_name),
-                    Row::Grouped(..) if repo_name != entry.label() => Title::Grouped(repo_name),
-                    Row::Grouped(..)
-                    | Row::Entry {
-                        place: Placement::Nested,
-                        ..
-                    } => Title::Child,
-                    _ => Title::Label,
+                let beside = repo_name != entry.label();
+                let title = match place {
+                    Placement::Solo => Title::Repo(repo_name),
+                    Placement::Pinned if beside => Title::Pinned(repo_name),
+                    Placement::Inbox if beside => Title::Inbox(repo_name),
+                    Placement::Nested => Title::Child,
+                    Placement::Alone | Placement::Pinned | Placement::Inbox => Title::Label,
                 };
                 let (lines, shown) = deck.card(entry, title, selected);
                 if selected {
                     list.card = shown;
                 }
-                lines
+                match place {
+                    Placement::Inbox if deck.m.status(entry).urgency().is_none() => faded(lines),
+                    Placement::Inbox
+                    | Placement::Solo
+                    | Placement::Pinned
+                    | Placement::Nested
+                    | Placement::Alone => lines,
+                }
             }
         };
         let start = list.lines.len();
@@ -1228,6 +1251,22 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
         }
     }
     list
+}
+
+/// A Needs you row whose agent no longer needs you: kept in its place,
+/// DIM.
+fn faded(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            Line::from(
+                line.spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content, dim()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// The rows inside [1]'s border at most, leaving [2] and [3] their
@@ -1286,7 +1325,7 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
     let len = list.lines.len();
     let selected_line = list.selected.as_ref().map_or(0, |r| r.start);
     let preferred = match (&m.scroll.anchor, cursor) {
-        (Some((was, at)), Some(now)) if was.follows(now) => selected_line.saturating_sub(*at),
+        (Some((was, at)), Some(now)) if was == now => selected_line.saturating_sub(*at),
         _ => m.scroll.offset,
     };
     let offset = scroll(preferred, selected_line, room, len);
@@ -1314,8 +1353,13 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
         .take(visible)
     {
         let y = area.y + 1 + u16::try_from(i - offset).unwrap_or(0);
-        hits.extend(row.map(|c| (y, c)));
+        hits.push((y, row));
         lines.push(line);
+    }
+    if lines.is_empty()
+        && let Some(said) = nothing_listed(&m.view)
+    {
+        lines.push(Line::styled(said, dim()));
     }
     let anchor = cursor
         .cloned()
@@ -2030,7 +2074,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{fleet, name, reported};
-    use crate::model::{Group, Overlay, View, Visibility};
+    use crate::model::{Overlay, Tab, Visibility};
 
     const SIZES: [(u16, u16); 3] = [(200, 50), (100, 30), (80, 24)];
     const FLEETS: [usize; 5] = [0, 1, 2, 8, 20];
@@ -2095,9 +2139,7 @@ mod tests {
         let list = list(&deck, snapshot, &m.rows(), m.cursor());
         let mut heights = HashMap::new();
         for (_, cursor) in list.lines {
-            if let Some(cursor) = cursor {
-                *heights.entry(format!("{cursor:?}")).or_default() += 1;
-            }
+            *heights.entry(format!("{cursor:?}")).or_default() += 1;
         }
         heights
     }
@@ -2311,7 +2353,7 @@ mod tests {
         }
         assert_eq!(
             shown[0].0.trim(),
-            "b.rs                                     +2"
+            "b.rs                                             +2"
         );
         assert_eq!(shown[1].0, " ↑24 · 1 uncommitted");
         assert_eq!(shown[0].1, 1);
@@ -2567,14 +2609,12 @@ mod tests {
         };
         for size in SIZES {
             for agents in FLEETS {
-                for (view, panel) in View::ALL
+                for (view, panel) in Tab::ALL
                     .into_iter()
                     .flat_map(|view| panels().map(|panel| (view, panel)))
                 {
                     let mut m = fleet(agents);
-                    while m.view != view {
-                        m.toggle_view();
-                    }
+                    m.show_view(view);
                     m.panel = panel.clone();
                     let context = format!("{size:?}, {agents} agents, {view:?}, {panel:?}");
                     let laid = laid(&mut m, size);
@@ -2629,7 +2669,7 @@ mod tests {
         for size in SIZES {
             for agents in FLEETS {
                 let mut m = fleet(agents);
-                m.show_view(View::Overview);
+                m.show_view(Tab::Overview);
                 render(&mut m, size);
                 for _ in 0..agents.min(12) {
                     let before = heights(&m);
@@ -2649,13 +2689,11 @@ mod tests {
     fn the_tier_holds_while_agents_change_state() {
         for ((_, height), view) in SIZES
             .into_iter()
-            .flat_map(|size| View::ALL.map(|view| (size, view)))
+            .flat_map(|size| Tab::ALL.map(|view| (size, view)))
         {
             let rows = usize::from(list_room(height - 1));
             let mut m = fleet(20);
-            while m.view != view {
-                m.toggle_view();
-            }
+            m.show_view(view);
             let before = tier(m.extent(), rows);
             let everyone_done: HashMap<_, _> = m
                 .snapshot()
@@ -2675,23 +2713,26 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("heucristic0")));
         let text =
             |spans: &[Span<'_>]| spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert_eq!(m.needs_you().len(), 3);
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 29)),
+            text(&super::super::sidebar_title(&m, 40)),
             "[1] heucristic0"
         );
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 30)),
-            "[1] Agents · heucris… · Pinned"
+            text(&super::super::sidebar_title(&m, 41)),
+            "[1] Inbox 3 · Agents · heucrist… · Pinned"
         );
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 40)),
-            "[1] Agents · heucristic0 · Pinned"
+            text(&super::super::sidebar_title(&m, 43)),
+            "[1] Inbox 3 · Agents · heucristic0 · Pinned"
         );
-        m.show_view(View::Overview);
-        assert_eq!(text(&super::super::sidebar_title(&m, 29)), "[1] Agents");
-        m.show_view(View::Pinned);
-        assert_eq!(text(&super::super::sidebar_title(&m, 29)), "[1] Pinned");
-        for width in [29, 30, 40] {
+        m.show_view(Tab::Overview);
+        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Agents");
+        m.show_view(Tab::Pinned);
+        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Pinned");
+        m.show_view(Tab::NeedsYou);
+        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Inbox 3");
+        for width in [40, 41, 43] {
             let before = text(&super::super::sidebar_title(&m, width)).contains('·');
             m.set_cursor(Cursor::Entry(name("agent-tui1")));
             let after = text(&super::super::sidebar_title(&m, width)).contains('·');
@@ -2706,7 +2747,7 @@ mod tests {
     #[test]
     fn repo_children_are_indented_under_their_repo() {
         let mut m = fleet(8);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         let lines = texts(&laid(&mut m, (200, 50)).list.lines);
         let repo = lines
             .iter()
@@ -2722,7 +2763,15 @@ mod tests {
             after_gutter(&lines[repo + 2]).starts_with("    "),
             "line 2 sits under the name"
         );
-        assert!(lines[1].starts_with("   ◆ heucristic0"), "{}", lines[1]);
+        let heucristic = lines
+            .iter()
+            .position(|l| l.contains("▾ heucristic0"))
+            .expect("listed under its repo, waiting or not");
+        assert!(
+            after_gutter(&lines[heucristic + 1]).starts_with("  ◆ heucristic0"),
+            "{}",
+            lines.join("\n")
+        );
     }
 
     #[test]
@@ -2764,17 +2813,13 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_leaving_needs_you_keeps_its_row_when_the_list_scrolls() {
+    fn a_selected_agent_that_stops_needing_you_keeps_its_row_when_the_list_scrolls() {
         let size = (80, 24);
         let mut m = fleet(80);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         render(&mut m, size);
         let agent = name("auth-refresh-2");
         m.set_cursor(Cursor::Entry(agent.clone()));
-        assert_eq!(
-            m.cursor(),
-            Some(&Cursor::Grouped(Group::NeedsYou, agent.clone()))
-        );
         render(&mut m, size);
         let row = |m: &Model| {
             m.areas
@@ -2797,7 +2842,7 @@ mod tests {
     #[test]
     fn the_agent_panel_shows_state_tree_and_staleness() {
         let mut m = fleet(8);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         let mut activities = m.activities.clone().expect("succeeds");
         activities.insert(
             name("payroll-fix-3"),
@@ -2831,7 +2876,11 @@ mod tests {
             .filter(|l| l.trim_start().starts_with(['├', '└']))
             .collect();
         assert_eq!(tree.len(), 3, "{}", lines.join("\n"));
-        assert!(tree[2].contains("Adversarial review:…  general-purpose  30s"));
+        assert!(
+            tree[2].contains("Adversarial review: modelli…  general-purpose  30s"),
+            "{}",
+            tree[2]
+        );
         assert!(
             tree[0].contains("general-purpose") && tree[0].trim_end().ends_with("50s"),
             "a subagent with no description shows its kind in the description column\n{}",
@@ -2872,7 +2921,7 @@ mod tests {
     #[test]
     fn readiness_opens_changes_and_shows_without_files() {
         let mut m = fleet(8);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
         m.toggle_changes_scope();
         let first = laid(&mut m, (200, 50));
@@ -2918,7 +2967,7 @@ mod tests {
         let reads_subagent =
             |m: &Model| crate::keymap::Situation::of(m).reading == crate::keymap::Reading::Subagent;
         let mut m = fleet(8);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         m.panel = Focused::activity();
         m.point_at_subagent("s1");
@@ -2935,7 +2984,7 @@ mod tests {
     #[test]
     fn the_activity_panel_is_a_row_for_the_activity_then_one_per_subagent() {
         let mut m = fleet(8);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         let first = laid(&mut m, (200, 50));
         let lines = agent_lines(&first);
@@ -3146,6 +3195,72 @@ mod tests {
     }
 
     #[test]
+    fn the_needs_you_tab_names_each_repo_and_keeps_the_pin_and_the_mark() {
+        let mut m = fleet(8);
+        m.show_view(Tab::NeedsYou);
+        m.track(&name("rate-limit-1")).mark = crate::marks::Mark::Marked;
+        let rows = screen(&render(&mut m, (200, 50)));
+        let card = |agent: &str| {
+            rows.iter()
+                .skip(1)
+                .find(|r| r.contains(agent))
+                .and_then(|r| r.split("││").next())
+                .map(|r| r.trim_end_matches('│').trim_end().to_string())
+                .expect("listed")
+        };
+        assert!(rows[0].contains("Inbox 3"), "{rows:#?}");
+        assert!(card("heucristic0").ends_with(PINNED), "{rows:#?}");
+        assert!(card("rate-limit-1").ends_with('+'), "{rows:#?}");
+        assert!(card("auth-refresh-2").contains("heucristic0"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_needs_you_row_whose_agent_was_seen_stays_and_is_dim() {
+        let mut m = fleet(8);
+        m.show_view(Tab::NeedsYou);
+        let seen = name("auth-refresh-2");
+        let mut activities = m.activities.clone().expect("reported");
+        activities.insert(seen.clone(), reported(State::Idle, 1));
+        m.activities = Some(activities);
+        let lines = laid(&mut m, (200, 50)).list.lines;
+        let card = lines
+            .iter()
+            .find(|l| text(l).contains(seen.as_str()))
+            .expect("still listed");
+        assert!(
+            card.spans.iter().skip(1).all(|s| s.style == dim()),
+            "{card:?}"
+        );
+        let waiting = lines
+            .iter()
+            .find(|l| text(l).contains("rate-limit-1"))
+            .expect("listed");
+        assert!(
+            waiting.spans.iter().any(|s| s.style != dim()),
+            "{waiting:?}"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_repo_counts_who_needs_you_by_glyph() {
+        let mut m = fleet(80);
+        m.show_view(Tab::Overview);
+        m.move_to_edge(crate::model::Edge::Last);
+        let lines = texts(&laid(&mut m, (80, 24)).list.lines);
+        let collapsed: Vec<&String> = lines.iter().filter(|l| l.contains('▸')).collect();
+        assert!(
+            collapsed.iter().any(|l| l.contains("◆ 1  ! 1  ✓ 1")),
+            "{}",
+            lines.join("\n")
+        );
+        assert!(
+            collapsed.iter().all(|l| !l.contains('…')),
+            "the settled counts yield before the name does:\n{}",
+            lines.join("\n")
+        );
+    }
+
+    #[test]
     fn a_marked_card_carries_the_mark_on_its_right() {
         let mut m = fleet(8);
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
@@ -3173,10 +3288,11 @@ mod tests {
             .map(|(_, entry)| entry.label().to_string())
             .collect();
         assert!(!pinned.is_empty(), "the fleet pins someone");
+        m.show_view(Tab::Overview);
         let rows = screen(&render(&mut m, (120, 40)));
         let listed = |label: &str| {
             rows.iter()
-                .find(|r| r.contains(label))
+                .find(|r| r.contains(label) && !r.contains('▾') && !r.contains('▸'))
                 .and_then(|r| r.split("││").next())
                 .map(|r| r.trim_end_matches('│').trim_end().to_string())
                 .expect("listed")
@@ -3557,7 +3673,7 @@ mod tests {
     #[test]
     fn focusing_a_lower_panel_never_moves_the_list() {
         let mut m = fleet(20);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         let before = laid(&mut m, (80, 24));
         let offset = m.scroll.offset;
@@ -3650,7 +3766,7 @@ mod tests {
     fn the_readiness_row_never_eats_the_file_rows() {
         for height in 12..=24 {
             let mut m = fleet(8);
-            m.show_view(View::Overview);
+            m.show_view(Tab::Overview);
             m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
             m.toggle_changes_scope();
             let laid = laid(&mut m, (80, height));
@@ -3723,25 +3839,35 @@ mod tests {
     }
 
     #[test]
-    fn focus_lists_who_needs_you_in_other_repos() {
+    fn an_empty_needs_you_tab_says_so_and_keeps_the_lower_panels_on_the_agent_before() {
+        let mut m = fleet(8);
+        m.activities = Some(HashMap::new());
+        m.show_view(Tab::Overview);
+        m.set_cursor(Cursor::Entry(name("rate-limit-1")));
+        let before = laid(&mut m, (200, 50));
+        m.cycle_view(crate::model::Direction::Back);
+        assert!(m.needs_you().is_empty(), "nothing waits");
+        let after = laid(&mut m, (200, 50));
+        assert_eq!(texts(&after.list.lines), ["Nothing needs you"]);
+        assert!(!agent_lines(&before).is_empty(), "[2] shows the agent");
+        assert_eq!(agent_lines(&after), agent_lines(&before));
+        let changes = |laid: &Laid| laid.changes.as_ref().map(|(panel, _)| texts(&panel.lines));
+        assert!(changes(&before).is_some(), "[3] shows the agent");
+        assert_eq!(changes(&after), changes(&before));
+    }
+
+    #[test]
+    fn focus_lists_only_its_repo_whoever_needs_you_elsewhere() {
         let mut m = fleet(8);
         m.set_cursor(Cursor::Entry(name("agent-tui0")));
+        assert!(!m.needs_you().is_empty(), "the fleet has agents waiting");
         let lines = texts(&laid(&mut m, (200, 50)).list.lines);
-        let header = lines
-            .iter()
-            .position(|l| l.contains("Needs you"))
-            .expect("found");
         assert!(
-            lines[header + 1].contains("◆ heucristic0"),
+            !lines
+                .iter()
+                .any(|l| l.contains("Needs you") || l.contains("rate-limit-1")),
             "{}",
             lines.join("\n")
-        );
-        assert!(lines[header + 2].contains("rate-limit-1"));
-        assert!(
-            !m.items()
-                .iter()
-                .any(|c| c.entry_name() == Some(&name("rate-limit-1"))),
-            "they can't be selected in Focus"
         );
     }
 
@@ -4481,7 +4607,7 @@ mod tests {
     #[test]
     fn a_repo_row_shows_its_checkouts_in_the_main_view() {
         let mut m = fleet(10);
-        m.show_view(View::Overview);
+        m.show_view(Tab::Overview);
         let key = m
             .snapshot()
             .expect("loaded")
@@ -7135,7 +7261,7 @@ mod tests {
             );
             m.set_cursor(Cursor::Entry(who));
             m.panel = Focused::activity();
-            let text = page(&mut m, (140, 40)).join("\n");
+            let text = page(&mut m, (180, 40)).join("\n");
             assert!(text.contains("delegating · ↳3 · ⌁1"), "{text}");
         }
 
@@ -7150,7 +7276,7 @@ mod tests {
                 FOUR_MINUTES,
             );
             m.panel = Focused::activity();
-            let text = page(&mut m, (140, 40)).join("\n");
+            let text = page(&mut m, (180, 40)).join("\n");
             assert!(text.contains("⌁1"), "{text}");
         }
 
@@ -7720,7 +7846,7 @@ mod tests {
                     took: Some(Duration::from_secs(520)),
                 },
             );
-            for size in [(140, 40), (70, 26)] {
+            for size in [(180, 40), (70, 26)] {
                 let rows = page(&mut m, size);
                 let text = rows.join("\n");
                 let at = |needle: &str| {
@@ -7761,7 +7887,7 @@ mod tests {
                 .and_then(|a| a.get_mut(&name("payroll-fix-3")))
                 .expect("reports");
             activity.state = State::Working { tools: Vec::new() };
-            let text = page(&mut m, (140, 40)).join("\n");
+            let text = page(&mut m, (180, 40)).join("\n");
             assert!(!text.contains("Touched files"), "{text}");
             assert!(text.contains("2 files"), "{text}");
         }
@@ -7806,7 +7932,7 @@ mod tests {
             );
             let rows = page(&mut m, (180, 40));
             let width = rows[0].chars().count();
-            assert!(width > 130, "the pane is wide: {width}");
+            assert!(width > 110, "the pane is wide: {width}");
             let message = rows
                 .iter()
                 .find(|r| r.contains("word word"))

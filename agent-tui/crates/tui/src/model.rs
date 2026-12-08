@@ -559,8 +559,10 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
+    /// The agents that need you, as listed since the tab was entered.
+    NeedsYou(Inbox),
     /// Every repo.
     Overview,
     /// One repo.
@@ -570,10 +572,35 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [Self; 3] = [Self::Overview, Self::Focus, Self::Pinned];
+    pub fn tab(&self) -> Tab {
+        match self {
+            Self::NeedsYou(_) => Tab::NeedsYou,
+            Self::Overview => Tab::Overview,
+            Self::Focus => Tab::Focus,
+            Self::Pinned => Tab::Pinned,
+        }
+    }
+}
+
+/// A tab of [1], in the order `[` and `]` cycle them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    NeedsYou,
+    Overview,
+    Focus,
+    Pinned,
+}
+
+impl Tab {
+    pub const ALL: [Self; 4] = [Self::NeedsYou, Self::Overview, Self::Focus, Self::Pinned];
 
     fn index(self) -> usize {
-        Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
+        match self {
+            Self::NeedsYou => 0,
+            Self::Overview => 1,
+            Self::Focus => 2,
+            Self::Pinned => 3,
+        }
     }
 
     pub fn next(self) -> Self {
@@ -582,6 +609,41 @@ impl View {
 
     pub fn previous(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// The Needs you tab's rows: who needed you when the tab was entered, in
+/// the order `a` visits them, then each agent that started needing you
+/// since, in the order they did. A row never moves or leaves while the tab
+/// is shown, so an agent that stops needing you keeps its place, and only
+/// leaving the tab and coming back orders them afresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inbox {
+    rows: Vec<SessionName>,
+}
+
+impl Inbox {
+    fn taken(waiting: Vec<SessionName>) -> Self {
+        Self { rows: waiting }
+    }
+
+    /// Appends whoever in `waiting` isn't listed yet, and drops the agents
+    /// the snapshot no longer has.
+    fn admit(&mut self, waiting: Vec<SessionName>, snapshot: &Snapshot) {
+        self.rows.retain(|name| snapshot.entry(name).is_some());
+        for name in waiting {
+            if !self.rows.contains(&name) {
+                self.rows.push(name);
+            }
+        }
+    }
+
+    pub fn rows(&self) -> &[SessionName] {
+        &self.rows
+    }
+
+    pub fn lists(&self, name: &SessionName) -> bool {
+        self.rows.contains(name)
     }
 }
 
@@ -598,44 +660,14 @@ pub enum RowId {
 pub enum Cursor {
     /// A repo row. Only exists in Overview.
     Repo(RepoKey),
-    /// An entry where its repo lists it, or a pin in the Pinned tab.
+    /// An entry where the tab lists it.
     Entry(SessionName),
-    /// The copy of an entry in a group: Overview's and Pinned's Needs you.
-    Grouped(Group, SessionName),
-}
-
-/// A group of agents listed above or below the repos. Selecting a copy
-/// there doesn't expand its repo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    /// Agents asking something, failed, or done and not yet seen.
-    NeedsYou,
-}
-
-impl Group {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::NeedsYou => "Needs you",
-        }
-    }
 }
 
 impl Cursor {
-    /// Whether `other` selects the same thing, counting an agent moving
-    /// into or out of Needs you as staying put.
-    pub fn follows(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Grouped(Group::NeedsYou, agent), elsewhere)
-            | (elsewhere, Self::Grouped(Group::NeedsYou, agent)) => {
-                elsewhere.entry_name() == Some(agent)
-            }
-            _ => self == other,
-        }
-    }
-
     pub fn entry_name(&self) -> Option<&SessionName> {
         match self {
-            Self::Entry(name) | Self::Grouped(_, name) => Some(name),
+            Self::Entry(name) => Some(name),
             Self::Repo(_) => None,
         }
     }
@@ -643,27 +675,45 @@ impl Cursor {
     pub fn repo<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Repo> {
         match self {
             Self::Repo(key) => snapshot.repo(key),
-            Self::Entry(name) | Self::Grouped(_, name) => {
-                snapshot.entry(name).map(|(repo, _)| repo)
-            }
+            Self::Entry(name) => snapshot.entry(name).map(|(repo, _)| repo),
+        }
+    }
+}
+
+/// What is selected: a row of [1], or, while the tab lists nothing, what
+/// was selected before, so [0], [2] and [3] don't empty out because a list
+/// is empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// A row of [1], highlighted.
+    Row(Cursor),
+    /// No row is highlighted, since the tab lists nothing, and [0], [2] and
+    /// [3] keep showing this until the user selects a row.
+    Kept(Cursor),
+}
+
+impl Selection {
+    pub fn cursor(&self) -> &Cursor {
+        match self {
+            Self::Row(cursor) | Self::Kept(cursor) => cursor,
+        }
+    }
+
+    pub fn row(&self) -> Option<&Cursor> {
+        match self {
+            Self::Row(cursor) => Some(cursor),
+            Self::Kept(_) => None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
-    Header(Group),
     /// A repo with more than one entry. Its entries follow when it's open.
     Repo {
         key: RepoKey,
         fold: Fold,
     },
-    /// An agent in a group: Overview's or Pinned's Needs you.
-    Grouped(Group, SessionName),
-    /// An agent in another repo that needs you, listed under Focus's repo
-    /// so it isn't missed. Selecting it would change the repo in focus, so
-    /// it can't be selected: `a` goes there.
-    Elsewhere(SessionName),
     Entry {
         name: SessionName,
         place: Placement,
@@ -687,16 +737,16 @@ pub enum Placement {
     Solo,
     /// In the Pinned tab, with its repo on the right.
     Pinned,
+    /// In the Needs you tab, with its repo on the right.
+    Inbox,
 }
 
 impl Row {
-    /// What selecting this row selects. Group headers select nothing.
-    pub fn cursor(&self) -> Option<Cursor> {
+    /// What selecting this row selects.
+    pub fn cursor(&self) -> Cursor {
         match self {
-            Self::Header(_) | Self::Elsewhere(_) => None,
-            Self::Repo { key, .. } => Some(Cursor::Repo(key.clone())),
-            Self::Grouped(group, name) => Some(Cursor::Grouped(*group, name.clone())),
-            Self::Entry { name, .. } => Some(Cursor::Entry(name.clone())),
+            Self::Repo { key, .. } => Cursor::Repo(key.clone()),
+            Self::Entry { name, .. } => Cursor::Entry(name.clone()),
         }
     }
 }
@@ -2125,7 +2175,7 @@ pub enum Load {
     Pending,
     Ready {
         snapshot: Snapshot,
-        cursor: Option<Cursor>,
+        selection: Option<Selection>,
     },
 }
 
@@ -2293,11 +2343,22 @@ impl Model {
         }
     }
 
-    pub fn cursor(&self) -> Option<&Cursor> {
+    fn selection(&self) -> Option<&Selection> {
         match &self.load {
-            Load::Ready { cursor, .. } => cursor.as_ref(),
+            Load::Ready { selection, .. } => selection.as_ref(),
             Load::Pending => None,
         }
+    }
+
+    /// The highlighted row of [1].
+    pub fn cursor(&self) -> Option<&Cursor> {
+        self.selection().and_then(Selection::row)
+    }
+
+    /// What [0], [2] and [3] show and the keys act on: the highlighted row,
+    /// or what a tab listing nothing kept.
+    pub fn subject(&self) -> Option<&Cursor> {
+        self.selection().map(Selection::cursor)
     }
 
     pub fn ticket(&mut self) -> Ticket {
@@ -2396,7 +2457,7 @@ impl Model {
 
     pub fn selected(&self) -> Option<(&Repo, Option<&Entry>)> {
         let snapshot = self.snapshot()?;
-        let cursor = self.cursor()?;
+        let cursor = self.subject()?;
         let repo = cursor.repo(snapshot)?;
         Some((repo, cursor.entry_name().and_then(|n| repo.entry(n))))
     }
@@ -3429,6 +3490,7 @@ impl Model {
     /// only reads: [0] points at what the cursor is on, and [3]'s tree is
     /// built.
     pub fn settle(&mut self) {
+        self.admit_arrivals();
         let hover = self.hover();
         if hover.is_none() {
             self.panel.leave_document();
@@ -3812,7 +3874,7 @@ impl Model {
             return None;
         }
         match self.panel.list() {
-            Listed::Agents => match self.cursor() {
+            Listed::Agents => match self.subject() {
                 Some(Cursor::Repo(key)) => Some(Hover::Repo(key.clone())),
                 _ => self.elsewhere_activity(),
             },
@@ -3900,8 +3962,7 @@ impl Model {
             })
     }
 
-    /// Re-checks the cursor after what it points at may have gone, such as
-    /// a Needs you row once its agent is seen.
+    /// Re-checks the cursor after what it points at may have gone.
     pub fn revalidate(&mut self) {
         let repo = self.selected().map(|(r, _)| r.key().clone());
         self.reconcile(repo.as_ref());
@@ -3949,7 +4010,7 @@ impl Model {
     /// Whether [1] lists `entry`: it's active, or it's what's selected, so
     /// the cursor never vanishes.
     pub fn shown(&self, entry: &Entry) -> bool {
-        self.active(entry) || self.cursor().and_then(Cursor::entry_name) == Some(entry.name())
+        self.active(entry) || self.subject().and_then(Cursor::entry_name) == Some(entry.name())
     }
 
     /// How many entries the filter leaves out of the current tab: what `.`
@@ -3960,7 +4021,7 @@ impl Model {
         };
         let hidden = |entries: &[Entry]| entries.iter().filter(|e| !self.shown(e)).count();
         match self.view {
-            View::Pinned => 0,
+            View::Pinned | View::NeedsYou(_) => 0,
             View::Focus => self
                 .selected()
                 .map_or(0, |(repo, _)| hidden(repo.entries())),
@@ -3972,127 +4033,101 @@ impl Model {
         let Some(snapshot) = self.snapshot() else {
             return Vec::new();
         };
-        let current = self.cursor().and_then(|c| c.repo(snapshot)).map(Repo::key);
-        match self.view {
+        let current = self.subject().and_then(|c| c.repo(snapshot)).map(Repo::key);
+        match &self.view {
+            View::NeedsYou(inbox) => inbox
+                .rows()
+                .iter()
+                .filter(|name| snapshot.entry(name).is_some())
+                .map(|name| Row::Entry {
+                    name: name.clone(),
+                    place: Placement::Inbox,
+                })
+                .collect(),
             View::Focus => current
                 .and_then(|k| snapshot.repo(k))
                 .map(|repo| self.focus_rows(repo))
                 .unwrap_or_default(),
-            View::Pinned => {
-                let mut rows: Vec<Row> = snapshot
-                    .pinned()
-                    .into_iter()
-                    .map(|(_, e)| Row::Entry {
-                        name: e.name().clone(),
-                        place: Placement::Pinned,
-                    })
-                    .collect();
-                let waiting: Vec<SessionName> = self
-                    .needs_you()
-                    .into_iter()
-                    .filter(|name| !self.pinned(name))
-                    .collect();
-                rows.extend(Self::needs_you_rows(&waiting));
-                rows
-            }
-            View::Overview => {
-                let waiting = self.needs_you();
-                let mut rows = Self::needs_you_rows(&waiting);
-                let repos = snapshot.repos();
-                let listed = |e: &&Entry| !waiting.contains(e.name()) && self.shown(e);
-                // Folds are worked out from the extent's worst case, so
-                // agents changing state never open or close a repo.
-                let sizes: Vec<usize> = repos
-                    .iter()
-                    .map(|r| match sole(r) {
-                        Some(_) => 0,
-                        None => r.entries().iter().filter(|e| self.shown(e)).count(),
-                    })
-                    .collect();
-                let room = usize::from(self.areas.sidebar.height);
-                let tallest = self.extent().rows;
-                let folds = if tallest <= room {
-                    vec![Fold::Open; repos.len()]
-                } else {
-                    let origin = current
-                        .and_then(|k| repos.iter().position(|r| r.key() == k))
-                        .map_or(0, |i| i + 1);
-                    let shut = tallest - sizes.iter().sum::<usize>();
-                    folds(&sizes, origin, room.saturating_sub(shut))
-                };
-                for (repo, fold) in repos.iter().zip(folds) {
-                    if let Some(only) = sole(repo) {
-                        if listed(&only) {
-                            rows.push(Row::Entry {
-                                name: only.name().clone(),
-                                place: Placement::Solo,
-                            });
-                        }
-                        continue;
-                    }
-                    let selected = self.cursor() == Some(&Cursor::Repo(repo.key().clone()));
-                    if !selected && !repo.entries().iter().any(|e| listed(&e)) {
-                        continue;
-                    }
-                    rows.push(Row::Repo {
-                        key: repo.key().clone(),
-                        fold,
+            View::Pinned => snapshot
+                .pinned()
+                .into_iter()
+                .map(|(_, e)| Row::Entry {
+                    name: e.name().clone(),
+                    place: Placement::Pinned,
+                })
+                .collect(),
+            View::Overview => self.overview_rows(snapshot, current),
+        }
+    }
+
+    /// Overview: every repo, folded to fit, with an agent under its repo
+    /// whatever its state.
+    fn overview_rows(&self, snapshot: &Snapshot, current: Option<&RepoKey>) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let repos = snapshot.repos();
+        let listed = |e: &&Entry| self.shown(e);
+        // Folds are worked out from the extent's worst case, so
+        // agents changing state never open or close a repo.
+        let sizes: Vec<usize> = repos
+            .iter()
+            .map(|r| match sole(r) {
+                Some(_) => 0,
+                None => r.entries().iter().filter(|e| self.shown(e)).count(),
+            })
+            .collect();
+        let room = usize::from(self.areas.sidebar.height);
+        let tallest = self.extent().rows;
+        let folds = if tallest <= room {
+            vec![Fold::Open; repos.len()]
+        } else {
+            let origin = current
+                .and_then(|k| repos.iter().position(|r| r.key() == k))
+                .map_or(0, |i| i + 1);
+            let shut = tallest - sizes.iter().sum::<usize>();
+            folds(&sizes, origin, room.saturating_sub(shut))
+        };
+        for (repo, fold) in repos.iter().zip(folds) {
+            if let Some(only) = sole(repo) {
+                if listed(&only) {
+                    rows.push(Row::Entry {
+                        name: only.name().clone(),
+                        place: Placement::Solo,
                     });
-                    if let Fold::Open = fold {
-                        rows.extend(repo.entries().iter().filter(listed).map(|e| Row::Entry {
-                            name: e.name().clone(),
-                            place: Placement::Nested,
-                        }));
-                    }
                 }
-                rows
+                continue;
+            }
+            let selected = self.cursor() == Some(&Cursor::Repo(repo.key().clone()));
+            if !selected && !repo.entries().iter().any(|e| listed(&e)) {
+                continue;
+            }
+            rows.push(Row::Repo {
+                key: repo.key().clone(),
+                fold,
+            });
+            if let Fold::Open = fold {
+                rows.extend(repo.entries().iter().filter(listed).map(|e| Row::Entry {
+                    name: e.name().clone(),
+                    place: Placement::Nested,
+                }));
             }
         }
+        rows
     }
 
-    /// The Needs you group, when anyone is in it.
-    fn needs_you_rows(waiting: &[SessionName]) -> Vec<Row> {
-        if waiting.is_empty() {
-            return Vec::new();
-        }
-        std::iter::once(Row::Header(Group::NeedsYou))
-            .chain(
-                waiting
-                    .iter()
-                    .map(|name| Row::Grouped(Group::NeedsYou, name.clone())),
-            )
-            .collect()
-    }
-
-    /// Focus: the repo's entries, then agents from other repos that need
-    /// you.
+    /// Focus: the repo's entries.
     fn focus_rows(&self, repo: &Repo) -> Vec<Row> {
-        let mut rows: Vec<Row> = repo
-            .entries()
+        repo.entries()
             .iter()
             .filter(|e| self.shown(e))
             .map(|e| Row::Entry {
                 name: e.name().clone(),
                 place: Placement::Alone,
             })
-            .collect();
-        let elsewhere: Vec<Row> = self
-            .needs_you()
-            .into_iter()
-            .filter(|name| repo.entry(name).is_none())
-            .map(Row::Elsewhere)
-            .collect();
-        if !elsewhere.is_empty() {
-            rows.push(Row::Header(Group::NeedsYou));
-            rows.extend(elsewhere);
-        }
-        rows
+            .collect()
     }
 
-    /// The sidebar list at its tallest: every tab reserves the Needs you
-    /// header even while it's hidden, Focus counts every other repo's entry
-    /// as a one-line row in it, and Pinned counts every entry that isn't
-    /// pinned as waiting under the pins.
+    /// The sidebar list at its tallest: Overview with every repo open, and
+    /// Needs you with every agent in it, since any may come to need you.
     pub fn extent(&self) -> Extent {
         let Some(snapshot) = self.snapshot() else {
             return Extent::default();
@@ -4102,16 +4137,10 @@ impl Model {
                 let Some((repo, _)) = self.selected() else {
                     return Extent::default();
                 };
-                let here = repo.entries().iter().filter(|e| self.active(e)).count();
-                let elsewhere = snapshot.entries().filter(|(_, e)| self.active(e)).count() - here;
-                return Extent {
-                    rows: 1 + elsewhere + here,
-                    live: repo
-                        .entries()
-                        .iter()
-                        .filter(|e| matches!(e.state(), EntryState::Live))
-                        .count(),
-                };
+                (
+                    0,
+                    repo.entries().iter().filter(|e| self.active(e)).collect(),
+                )
             }
             View::Overview => {
                 let repos = snapshot
@@ -4120,7 +4149,7 @@ impl Model {
                     .filter(|r| sole(r).is_none())
                     .filter(|r| r.entries().iter().any(|e| self.active(e)));
                 (
-                    1 + repos.count(),
+                    repos.count(),
                     snapshot
                         .entries()
                         .map(|(_, e)| e)
@@ -4128,7 +4157,15 @@ impl Model {
                         .collect(),
                 )
             }
-            View::Pinned => (1, snapshot.entries().map(|(_, e)| e).collect()),
+            View::Pinned => (0, snapshot.pinned().into_iter().map(|(_, e)| e).collect()),
+            View::NeedsYou(_) => (
+                0,
+                snapshot
+                    .entries()
+                    .map(|(_, e)| e)
+                    .filter(|e| self.own_session.as_ref() != Some(e.name()))
+                    .collect(),
+            ),
         };
         Extent {
             rows: headers + cards.len(),
@@ -4140,7 +4177,7 @@ impl Model {
     }
 
     pub fn items(&self) -> Vec<Cursor> {
-        self.rows().iter().filter_map(Row::cursor).collect()
+        self.rows().iter().map(Row::cursor).collect()
     }
 
     /// Replaces the snapshot, keeping the cursor on the same thing if it
@@ -4148,15 +4185,15 @@ impl Model {
     pub fn load(&mut self, snapshot: Snapshot) {
         let first = matches!(self.load, Load::Pending);
         self.snapshots += 1;
-        let previous = self.cursor().cloned();
-        let previous_repo = previous.as_ref().and_then(|c| {
+        let previous = self.selection().cloned();
+        let previous_repo = previous.as_ref().and_then(|selection| {
             self.snapshot()
-                .and_then(|s| c.repo(s))
+                .and_then(|s| selection.cursor().repo(s))
                 .map(|r| r.key().clone())
         });
         self.load = Load::Ready {
             snapshot,
-            cursor: previous,
+            selection: previous,
         };
         self.reconcile(previous_repo.as_ref());
         match self.follow.take() {
@@ -4208,80 +4245,87 @@ impl Model {
             .map(|_| Cursor::Entry(name.clone()))
     }
 
+    /// Keeps the selection on what it was if the tab lists it, or on the
+    /// row it fell to if not. A tab listing nothing keeps what was selected
+    /// while it still exists, and only the user selecting a row ends that.
     fn reconcile(&mut self, previous_repo: Option<&RepoKey>) {
-        let view = self.view;
-        let start_dir = self.start_dir.clone();
-        let waiting = self.needs_you();
+        let view = &self.view;
+        let start_dir = &self.start_dir;
         let visibility = self.visibility;
-        let Load::Ready { snapshot, cursor } = &mut self.load else {
+        let Load::Ready {
+            snapshot,
+            selection,
+        } = &mut self.load
+        else {
             return;
         };
-        let in_needs_you = |e: &Entry| match view {
-            View::Focus => false,
-            View::Overview => waiting.contains(e.name()),
-            View::Pinned => waiting.contains(e.name()) && e.pin().is_none(),
-        };
         let listed = |e: &Entry| match view {
-            View::Focus | View::Overview => !in_needs_you(e),
+            View::Focus | View::Overview => true,
             View::Pinned => e.pin().is_some(),
+            View::NeedsYou(inbox) => inbox.lists(e.name()),
         };
-        let valid = match cursor.as_ref() {
-            None => false,
-            Some(Cursor::Repo(key)) => {
-                view == View::Overview
+        let lists = |cursor: &Cursor| match cursor {
+            Cursor::Repo(key) => {
+                *view == View::Overview
                     && snapshot
                         .repo(key)
                         .is_some_and(|r| r.entries().iter().any(&listed))
             }
-            Some(Cursor::Grouped(Group::NeedsYou, name)) => {
-                snapshot.entry(name).is_some_and(|(_, e)| in_needs_you(e))
-            }
-            Some(Cursor::Entry(name)) => snapshot.entry(name).is_some_and(|(_, e)| listed(e)),
+            Cursor::Entry(name) => snapshot.entry(name).is_some_and(|(_, e)| listed(e)),
         };
-        if valid {
-            return;
+        match selection.take() {
+            Some(Selection::Row(cursor) | Selection::Kept(cursor)) if lists(&cursor) => {
+                *selection = Some(Selection::Row(cursor));
+                return;
+            }
+            Some(Selection::Kept(cursor)) if cursor.repo(snapshot).is_some() => {
+                *selection = Some(Selection::Kept(cursor));
+                return;
+            }
+            taken => *selection = taken,
         }
-        let entry_of = |e: &Entry| {
-            if in_needs_you(e) {
-                Some(Cursor::Grouped(Group::NeedsYou, e.name().clone()))
-            } else if listed(e) {
-                Some(Cursor::Entry(e.name().clone()))
-            } else {
-                None
-            }
-        };
-        let fallback = match cursor.as_ref() {
-            Some(Cursor::Grouped(_, name) | Cursor::Entry(name)) => {
-                snapshot.entry(name).and_then(|(_, e)| entry_of(e))
-            }
+        let previous = selection.as_ref().map(Selection::cursor);
+        let entry_of = |e: &Entry| listed(e).then(|| Cursor::Entry(e.name().clone()));
+        let fallback = match previous {
+            Some(Cursor::Entry(name)) => snapshot.entry(name).and_then(|(_, e)| entry_of(e)),
             Some(Cursor::Repo(key)) => snapshot
                 .repo(key)
                 .and_then(|r| entry_of(lead(visibility, r))),
             None => None,
         };
         let fallback = fallback.or_else(|| match view {
-            View::Pinned => snapshot
-                .pinned()
-                .first()
-                .map(|(_, e)| *e)
-                .or_else(|| snapshot.entries().map(|(_, e)| e).find(|e| in_needs_you(e)))
-                .and_then(entry_of),
+            View::Pinned => snapshot.pinned().first().and_then(|(_, e)| entry_of(e)),
+            View::NeedsYou(inbox) => inbox
+                .rows()
+                .iter()
+                .find_map(|name| snapshot.entry(name))
+                .and_then(|(_, e)| entry_of(e)),
             View::Focus | View::Overview => previous_repo
                 .and_then(|k| snapshot.repo(k))
                 .and_then(|r| entry_of(lead(visibility, r)))
                 .or_else(|| {
                     snapshot
-                        .containing(&start_dir)
+                        .containing(start_dir)
                         .or_else(|| snapshot.entries().next())
                         .and_then(|(_, e)| entry_of(e))
                 }),
         });
-        if cursor.as_ref().and_then(Cursor::entry_name)
-            != fallback.as_ref().and_then(Cursor::entry_name)
-        {
+        let next = match (fallback, previous) {
+            (Some(row), _) => Some(Selection::Row(row)),
+            (None, Some(kept)) if kept.repo(snapshot).is_some() => {
+                Some(Selection::Kept(kept.clone()))
+            }
+            (None, _) => None,
+        };
+        let shown = |s: Option<&Selection>| {
+            s.map(Selection::cursor)
+                .and_then(Cursor::entry_name)
+                .cloned()
+        };
+        if shown(selection.as_ref()) != shown(next.as_ref()) {
             self.panel = Panel::Agents;
         }
-        *cursor = fallback;
+        *selection = next;
         self.schedule_preview();
     }
 
@@ -4305,63 +4349,48 @@ impl Model {
     }
 
     /// Moves the cursor. Repo rows only exist in Overview, so in Focus
-    /// those become the entry they stand for. In Overview an agent that
-    /// needs you is listed only under Needs you, and a repo whose agents
-    /// all need you has no row of its own. Pinned lists pins and the
-    /// other waiting agents, so anything else moves the tab to Overview.
+    /// those become the entry they stand for. Pinned lists only pins and
+    /// Needs you only its rows, so anything else moves the tab to
+    /// Overview. Only a choice of the user's calls this with an agent the
+    /// tab doesn't list, since neither tab drops a row as agents change.
     pub fn set_cursor(&mut self, next: Cursor) {
         self.displaced = None;
-        if self.view == View::Pinned {
-            let listed = match &next {
-                Cursor::Repo(_) => false,
-                Cursor::Entry(name) | Cursor::Grouped(_, name) => {
-                    self.pinned(name) || self.needs_you().contains(name)
-                }
-            };
-            if !listed {
-                self.view = View::Overview;
-            }
+        let listed = match (&self.view, &next) {
+            (View::Overview | View::Focus, _) => true,
+            (View::Pinned | View::NeedsYou(_), Cursor::Repo(_)) => false,
+            (View::Pinned, Cursor::Entry(name)) => self.pinned(name),
+            (View::NeedsYou(inbox), Cursor::Entry(name)) => inbox.lists(name),
+        };
+        if !listed {
+            self.view = View::Overview;
         }
-        let next = match (self.view, next) {
-            (View::Focus, Cursor::Grouped(_, name)) => Cursor::Entry(name),
+        let next = match (&self.view, next) {
             (View::Focus, Cursor::Repo(key)) => match self.snapshot().and_then(|s| s.repo(&key)) {
                 Some(repo) => Cursor::Entry(lead(self.visibility, repo).name().clone()),
                 None => return,
             },
-            (View::Pinned, Cursor::Entry(name) | Cursor::Grouped(_, name)) => {
-                if self.pinned(&name) {
-                    Cursor::Entry(name)
-                } else {
-                    Cursor::Grouped(Group::NeedsYou, name)
-                }
-            }
-            (View::Overview, Cursor::Entry(name)) if self.needs_you().contains(&name) => {
-                Cursor::Grouped(Group::NeedsYou, name)
-            }
-            (View::Overview, Cursor::Repo(key)) => {
-                let waiting = self.needs_you();
-                match self.snapshot().and_then(|s| s.repo(&key)) {
-                    Some(repo) if repo.entries().iter().all(|e| waiting.contains(e.name())) => {
-                        Cursor::Grouped(Group::NeedsYou, repo.first().name().clone())
-                    }
-                    _ => Cursor::Repo(key),
-                }
-            }
             (_, next) => next,
         };
-        let Load::Ready { cursor, .. } = &mut self.load else {
+        let Load::Ready { selection, .. } = &mut self.load else {
             return;
         };
-        if cursor.as_ref() != Some(&next) {
-            if cursor.as_ref().and_then(Cursor::entry_name) != next.entry_name() {
-                self.panel = Panel::Agents;
-                if let Some(tracked) = next.entry_name().and_then(|n| self.agents.get_mut(n)) {
-                    tracked.unreported = tracked.unreported.next();
-                }
-            }
-            *cursor = Some(next);
-            self.schedule_preview();
+        let moved = selection.as_ref().map(Selection::cursor) != Some(&next);
+        let replaced = selection.replace(Selection::Row(next.clone()));
+        if !moved {
+            return;
         }
+        if replaced
+            .as_ref()
+            .map(Selection::cursor)
+            .and_then(Cursor::entry_name)
+            != next.entry_name()
+        {
+            self.panel = Panel::Agents;
+            if let Some(tracked) = next.entry_name().and_then(|n| self.agents.get_mut(n)) {
+                tracked.unreported = tracked.unreported.next();
+            }
+        }
+        self.schedule_preview();
     }
 
     /// Every checkout may have changed while the terminal was handed to a
@@ -4382,16 +4411,17 @@ impl Model {
         if items.is_empty() {
             return;
         }
+        let last = items.len() - 1;
         let current = self
             .cursor()
-            .and_then(|c| items.iter().position(|i| i == c))
-            .unwrap_or(0);
-        let last = items.len() - 1;
-        let next = match wrap {
-            Wrap::Around => current
+            .and_then(|c| items.iter().position(|i| i == c));
+        let next = match (current, wrap) {
+            (None, _) if delta < 0 => last,
+            (None, _) => 0,
+            (Some(current), Wrap::Around) => current
                 .checked_add_signed(delta)
                 .map_or(last, |n| n % items.len()),
-            Wrap::Clamp => current.saturating_add_signed(delta).min(last),
+            (Some(current), Wrap::Clamp) => current.saturating_add_signed(delta).min(last),
         };
         self.set_cursor(items[next].clone());
     }
@@ -4411,7 +4441,7 @@ impl Model {
         let Some(snapshot) = self.snapshot() else {
             return;
         };
-        let here = self.cursor().and_then(|c| c.repo(snapshot)).map(Repo::key);
+        let here = self.subject().and_then(|c| c.repo(snapshot)).map(Repo::key);
         let repos: Vec<&Repo> = snapshot
             .repos()
             .iter()
@@ -4430,59 +4460,85 @@ impl Model {
         self.select_repo(&key);
     }
 
-    /// Selects a repo, in the repo tab when the Pinned tab is showing.
+    /// Selects a repo, in the repo tab when the Pinned or Needs you tab is
+    /// showing.
     pub fn select_repo(&mut self, key: &RepoKey) {
         let Some(repo) = self.snapshot().and_then(|s| s.repo(key)) else {
             return;
         };
-        let cursor = match (self.view, sole(repo)) {
+        let cursor = match (&self.view, sole(repo)) {
             (View::Overview, None) => Cursor::Repo(key.clone()),
-            (View::Overview, Some(_)) | (View::Focus | View::Pinned, _) => {
+            (View::Overview, Some(_)) | (View::Focus | View::Pinned | View::NeedsYou(_), _) => {
                 Cursor::Entry(lead(self.visibility, repo).name().clone())
             }
         };
-        if self.view == View::Pinned {
+        if matches!(self.view, View::Pinned | View::NeedsYou(_)) {
             self.view = View::Focus;
         }
         self.set_cursor(cursor);
     }
 
-    /// The next tab.
     #[cfg(test)]
-    pub fn toggle_view(&mut self) {
-        self.cycle_view(Direction::Forward);
-    }
-
-    #[cfg(test)]
-    pub fn show_view(&mut self, view: View) {
-        while self.view != view {
+    pub fn show_view(&mut self, tab: Tab) {
+        while self.view.tab() != tab {
             self.cycle_view(Direction::Forward);
         }
     }
 
-    /// Moves to the next or previous tab, keeping the selected agent when
-    /// the tab lists it. One that doesn't is remembered, so a full cycle
-    /// comes back to it.
+    /// Moves to the next or previous tab.
     pub fn cycle_view(&mut self, direction: Direction) {
+        let tab = match direction {
+            Direction::Forward => self.view.tab().next(),
+            Direction::Back => self.view.tab().previous(),
+        };
+        self.open_tab(tab);
+    }
+
+    /// Shows the Needs you tab, listing who needs you afresh unless it is
+    /// already showing.
+    pub fn show_needs_you(&mut self) {
+        match self.view {
+            View::NeedsYou(_) => self.admit_arrivals(),
+            View::Overview | View::Focus | View::Pinned => self.open_tab(Tab::NeedsYou),
+        }
+    }
+
+    /// Opens `tab`, keeping the selected agent when the tab lists it. One
+    /// that doesn't is remembered, so the next tab that lists it, or a full
+    /// cycle, comes back to it.
+    fn open_tab(&mut self, tab: Tab) {
         let remembered = self
             .displaced
             .take()
             .filter(|c| self.snapshot().and_then(|s| c.repo(s)).is_some());
-        let wanted = remembered.or_else(|| self.cursor().cloned());
+        let wanted = remembered.or_else(|| self.subject().cloned());
         let repo = self.selected().map(|(r, _)| r.key().clone());
-        self.view = match direction {
-            Direction::Forward => self.view.next(),
-            Direction::Back => self.view.previous(),
+        self.view = match tab {
+            Tab::NeedsYou => View::NeedsYou(Inbox::taken(self.needs_you())),
+            Tab::Overview => View::Overview,
+            Tab::Focus => View::Focus,
+            Tab::Pinned => View::Pinned,
         };
-        if let Load::Ready { cursor, .. } = &mut self.load {
-            cursor.clone_from(&wanted);
+        if let Load::Ready { selection, .. } = &mut self.load {
+            *selection = wanted.clone().map(Selection::Row);
         }
         self.reconcile(repo.as_ref());
         self.schedule_preview();
-        if self.cursor().and_then(Cursor::entry_name)
+        if self.subject().and_then(Cursor::entry_name)
             != wanted.as_ref().and_then(Cursor::entry_name)
         {
             self.displaced = wanted;
+        }
+    }
+
+    /// Lists in the Needs you tab whoever has come to need you since it
+    /// was last looked at, after the rows it has.
+    fn admit_arrivals(&mut self) {
+        let waiting = self.needs_you();
+        if let (View::NeedsYou(inbox), Load::Ready { snapshot, .. }) = (&mut self.view, &self.load)
+        {
+            inbox.admit(waiting, snapshot);
+            self.reconcile(None);
         }
     }
 
@@ -5452,7 +5508,7 @@ mod tests {
         assert_eq!(
             folds(&[3, 0, 4, 2], 0, 3),
             [Open, Open, Closed, Closed],
-            "a selection in Needs you counts from the top"
+            "no selection counts from the top"
         );
         assert_eq!(
             folds(&[3, 4], 2, 0),
@@ -5474,21 +5530,15 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_counts_as_the_same_place_as_any_other_row_for_its_agent() {
-        let fix: SessionName = "fix".parse().expect("parses");
-        let needs_you = Cursor::Grouped(Group::NeedsYou, fix.clone());
-        assert!(needs_you.follows(&Cursor::Entry(fix.clone())));
-        assert!(Cursor::Entry(fix.clone()).follows(&needs_you));
-        let web: SessionName = "web".parse().expect("parses");
-        assert!(!Cursor::Entry(web).follows(&needs_you));
-    }
-
-    #[test]
     fn the_tabs_cycle_in_order_and_back() {
-        for (i, view) in View::ALL.into_iter().enumerate() {
-            assert_eq!(view.next(), View::ALL[(i + 1) % View::ALL.len()]);
-            assert_eq!(view.next().previous(), view);
-            assert_eq!(view.previous().next(), view);
+        assert_eq!(
+            Tab::ALL,
+            [Tab::NeedsYou, Tab::Overview, Tab::Focus, Tab::Pinned]
+        );
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.next(), Tab::ALL[(i + 1) % Tab::ALL.len()]);
+            assert_eq!(tab.next().previous(), tab);
+            assert_eq!(tab.previous().next(), tab);
         }
     }
 }
