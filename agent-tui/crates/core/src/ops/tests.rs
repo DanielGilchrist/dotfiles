@@ -25,6 +25,10 @@ fn branch(s: &str) -> BranchName {
     s.parse().expect("parses")
 }
 
+fn on_branch(s: &str) -> Checkout {
+    Checkout::Branch(branch(s))
+}
+
 #[test]
 fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     let w = World::new();
@@ -32,7 +36,7 @@ fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     w.vcs.deleted.lock().expect("lock").push(branch("pushed"));
     w.vcs.deleted.lock().expect("lock").push(branch("nowhere"));
     w.vcs.on_origin.lock().expect("lock").push(branch("pushed"));
-    let name = checkout(w.svc(), &repo, &branch("pushed"), None).expect("succeeds");
+    let name = checkout(w.svc(), &repo, &on_branch("pushed"), None).expect("succeeds");
     assert_eq!(name, agent("pushed"));
     assert_eq!(
         w.vcs
@@ -41,7 +45,7 @@ fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
         Head::Branch(branch("pushed"))
     );
     assert!(matches!(
-        checkout(w.svc(), &repo, &branch("nowhere"), None),
+        checkout(w.svc(), &repo, &on_branch("nowhere"), None),
         Err(Error::BranchNotFound(b)) if b == branch("nowhere")
     ));
 }
@@ -53,7 +57,8 @@ fn checkout_of_an_already_fetched_branch_works_offline() {
     w.vcs.deleted.lock().expect("lock").push(branch("pushed"));
     w.vcs.fetched.lock().expect("lock").push(branch("pushed"));
     *w.vcs.offline.lock().expect("lock") = true;
-    let name = checkout(w.svc(), &repo, &branch("pushed"), None).expect("origin/pushed is local");
+    let name =
+        checkout(w.svc(), &repo, &on_branch("pushed"), None).expect("origin/pushed is local");
     assert_eq!(name, agent("pushed"));
 }
 
@@ -63,17 +68,17 @@ fn checkout_cuts_long_branches_to_a_name_and_refuses_a_name_on_another_branch() 
     let repo = w.vcs.root.clone();
     let long = branch("axel-chargebee-webhook-handler-classes");
     assert_eq!(
-        checkout(w.svc(), &repo, &long, None).expect("succeeds"),
+        checkout(w.svc(), &repo, &Checkout::Branch(long.clone()), None).expect("succeeds"),
         agent("axel-chargebee")
     );
     assert_eq!(
-        checkout(w.svc(), &repo, &long, None).expect("succeeds"),
+        checkout(w.svc(), &repo, &Checkout::Branch(long.clone()), None).expect("succeeds"),
         agent("axel-chargebee"),
         "a branch already checked out attaches to its worktree"
     );
     let other = branch("axel-chargebee-refund-flow");
     assert!(matches!(
-        checkout(w.svc(), &repo, &other, None),
+        checkout(w.svc(), &repo, &Checkout::Branch(other), None),
         Err(Error::NameTaken { name, on: Some(on) }) if name == agent("axel-chargebee") && on == long
     ));
 }
@@ -110,7 +115,7 @@ fn a_pull_request_from_the_repo_is_checked_out_by_its_branch() {
     );
     let launch = checkout_launch(w.svc(), &repo, &target, Some(agent("pr-482")), w.harness())
         .expect("succeeds");
-    assert_eq!(launch.session, session("pr-482"));
+    assert_eq!(launch.session, session("pr-482"), "a given name is kept");
     assert_eq!(
         w.vcs
             .head(w.layout.worktree(&repo, agent("pr-482")).path())
@@ -119,6 +124,31 @@ fn a_pull_request_from_the_repo_is_checked_out_by_its_branch() {
     );
     let (unknown, _) = pull_request("https://github.com/acme/api/pull/1");
     assert!(checkout_launch(w.svc(), &repo, &unknown, None, w.harness()).is_err());
+}
+
+#[test]
+fn a_pull_request_with_no_name_given_is_named_by_its_number_and_branch() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    let (target, request) = pull_request("https://github.com/acme/api/pull/69181");
+    let head = branch("chore/enum-predicates");
+    w.vcs.deleted.lock().expect("lock").push(head.clone());
+    w.vcs.on_origin.lock().expect("lock").push(head.clone());
+    w.forge.heads.lock().expect("lock").insert(
+        request,
+        PullRequestHead {
+            branch: head.clone(),
+            cross_repository: false,
+        },
+    );
+    let name = checkout(w.svc(), &repo, &target, None).expect("succeeds");
+    assert_eq!(name, agent("pr-69181-chore-enum"));
+    assert_eq!(
+        w.vcs
+            .head(w.layout.worktree(&repo, name).path())
+            .expect("succeeds"),
+        Head::Branch(head)
+    );
 }
 
 #[test]
@@ -137,10 +167,10 @@ fn a_fork_pull_request_is_fetched_by_its_pull_ref_whatever_origin_calls_its_bran
         },
     );
     let launch = checkout_launch(w.svc(), &repo, &target, None, w.harness()).expect("succeeds");
-    assert_eq!(launch.session, session("pr-7"));
+    assert_eq!(launch.session, session("pr-7-main"));
     assert_eq!(
         w.vcs
-            .head(w.layout.worktree(&repo, agent("pr-7")).path())
+            .head(w.layout.worktree(&repo, agent("pr-7-main")).path())
             .expect("succeeds"),
         Head::Branch(branch("pr/7")),
         "origin's main is the base repo's, not the fork's"
@@ -168,7 +198,7 @@ fn a_branch_checked_out_by_another_repos_agent_is_not_this_repos() {
         .lock()
         .expect("lock")
         .insert(wt.path().to_path_buf(), other);
-    let result = checkout(w.svc(), &w.vcs.root, &branch("develop"), None);
+    let result = checkout(w.svc(), &w.vcs.root, &on_branch("develop"), None);
     assert!(
         matches!(result, Err(Error::NameTaken { .. })),
         "web's develop is not api's develop: {result:?}"
@@ -1167,7 +1197,12 @@ fn an_agent_name_over_the_hosts_limit_is_refused_before_any_worktree_is_made() {
         Err(Error::Name(NameError::TooLong { limit: 20, .. }))
     ));
     assert!(matches!(
-        checkout(svc, &world.vcs.root, &branch("main-2"), Some(long.clone())),
+        checkout(
+            svc,
+            &world.vcs.root,
+            &on_branch("main-2"),
+            Some(long.clone())
+        ),
         Err(Error::Name(NameError::TooLong { .. }))
     ));
     assert!(!world.layout.worktree(&world.vcs.root, long).path().exists());

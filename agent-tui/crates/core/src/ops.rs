@@ -954,14 +954,32 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
     Ok(spec)
 }
 
-/// Ensure an agent worktree exists for `branch`. Returns its name.
+/// Ensure an agent worktree exists for `target`. Returns its name. With
+/// no `name`, a pull request's agent is named after its number and branch.
+/// A pull request from the repo itself is its branch, so the agent can push
+/// to it. One from a fork is its head under `pr/N`.
 pub fn checkout(
     svc: Services<'_>,
     repo: &RepoRoot,
-    branch: &BranchName,
+    target: &Checkout,
     name: Option<AgentName>,
 ) -> Result<AgentName> {
-    checkout_from(svc, repo, &Fetch::Branch(branch.clone()), name)
+    let (fetch, name) = match target {
+        Checkout::Branch(branch) => (Fetch::Branch(branch.clone()), name),
+        Checkout::PullRequest(pr) => {
+            let head = svc.forge.pull_request_head(pr)?;
+            let name = name.or_else(|| {
+                crate::naming::for_pull_request(pr.number, &head.branch, svc.host.name_limit())
+            });
+            let fetch = if head.cross_repository {
+                Fetch::PullRequest(pr.number)
+            } else {
+                Fetch::Branch(head.branch)
+            };
+            (fetch, name)
+        }
+    };
+    checkout_from(svc, repo, &fetch, name)
 }
 
 /// The agent for `fetch`'s branch in `repo`: the worktree already on it,
@@ -1059,9 +1077,7 @@ fn checkout_from(
 }
 
 /// Checks `target` out as the agent `name` in `repo` and plans reaching
-/// it with no prompt, as `checkout` then `attach` would. A pull request
-/// from the repo itself is its branch, so the agent can push to it. One
-/// from a fork is its head under `pr/N`.
+/// it with no prompt, as `checkout` then `attach` would.
 pub fn checkout_launch(
     svc: Services<'_>,
     repo: &RepoRoot,
@@ -1069,18 +1085,7 @@ pub fn checkout_launch(
     name: Option<AgentName>,
     harness: &dyn Harness,
 ) -> Result<Launch> {
-    let fetch = match target {
-        Checkout::Branch(branch) => Fetch::Branch(branch.clone()),
-        Checkout::PullRequest(pr) => {
-            let head = svc.forge.pull_request_head(pr)?;
-            if head.cross_repository {
-                Fetch::PullRequest(pr.number)
-            } else {
-                Fetch::Branch(head.branch)
-            }
-        }
-    };
-    let name = checkout_from(svc, repo, &fetch, name)?;
+    let name = checkout(svc, repo, target, name)?;
     let plan = plan(svc, &name, Some(repo))?;
     execute(svc, plan, None, harness)
 }

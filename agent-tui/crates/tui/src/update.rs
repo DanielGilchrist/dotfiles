@@ -10,7 +10,7 @@ use agent_core::activity::{
 };
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
-use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, SessionName, clean};
+use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, Launch, RemovalPlan};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
 use agent_core::ports::{ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp};
@@ -26,10 +26,10 @@ use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, CheckHealth, Checked, CommentDraft, Company, Confirm,
     Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Field, FirstLine, Focus, Follow,
-    FormKind, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed, LogKey, Look, Missing,
-    Mode, Model, Moment, NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning,
-    PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, StatusKind, Submission,
-    TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
+    FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed, LogKey,
+    Look, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek,
+    Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, StatusKind,
+    Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
     elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 use crate::touched::Baseline;
@@ -181,6 +181,11 @@ pub enum Effect {
         harness: agent_core::ports::HarnessId,
         edit: PromptEdit,
     },
+    /// Ask GitHub which branch the form's linked pull request is from.
+    LookUpBranch {
+        pr: PullRequest,
+        ticket: Ticket,
+    },
     /// Suspend the TUI and open `$EDITOR`.
     Edit(Open),
     /// Suspend the TUI and edit the new-agent task in `$EDITOR`.
@@ -288,11 +293,9 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::NameSuggested { edit, name } => {
-            if let Overlay::New(form) = &mut m.overlay {
-                form.model_named(edit, name);
-            }
-            Vec::new()
+        Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
+        Msg::PullRequestBranch { ticket, result } => {
+            in_form(m, |form| form.head.answered(ticket, result))
         }
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
         Msg::Focus(focus) => {
@@ -599,6 +602,14 @@ fn on_removal_planned(
     Vec::new()
 }
 
+/// Hands a worker's answer to the new-agent form, if it is still open.
+fn in_form(m: &mut Model, answer: impl FnOnce(&mut NewAgent)) -> Vec<Effect> {
+    if let Overlay::New(form) = &mut m.overlay {
+        answer(form);
+    }
+    Vec::new()
+}
+
 fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
     m.load(snapshot);
     m.hold_activity_row();
@@ -659,6 +670,31 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
         harness: m.harness.clone(),
         edit,
     })
+}
+
+/// Asks GitHub once for the branch of the pull request the form links,
+/// which names the agent, and forgets the lookup once nothing is linked.
+fn look_up_branch(m: &mut Model) -> Option<Effect> {
+    let Overlay::New(form) = &m.overlay else {
+        return None;
+    };
+    let linked = form.linked_pull_request(m.name_limit);
+    if linked.as_ref() == form.head.pull_request() {
+        return None;
+    }
+    let ticket = linked.as_ref().map(|_| m.ticket());
+    let Overlay::New(form) = &mut m.overlay else {
+        return None;
+    };
+    let (Some(pr), Some(ticket)) = (linked, ticket) else {
+        form.head = HeadLookup::Unasked;
+        return None;
+    };
+    form.head = HeadLookup::Asking {
+        pr: pr.clone(),
+        ticket,
+    };
+    Some(Effect::LookUpBranch { pr, ticket })
 }
 
 /// Asks the worker whether the repo field's typed path is a directory, once
@@ -804,6 +840,7 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     }
     let mut effects = check_timed_out(m);
     effects.extend(ask_for_name(m));
+    effects.extend(look_up_branch(m));
     effects.extend(bell(m));
     effects.extend(recheck_elsewhere_when_due(m));
     effects.extend(look(m, SEEN_AFTER).map(Effect::Job));
@@ -4132,7 +4169,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{asking, name, reported, wt};
-    use crate::model::{Blocked, Launchable, NameCheck, Row, Visibility};
+    use crate::model::{Blocked, CheckoutNaming, Launchable, NameCheck, PrBranch, Row, Visibility};
 
     fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
         let obs = Observation {
@@ -5542,7 +5579,8 @@ mod tests {
         assert_eq!(d.name, "pr-482");
         assert_eq!(
             d.suggestion.map(|s| s.source),
-            Some(crate::model::NameSource::Link)
+            Some(crate::model::NameSource::PullRequest(PrBranch::Asking)),
+            "named by the number until GitHub says which branch"
         );
 
         update(&mut m, key(KeyCode::Esc));
@@ -5555,6 +5593,186 @@ mod tests {
         assert!(
             matches!(form(&m).naming.state, NamingState::Idle),
             "never asks the model"
+        );
+    }
+
+    fn branch_lookup(effects: &[Effect]) -> Option<(u64, Ticket)> {
+        effects.iter().find_map(|e| match e {
+            Effect::LookUpBranch { pr, ticket } => Some((pr.number, *ticket)),
+            _ => None,
+        })
+    }
+
+    fn checkout_naming(m: &Model) -> Option<CheckoutNaming> {
+        match derived(m).submission {
+            Submission::Ready(Launchable::Checkout { naming, .. }) => Some(naming),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_pull_requests_name_gains_its_branch_once_github_answers() {
+        let mut m = model(&[]);
+        update(&mut m, key(KeyCode::Char('c')));
+        update(
+            &mut m,
+            Msg::Paste("https://github.com/acme/api/pull/69181".into()),
+        );
+        let Some((69181, ticket)) = branch_lookup(&tick(&mut m)) else {
+            panic!("GitHub is asked for the branch");
+        };
+        assert_eq!(branch_lookup(&tick(&mut m)), None, "asked once");
+        assert_eq!(derived(&m).name, "pr-69181");
+        assert_eq!(
+            checkout_naming(&m),
+            Some(CheckoutNaming::Branch),
+            "a launch before the answer names the agent from the branch it looks up"
+        );
+
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Ok("chore/enum-predicates".parse().expect("parses")),
+            },
+        );
+        let d = derived(&m);
+        assert_eq!(d.name, "pr-69181-chore-enum");
+        assert_eq!(
+            d.suggestion.map(|s| s.source),
+            Some(crate::model::NameSource::PullRequest(PrBranch::Found))
+        );
+        assert_eq!(checkout_naming(&m), Some(CheckoutNaming::Form));
+    }
+
+    #[test]
+    fn a_typed_name_outlasts_the_pull_requests_branch() {
+        let mut m = model(&[]);
+        update(&mut m, key(KeyCode::Char('c')));
+        update(
+            &mut m,
+            Msg::Paste("https://github.com/acme/api/pull/69181".into()),
+        );
+        let Some((_, ticket)) = branch_lookup(&tick(&mut m)) else {
+            panic!("GitHub is asked for the branch");
+        };
+        update(&mut m, key(KeyCode::Tab));
+        type_text(&mut m, "review-enums");
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Ok("chore/enum-predicates".parse().expect("parses")),
+            },
+        );
+        assert_eq!(derived(&m).name, "review-enums");
+        assert_eq!(checkout_naming(&m), Some(CheckoutNaming::Form));
+    }
+
+    #[test]
+    fn an_answer_about_a_pull_request_since_edited_away_is_dropped() {
+        let mut m = model(&[]);
+        update(&mut m, key(KeyCode::Char('c')));
+        type_text(&mut m, "https://github.com/acme/api/pull/48");
+        let Some((48, stale)) = branch_lookup(&tick(&mut m)) else {
+            panic!("GitHub is asked for the branch");
+        };
+        type_text(&mut m, "2");
+        let Some((482, ticket)) = branch_lookup(&tick(&mut m)) else {
+            panic!("the new link is asked about");
+        };
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket: stale,
+                result: Ok("feature/old".parse().expect("parses")),
+            },
+        );
+        assert_eq!(derived(&m).name, "pr-482", "an answer for #48");
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Ok("feature/x".parse().expect("parses")),
+            },
+        );
+        assert_eq!(derived(&m).name, "pr-482-feature-x");
+
+        update(&mut m, key(KeyCode::Backspace));
+        tick(&mut m);
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Ok("feature/x".parse().expect("parses")),
+            },
+        );
+        assert_eq!(
+            derived(&m).name,
+            "pr-48",
+            "#482's answer doesn't name #48 once it's linked again"
+        );
+    }
+
+    #[test]
+    fn a_failed_branch_lookup_keeps_the_number_and_says_why() {
+        let mut m = model(&[]);
+        update(&mut m, key(KeyCode::Char('c')));
+        update(
+            &mut m,
+            Msg::Paste("https://github.com/acme/api/pull/482".into()),
+        );
+        let Some((_, ticket)) = branch_lookup(&tick(&mut m)) else {
+            panic!("GitHub is asked for the branch");
+        };
+        let why = Cause::message("gh: not logged in".into());
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Err(why.clone()),
+            },
+        );
+        let d = derived(&m);
+        assert_eq!(d.name, "pr-482");
+        assert_eq!(
+            d.suggestion.map(|s| s.source),
+            Some(crate::model::NameSource::PullRequest(PrBranch::Failed(why)))
+        );
+        assert_eq!(checkout_naming(&m), Some(CheckoutNaming::Branch));
+    }
+
+    #[test]
+    fn a_pull_request_in_a_prompt_is_named_by_its_branch_once_known() {
+        let mut m = model(&[]);
+        open_form(&mut m);
+        type_text(
+            &mut m,
+            "review https://github.com/acme/api/pull/482 for races",
+        );
+        let Some((482, ticket)) = branch_lookup(&tick(&mut m)) else {
+            panic!("GitHub is asked for the branch");
+        };
+        assert_eq!(derived(&m).name, "pr-482");
+        update(
+            &mut m,
+            Msg::PullRequestBranch {
+                ticket,
+                result: Ok("feature/x".parse().expect("parses")),
+            },
+        );
+        assert_eq!(derived(&m).name, "pr-482-feature-x");
+
+        update(&mut m, key(KeyCode::Esc));
+        open_form(&mut m);
+        type_text(
+            &mut m,
+            "https://linear.app/t/issue/ENG-9/races https://github.com/acme/api/pull/482",
+        );
+        assert_eq!(
+            branch_lookup(&tick(&mut m)),
+            None,
+            "a Linear link names it first"
         );
     }
 
@@ -5689,6 +5907,7 @@ mod tests {
             *launch,
             Launchable::Checkout {
                 name: name("fix-ci").to_string().parse().expect("parses"),
+                naming: CheckoutNaming::Form,
                 repo: crate::model::RepoChoice::Known(root("/src/api")),
                 target: "fix-ci".parse().expect("parses"),
             }

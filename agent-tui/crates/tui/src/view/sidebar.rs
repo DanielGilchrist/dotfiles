@@ -3562,6 +3562,53 @@ mod tests {
         assert!(!screen.to_lowercase().contains("zellij"));
     }
 
+    #[test]
+    fn the_name_row_says_how_far_finding_a_pull_requests_branch_got() {
+        let screen = |head: crate::model::HeadLookup| {
+            let mut m = fleet(8);
+            let mut form = crate::model::NewAgent::new(
+                crate::model::FormKind::Checkout,
+                m.selected()
+                    .and_then(|(repo, _)| repo.key().root().cloned()),
+            );
+            form.task = "https://github.com/acme/api/pull/482".into();
+            form.head = head;
+            m.overlay = Overlay::New(Box::new(form));
+            let terminal = render(&mut m, (120, 40));
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pr: agent_core::names::PullRequest =
+            match "https://github.com/acme/api/pull/482".parse() {
+                Ok(agent_core::names::Checkout::PullRequest(pr)) => pr,
+                _ => panic!("a pull request"),
+            };
+        let asking = screen(crate::model::HeadLookup::Unasked);
+        assert!(asking.contains("pr-482"), "{asking}");
+        assert!(asking.contains("looking up the PR's branch"), "{asking}");
+        let found = screen(crate::model::HeadLookup::Found {
+            pr: pr.clone(),
+            branch: "feature/x".parse().expect("parses"),
+        });
+        assert!(found.contains("pr-482-feature-x"), "{found}");
+        assert!(found.contains("from the PR's branch"), "{found}");
+        let failed = screen(crate::model::HeadLookup::Failed {
+            pr,
+            why: crate::cause::Cause::message("gh: not logged in".into()),
+        });
+        assert!(
+            failed.contains("no PR branch: gh: not logged in"),
+            "{failed}"
+        );
+    }
+
     const SENTINEL: crate::palette::Palette = crate::palette::Palette {
         accent: Color::Rgb(1, 1, 1),
         dim: crate::palette::Secondary::Colour(Color::Rgb(2, 2, 2)),

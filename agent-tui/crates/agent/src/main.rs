@@ -8,7 +8,7 @@ use std::sync::Arc;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::Presence;
-use agent_core::names::{AgentName, BranchName, Prompt, SessionName};
+use agent_core::names::{AgentName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, Consent, Delivery, Hazard, Launch, Planned, Removed, Services,
 };
@@ -107,11 +107,11 @@ enum Cmd {
         #[arg(long, hide = true)]
         no_focus: bool,
     },
-    /// Attach the worktree for <branch>, creating it from a local or origin branch
+    /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch
     #[command(visible_alias = "co")]
     Checkout {
-        branch: BranchName,
-        /// Agent name (defaults to the branch's words, cut to fit a session name)
+        branch: Checkout,
+        /// Agent name (defaults to the branch's words, or pr-<number>-<branch's words>, cut to fit a session name)
         #[arg(long)]
         name: Option<AgentName>,
         #[arg(long)]
@@ -966,7 +966,7 @@ fn complete(
 
 fn checkout_command(
     svc: Services<'_>,
-    branch: &BranchName,
+    branch: &Checkout,
     name: Option<AgentName>,
     repo: Option<PathBuf>,
     frontend: Frontend,
@@ -1188,6 +1188,23 @@ mod tests {
         assert!(parse(&["--seed", "f"]).is_ok());
         assert!(parse(&["--prompt", "hi"]).is_ok());
         assert!(parse(&["--prompt", "hi", "--seed", "f"]).is_err());
+    }
+
+    #[test]
+    fn checkout_takes_a_branch_or_a_pull_request_link() {
+        let target = |arg: &str| match Cli::try_parse_from(["agent", "co", arg]) {
+            Ok(Cli {
+                command: Some(Cmd::Checkout { branch, .. }),
+                ..
+            }) => Some(branch),
+            _ => None,
+        };
+        assert!(matches!(
+            target("https://github.com/acme/api/pull/482"),
+            Some(Checkout::PullRequest(pr)) if pr.number == 482
+        ));
+        assert!(matches!(target("feature/x"), Some(Checkout::Branch(_))));
+        assert_eq!(target("https://github.com/acme/api/issues/5"), None);
     }
 
     #[test]

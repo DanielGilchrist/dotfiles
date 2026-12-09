@@ -1,7 +1,7 @@
 //! Suggested agent names from a prompt: a linked issue's identifier and
 //! title if there is one, otherwise the prompt's meaningful words.
 
-use crate::names::{AgentName, Checkout, NameLimit};
+use crate::names::{AgentName, BranchName, Checkout, NameLimit, PullRequest};
 
 /// Words that carry no meaning in a name: articles, pronouns, and the way
 /// people talk to an agent ("can you figure out what's going on here").
@@ -92,10 +92,13 @@ const FILLER: &[&str] = &[
 ];
 
 /// Where a suggested name came from, so the form can say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// A Linear or GitHub link, or a ticket ID like `ENG-123`.
+    /// A Linear link, a GitHub issue link, or a ticket ID like `ENG-123`.
     Link,
+    /// A GitHub pull request link. The name is `pr-N` until the pull
+    /// request's branch is known, then [`for_pull_request`].
+    PullRequest(PullRequest),
     /// The prompt's words.
     Words,
 }
@@ -171,22 +174,49 @@ fn linear(prompt: &str, limit: NameLimit) -> Option<AgentName> {
 }
 
 /// `github.com/<owner>/<repo>/pull/482` → `pr-482`. Issues → `issue-482`.
-fn github(prompt: &str, limit: NameLimit) -> Option<AgentName> {
+fn github(prompt: &str, limit: NameLimit) -> Option<Suggestion> {
     tokens(prompt).find_map(|token| {
         let rest = token.split("github.com/").nth(1)?;
         let parts: Vec<&str> = rest.split('/').collect();
-        let (kind, number) = (parts.get(2)?, parts.get(3)?);
+        let (owner, repo, kind, number) =
+            (parts.first()?, parts.get(1)?, parts.get(2)?, parts.get(3)?);
         let number = number
             .split(['#', '?'])
             .next()
             .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))?;
-        let kind = match *kind {
-            "pull" => "pr",
-            "issues" => "issue",
-            _ => return None,
-        };
-        limit.agent(&format!("{kind}-{number}")).ok()
+        match *kind {
+            "pull" => {
+                let number = number.parse().ok()?;
+                Some(Suggestion {
+                    name: pull_request_stub(number, limit)?,
+                    source: Source::PullRequest(PullRequest {
+                        owner: (*owner).to_string(),
+                        repo: (*repo).to_string(),
+                        number,
+                    }),
+                })
+            }
+            "issues" => Some(Suggestion {
+                name: limit.agent(&format!("issue-{number}")).ok()?,
+                source: Source::Link,
+            }),
+            _ => None,
+        }
     })
+}
+
+fn pull_request_stub(number: u64, limit: NameLimit) -> Option<AgentName> {
+    limit.agent(&format!("pr-{number}")).ok()
+}
+
+/// `pr-482-` followed by `branch`'s words, cut at the last whole word that
+/// fits, or `pr-482` alone when not even one word does.
+pub fn for_pull_request(number: u64, branch: &BranchName, limit: NameLimit) -> Option<AgentName> {
+    let stub = pull_request_stub(number, limit)?;
+    fit(
+        std::iter::once(stub.to_string()).chain(words(branch.as_str())),
+        limit,
+    )
 }
 
 /// A bare `ENG-123` in the prompt, followed by the prompt's words.
@@ -207,27 +237,28 @@ fn prose_words(prompt: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 pub fn suggest(prompt: &str, limit: NameLimit) -> Option<Suggestion> {
-    if let Some(name) = linear(prompt, limit)
-        .or_else(|| github(prompt, limit))
-        .or_else(|| ticket(prompt, limit))
-    {
-        return Some(Suggestion {
-            name,
-            source: Source::Link,
-        });
-    }
-    fit(prose_words(prompt), limit).map(|name| Suggestion {
+    let link = |name| Suggestion {
         name,
-        source: Source::Words,
-    })
+        source: Source::Link,
+    };
+    linear(prompt, limit)
+        .map(link)
+        .or_else(|| github(prompt, limit))
+        .or_else(|| ticket(prompt, limit).map(link))
+        .or_else(|| {
+            fit(prose_words(prompt), limit).map(|name| Suggestion {
+                name,
+                source: Source::Words,
+            })
+        })
 }
 
-/// The name for an agent checking `target` out: `pr-482` for a pull
-/// request, else the branch cut to fit.
+/// The name for an agent checking `target` out: the branch cut to fit, or
+/// `pr-482` for a pull request whose branch isn't known yet.
 pub fn for_checkout(target: &Checkout, limit: NameLimit) -> Option<AgentName> {
     match target {
         Checkout::Branch(branch) => AgentName::from_branch(branch, limit).ok(),
-        Checkout::PullRequest(pr) => limit.agent(&format!("pr-{}", pr.number)).ok(),
+        Checkout::PullRequest(pr) => pull_request_stub(pr.number, limit),
     }
 }
 
@@ -296,12 +327,45 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_is_named_by_its_number_and_its_branchs_words_cut_to_fit() {
+        let branch: BranchName = "chore/enum-predicates".parse().expect("parses");
+        let named = |number, branch: &BranchName, bytes| {
+            let limit = NameLimit::new(std::num::NonZeroUsize::new(bytes).expect("nonzero"));
+            for_pull_request(number, branch, limit).map(|n| n.to_string())
+        };
+        assert_eq!(
+            named(69181, &branch, 48).as_deref(),
+            Some("pr-69181-chore-enum-predicates")
+        );
+        assert_eq!(
+            named(69181, &branch, 20).as_deref(),
+            Some("pr-69181-chore-enum")
+        );
+        let long: BranchName = "internationalisation".parse().expect("parses");
+        assert_eq!(
+            named(69181, &long, 20).as_deref(),
+            Some("pr-69181"),
+            "no word fits after the number"
+        );
+        assert_eq!(
+            named(123_456_789_012_345_678, &branch, 20),
+            None,
+            "not even the number fits"
+        );
+    }
+
+    #[test]
     fn github_links_give_the_pr_or_issue_number() {
         assert_eq!(
-            name("review https://github.com/acme/api/pull/482/files")
-                .map(|n| n.0)
-                .as_deref(),
-            Some("pr-482")
+            name("review https://github.com/acme/api/pull/482/files"),
+            Some((
+                "pr-482".into(),
+                Source::PullRequest(PullRequest {
+                    owner: "acme".into(),
+                    repo: "api".into(),
+                    number: 482,
+                })
+            ))
         );
         assert_eq!(
             name("https://github.com/acme/api/issues/77#c3")

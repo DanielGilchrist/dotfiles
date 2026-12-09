@@ -12,7 +12,7 @@ use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, Transcript
 use agent_core::config::Sources;
 use agent_core::discover;
 use agent_core::model::{Removable, Running, Snapshot, Startable};
-use agent_core::names::{AgentName, Prompt, SessionName};
+use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, Fleet, Launch, RemovalPlan, Removed, Restart, RestartApproval,
 };
@@ -26,7 +26,8 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use crate::cause::Cause;
 use crate::document::{Doc, Key, assemble};
 use crate::model::{
-    Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit, RepoChoice, Ticket,
+    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
+    RepoChoice, Ticket,
 };
 
 /// How much of a failed action's stderr is read for its last line.
@@ -99,6 +100,12 @@ pub enum Msg {
     Elsewhere {
         ticket: Ticket,
         found: Sightings,
+    },
+    /// GitHub said which branch the pull request the lookup `ticket` asked
+    /// about is from, or why it couldn't.
+    PullRequestBranch {
+        ticket: Ticket,
+        result: Result<BranchName, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
     NameSuggested {
@@ -362,6 +369,7 @@ pub struct Workers {
     probers: Arc<Prober>,
     documents: Arc<DocumentReader>,
     namer: Arc<Namer>,
+    heads: Arc<HeadLookups>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -431,6 +439,12 @@ impl Workers {
     /// when a newer one comes is dropped, so only the latest is answered.
     pub fn suggest_name(&self, prompt: Prompt, harness: HarnessId, edit: PromptEdit) {
         self.namer.request((), (prompt, harness, edit));
+    }
+
+    /// Asks GitHub which branch `pr` is from. Only the latest waiting
+    /// lookup is answered.
+    pub fn look_up_branch(&self, pr: PullRequest, ticket: Ticket) {
+        self.heads.request((), (pr, ticket));
     }
 }
 
@@ -750,20 +764,53 @@ fn spawn_namer(
     ask: impl Fn(&Prompt, &HarnessId) -> Option<AgentName> + Send + 'static,
     msgs: &Sender<Msg>,
 ) -> Arc<Namer> {
-    let namer = Arc::new(Namer::new());
-    let queue = Arc::clone(&namer);
+    spawn_one_at_a_time(
+        move |(prompt, harness, edit)| Msg::NameSuggested {
+            edit,
+            name: ask(&prompt, &harness),
+        },
+        msgs,
+    )
+}
+
+/// Asks GitHub for pull requests' branches on one thread, one at a time.
+type HeadLookups = Queue<(), (PullRequest, Ticket)>;
+
+fn spawn_head_lookups(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<HeadLookups> {
+    let backend = Arc::clone(backend);
+    spawn_one_at_a_time(
+        move |(pr, ticket)| Msg::PullRequestBranch {
+            ticket,
+            result: backend
+                .forge
+                .pull_request_head(&pr)
+                .map(|head| head.branch)
+                .map_err(|e| Cause::of(&e)),
+        },
+        msgs,
+    )
+}
+
+/// Answers requests on one thread of its own. A request still waiting when
+/// a newer one comes is dropped, so only the latest is answered.
+fn spawn_one_at_a_time<V: Send + 'static>(
+    answer: impl Fn(V) -> Msg + Send + 'static,
+    msgs: &Sender<Msg>,
+) -> Arc<Queue<(), V>> {
+    let queue = Arc::new(Queue::new());
+    let serving = Arc::clone(&queue);
     let msgs = msgs.clone();
     thread::spawn(move || {
         loop {
-            let ((), (prompt, harness, edit)) = queue.next();
-            let name = ask(&prompt, &harness);
-            queue.done(&());
-            if msgs.send(Msg::NameSuggested { edit, name }).is_err() {
+            let ((), request) = serving.next();
+            let msg = answer(request);
+            serving.done(&());
+            if msgs.send(msg).is_err() {
                 return;
             }
         }
     });
-    namer
+    queue
 }
 
 type Lookout = Queue<(), Look>;
@@ -913,6 +960,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
             &msgs,
         )
     };
+    let heads = spawn_head_lookups(&backend, &msgs);
     let (restarts, restarts_rx) = mpsc::channel::<Restart>();
     let stopping = Arc::new(AtomicBool::new(false));
     let restarter = spawn_restarter(Arc::clone(&backend), msgs.clone(), restarts_rx, &stopping);
@@ -929,6 +977,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         probers,
         documents,
         namer,
+        heads,
         lookouts,
         refresh,
         worker: Some(worker),
@@ -1216,11 +1265,19 @@ fn launch_session(
             svc.harness(harness)?,
         ),
         Launchable::Attach { name, task } => ops::join(svc, &name.session(), task.as_ref()),
-        Launchable::Checkout { name, repo, target } => ops::checkout_launch(
+        Launchable::Checkout {
+            name,
+            naming,
+            repo,
+            target,
+        } => ops::checkout_launch(
             svc,
             &repo_of(repo)?,
             &target,
-            Some(name),
+            match naming {
+                CheckoutNaming::Form => Some(name),
+                CheckoutNaming::Branch => None,
+            },
             svc.harness(harness)?,
         ),
         Launchable::Resurrect(name) => ops::resurrect(svc, &name.session()),

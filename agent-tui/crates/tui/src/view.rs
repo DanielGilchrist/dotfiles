@@ -28,9 +28,9 @@ use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
     AgentStatus, Areas, Blocked, Confirm, Derived, Drawn, Enter, Field, FleetAsk, Focus, FormKind,
     HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
-    Overlay, Pane, Peek, Phase, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk, Screen,
-    StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
-    elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
+    Overlay, Pane, Peek, Phase, PrBranch, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk,
+    Screen, StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
+    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
 use crate::track::Compose;
@@ -1186,12 +1186,22 @@ fn name_line(
         match &derived.suggestion {
             Some(suggestion) => {
                 name.push(Span::styled(suggestion.name.clone(), dim()));
-                let from = match suggestion.source {
-                    NameSource::Link
+                let from = match &suggestion.source {
+                    NameSource::PullRequest(found) => {
+                        let from = match found {
+                            PrBranch::Asking => {
+                                format!("{} looking up the PR's branch", spinner(m.clock.wall))
+                            }
+                            PrBranch::Found => "from the PR's branch".to_string(),
+                            PrBranch::Failed(why) => format!("no PR branch: {}", why.first_line()),
+                        };
                         if form.kind == FormKind::New
-                            && matches!(derived.target, Some(Checkout::PullRequest(_))) =>
-                    {
-                        "from the link · Esc then c checks it out".to_string()
+                            && matches!(derived.target, Some(Checkout::PullRequest(_)))
+                        {
+                            format!("{from} · Esc then c checks it out")
+                        } else {
+                            from
+                        }
                     }
                     NameSource::Link => "from the link".to_string(),
                     NameSource::Words => "from the prompt".to_string(),

@@ -13,7 +13,7 @@ use agent_core::model::{
     Unstartable,
 };
 use agent_core::names::{
-    AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, SessionName,
+    AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
 };
 use agent_core::ops::{
     Approved, End, Fleet, Hazardous, RemovalPlan, Restart, RestartApproval, RestartPlan, Stops,
@@ -4849,9 +4849,20 @@ pub enum Launchable {
     /// found by the branch, so the agent reached may be named otherwise.
     Checkout {
         name: AgentName,
+        naming: CheckoutNaming,
         repo: RepoChoice,
         target: Checkout,
     },
+}
+
+/// Who names a checkout's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutNaming {
+    /// The form: the name typed, or suggested from what it knew.
+    Form,
+    /// The launch, from the pull request's branch it looks up anyway: the
+    /// form's `pr-N` only stood in while GitHub hadn't said.
+    Branch,
 }
 
 impl Launchable {
@@ -4932,6 +4943,7 @@ impl Submission {
     /// pull request the branch is only known once the forge answers.
     fn checkout(
         check: &NameCheck,
+        naming: CheckoutNaming,
         target: &str,
         repo: &RepoInput,
         snapshot: Option<&Snapshot>,
@@ -4977,6 +4989,7 @@ impl Submission {
         match repo.choice() {
             Some(repo) => Self::Ready(Launchable::Checkout {
                 name: name.clone(),
+                naming,
                 repo,
                 target,
             }),
@@ -5024,9 +5037,10 @@ impl Submission {
 }
 
 /// Where the suggested name came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameSource {
     Link,
+    PullRequest(PrBranch),
     Words,
     Model,
     Branch,
@@ -5037,6 +5051,78 @@ pub enum NameSource {
 pub struct NameSuggestion {
     pub name: String,
     pub source: NameSource,
+}
+
+/// How far the form has got finding a linked pull request's branch,
+/// which names the agent `pr-N-<branch>` once found and `pr-N` until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrBranch {
+    Asking,
+    Found,
+    Failed(Cause),
+}
+
+/// Asking GitHub for the branch of the pull request the form links. Each
+/// state names its pull request, so one for a link since edited away is
+/// never read as the current link's.
+#[derive(Debug, Clone, Default)]
+pub enum HeadLookup {
+    #[default]
+    Unasked,
+    Asking {
+        pr: PullRequest,
+        ticket: Ticket,
+    },
+    Found {
+        pr: PullRequest,
+        branch: BranchName,
+    },
+    Failed {
+        pr: PullRequest,
+        why: Cause,
+    },
+}
+
+impl HeadLookup {
+    pub fn pull_request(&self) -> Option<&PullRequest> {
+        match self {
+            Self::Unasked => None,
+            Self::Asking { pr, .. } | Self::Found { pr, .. } | Self::Failed { pr, .. } => Some(pr),
+        }
+    }
+
+    /// GitHub answered the lookup `ticket` asked. Kept only if it is still
+    /// the one being waited for.
+    pub fn answered(&mut self, ticket: Ticket, result: Result<BranchName, Cause>) {
+        let Self::Asking { pr, ticket: asked } = self else {
+            return;
+        };
+        if *asked != ticket {
+            return;
+        }
+        let pr = pr.clone();
+        *self = match result {
+            Ok(branch) => Self::Found { pr, branch },
+            Err(why) => Self::Failed { pr, why },
+        };
+    }
+
+    /// The name for `pr`, given its `stub` name `pr-N`, from what this
+    /// lookup found if it is about `pr`.
+    fn name(&self, pr: &PullRequest, stub: AgentName, limit: NameLimit) -> (AgentName, PrBranch) {
+        match self {
+            Self::Found { pr: p, branch } if p == pr => {
+                match agent_core::naming::for_pull_request(pr.number, branch, limit) {
+                    Some(name) => (name, PrBranch::Found),
+                    None => (stub, PrBranch::Found),
+                }
+            }
+            Self::Failed { pr: p, why } if p == pr => (stub, PrBranch::Failed(why.clone())),
+            Self::Unasked | Self::Asking { .. } | Self::Found { .. } | Self::Failed { .. } => {
+                (stub, PrBranch::Asking)
+            }
+        }
+    }
 }
 
 /// Which edit of the new-agent prompt a name suggestion answers, so a reply
@@ -5095,6 +5181,7 @@ pub struct NewAgent {
     pub focus: Field,
     pub error: Option<Cause>,
     pub naming: Naming,
+    pub head: HeadLookup,
     pub dir: DirCheck,
     pub phase: Phase,
 }
@@ -5159,6 +5246,7 @@ impl NewAgent {
             focus: Field::Task,
             error: None,
             naming: Naming::default(),
+            head: HeadLookup::default(),
             dir: DirCheck::default(),
             phase: Phase::Editing,
         }
@@ -5171,9 +5259,11 @@ impl NewAgent {
         let source = agent_core::naming::suggest(&self.task, limit).map(|s| s.source);
         let words = self.task.split_whitespace().count();
         self.naming.state = match (self.kind, source) {
-            (FormKind::Checkout, _) | (_, Some(agent_core::naming::Source::Link)) => {
-                NamingState::Idle
-            }
+            (FormKind::Checkout, _)
+            | (
+                _,
+                Some(agent_core::naming::Source::Link | agent_core::naming::Source::PullRequest(_)),
+            ) => NamingState::Idle,
             _ if words < NAMING_MIN_WORDS => NamingState::Idle,
             _ => NamingState::Due(now + NAMING_DEBOUNCE),
         };
@@ -5194,6 +5284,22 @@ impl NewAgent {
         };
     }
 
+    /// The pull request whose branch names the agent, if the first field
+    /// links one and nothing else names it first.
+    pub fn linked_pull_request(&self, limit: NameLimit) -> Option<PullRequest> {
+        use agent_core::naming::Source;
+        match self.kind {
+            FormKind::Checkout => match self.task.trim().parse() {
+                Ok(Checkout::PullRequest(pr)) => Some(pr),
+                Ok(Checkout::Branch(_)) | Err(_) => None,
+            },
+            FormKind::New => match agent_core::naming::suggest(&self.task, limit)?.source {
+                Source::PullRequest(pr) => Some(pr),
+                Source::Link | Source::Words => None,
+            },
+        }
+    }
+
     pub fn derive(
         &self,
         snapshot: Option<&Snapshot>,
@@ -5203,15 +5309,19 @@ impl NewAgent {
         home: Option<&Path>,
         limit: NameLimit,
     ) -> Derived {
-        use agent_core::naming::{Source, for_checkout, suggest};
+        use agent_core::naming::{Source, Suggestion, for_checkout, suggest};
         let target = self.task.trim().parse::<Checkout>().ok();
         let suggestion = match self.kind {
             FormKind::Checkout => target.as_ref().and_then(|target| {
-                let source = match target {
-                    Checkout::Branch(_) => NameSource::Branch,
-                    Checkout::PullRequest(_) => NameSource::Link,
+                let stub = for_checkout(target, limit)?;
+                let (name, source) = match target {
+                    Checkout::Branch(_) => (stub, NameSource::Branch),
+                    Checkout::PullRequest(pr) => {
+                        let (name, found) = self.head.name(pr, stub, limit);
+                        (name, NameSource::PullRequest(found))
+                    }
                 };
-                for_checkout(target, limit).map(|name| NameSuggestion {
+                Some(NameSuggestion {
                     name: name.to_string(),
                     source,
                 })
@@ -5223,8 +5333,22 @@ impl NewAgent {
                     _ => None,
                 };
                 match (local, answer) {
-                    (Some(link), _) if link.source == Source::Link => {
-                        Some((link.name, NameSource::Link))
+                    (
+                        Some(Suggestion {
+                            name,
+                            source: Source::Link,
+                        }),
+                        _,
+                    ) => Some((name, NameSource::Link)),
+                    (
+                        Some(Suggestion {
+                            name,
+                            source: Source::PullRequest(pr),
+                        }),
+                        _,
+                    ) => {
+                        let (name, found) = self.head.name(&pr, name, limit);
+                        Some((name, NameSource::PullRequest(found)))
                     }
                     (_, Some(name)) => Some((name.clone(), NameSource::Model)),
                     (Some(words), None) => Some((words.name, NameSource::Words)),
@@ -5256,7 +5380,19 @@ impl NewAgent {
         };
         let submission = match self.kind {
             FormKind::New => Submission::of(&check, &self.task, &repo_input),
-            FormKind::Checkout => Submission::checkout(&check, &self.task, &repo_input, snapshot),
+            FormKind::Checkout => {
+                let naming = match (self.name.as_str(), &suggestion) {
+                    (
+                        "",
+                        Some(NameSuggestion {
+                            source: NameSource::PullRequest(PrBranch::Asking | PrBranch::Failed(_)),
+                            ..
+                        }),
+                    ) => CheckoutNaming::Branch,
+                    _ => CheckoutNaming::Form,
+                };
+                Submission::checkout(&check, naming, &self.task, &repo_input, snapshot)
+            }
         };
         Derived {
             suggestion,

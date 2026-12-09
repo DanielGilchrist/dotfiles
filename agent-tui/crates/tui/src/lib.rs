@@ -554,6 +554,7 @@ impl Runtime {
                         m.error(format!("couldn't type into {to}: {closed}, input lost"));
                     }
                 }
+                Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::Bell => {
                     use std::io::Write;
                     let _ = terminal
