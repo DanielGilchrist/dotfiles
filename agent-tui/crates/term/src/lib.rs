@@ -1,3 +1,4 @@
+mod clipboard;
 mod commands;
 mod escapes;
 mod handoff;
@@ -7,6 +8,7 @@ mod kitty;
 mod pty;
 mod vt;
 
+pub use clipboard::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS, ClipboardWrite, Selections};
 pub use commands::{
     CommandsShown, Remainder, ShownCommand, ShownName, command_lines, printable_id,
     skipped_because, truncate_end,
@@ -16,7 +18,7 @@ pub use handoff::{Ended, hand_over};
 pub use hosted::{Hosted, HostedChild, HostedCommand, HostedExit, HostedPty, spawn_hosted};
 pub use input::{CellPos, encode_key, encode_mouse};
 pub use kitty::KittyFlags;
-pub use pty::{Closed, Liveness, Terminal};
+pub use pty::{Closed, Liveness, Pumped, Terminal};
 pub use vt::Vt100;
 
 use std::num::NonZeroU16;

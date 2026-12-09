@@ -36,7 +36,8 @@ use agent_core::ops::Backend;
 use agent_core::ports::{ClientId, HarnessId, Observation};
 use agent_core::process::LaunchSpec;
 use agent_term::{
-    Emulator, EmulatorFactory, Ended, Liveness, TermSize, Terminal, area_size, hand_over,
+    ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,
+    area_size, hand_over,
 };
 use anyhow::{Context, Result};
 use cause::Cause;
@@ -99,16 +100,44 @@ fn base64(bytes: &[u8]) -> String {
 /// Most bytes of text sent to the clipboard, which terminals cap.
 const COPY_MAX: usize = 70_000;
 
-/// `OSC 52`: sets the clipboard through the terminal.
-fn copy_to_clipboard(terminal: &mut DefaultTerminal, text: &str) -> std::io::Result<()> {
+/// `OSC 52`: sets the clipboard through the terminal, the TUI's own copies
+/// and the pane's program's alike.
+fn copy_to_clipboard(
+    terminal: &mut DefaultTerminal,
+    write: &ClipboardWrite,
+) -> std::io::Result<()> {
     use std::io::Write;
+    let backend = terminal.backend_mut();
+    backend.write_all(&clipboard_sequence(write))?;
+    backend.flush()
+}
+
+fn clipboard_sequence(write: &ClipboardWrite) -> Vec<u8> {
+    let text = write.text();
     let mut end = text.len().min(COPY_MAX);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let backend = terminal.backend_mut();
-    write!(backend, "\x1b]52;c;{}\x07", base64(&text.as_bytes()[..end]))?;
-    backend.flush()
+    format!(
+        "\x1b]52;{};{}\x07",
+        write.selections().as_str(),
+        base64(&text.as_bytes()[..end])
+    )
+    .into_bytes()
+}
+
+/// Feeds the pane's connection, the one client the TUI is of a session, and
+/// hands back the clipboard writes its program asked for. A watcher's are
+/// never asked for: it is not the client the program's terminal is.
+fn pump_pane(m: &mut Model) -> Vec<ClipboardWrite> {
+    let Pane::Connected(c) = &mut m.pane else {
+        return Vec::new();
+    };
+    let pumped = c.term.pump();
+    if pumped.liveness == Liveness::Exited {
+        update::connection_ended(m);
+    }
+    pumped.clipboard
 }
 
 /// `OSC 1337 SetUserVar`, which wezterm and iTerm2 hand to their config.
@@ -422,12 +451,13 @@ impl Runtime {
     fn edit(
         &self,
         terminal: &mut DefaultTerminal,
+        pane: &mut Pane,
         cwd: &Path,
         target: &Target<'_>,
     ) -> Result<Edited> {
         let editor = self.editor.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let ended = self
-            .suspended(terminal, &mut editor.open(cwd, target))
+            .suspended(terminal, pane, &mut editor.open(cwd, target))
             .with_context(|| format!("running {}", editor.program()))?;
         Ok(if ended.success() {
             Edited::Saved
@@ -436,10 +466,13 @@ impl Runtime {
         })
     }
 
-    /// Hands the terminal to `command` until it exits.
+    /// Hands the terminal to `command` until it exits. What the pane's
+    /// program asked of the clipboard meanwhile is dropped, so it can't
+    /// overwrite what was copied in `command`.
     fn suspended(
         &self,
         terminal: &mut DefaultTerminal,
+        pane: &mut Pane,
         command: &mut std::process::Command,
     ) -> Result<Ended> {
         let (ack, parked) = mpsc::sync_channel(1);
@@ -449,6 +482,9 @@ impl Runtime {
         parked.recv().context("input thread is gone")?;
         leave_screen(self.keys);
         let ended = hand_over(command);
+        if let Pane::Connected(c) = pane {
+            c.term.catch_up();
+        }
         let resumed = enter_screen(self.keys);
         let _ = self.input.send(InputCtl::Resume);
         forget_screen(terminal);
@@ -518,6 +554,7 @@ impl Runtime {
                     harness,
                     edit,
                 } => self.workers.suggest_name(prompt, harness, edit),
+                Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::Attach { name, ticket } => {
                     let spec = self.backend.host.attach(&name, self.backend.attachment);
                     let result = self.connect(m, &name, spec, ticket);
@@ -540,7 +577,8 @@ impl Runtime {
                     self.run_interactive(m, terminal, &label, &launch);
                 }
                 Effect::Copy(text) => {
-                    if let Err(e) = copy_to_clipboard(terminal, &text) {
+                    let write = ClipboardWrite::new(Selections::clipboard(), text);
+                    if let Err(e) = copy_to_clipboard(terminal, &write) {
                         m.error(format!("copying: {e}"));
                     }
                 }
@@ -554,7 +592,6 @@ impl Runtime {
                         m.error(format!("couldn't type into {to}: {closed}, input lost"));
                     }
                 }
-                Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::Bell => {
                     use std::io::Write;
                     let _ = terminal
@@ -598,7 +635,7 @@ impl Runtime {
                 }
             },
         };
-        let edited = self.edit(terminal, cwd, &target).map(drop);
+        let edited = self.edit(terminal, &mut m.pane, cwd, &target).map(drop);
         m.clock = Moment::now();
         if let Err(e) = edited {
             m.error(format!("{e:#}"));
@@ -619,7 +656,7 @@ impl Runtime {
         if let Some(cwd) = &launch.cwd {
             command.current_dir(cwd);
         }
-        let ran = self.suspended(terminal, &mut command);
+        let ran = self.suspended(terminal, &mut m.pane, &mut command);
         m.clock = Moment::now();
         match ran {
             Ok(ended) if ended.success() => {}
@@ -631,7 +668,7 @@ impl Runtime {
 
     fn edit_form_task(&self, m: &mut Model, terminal: &mut DefaultTerminal, task: &str) {
         Self::fill_screen(m, terminal);
-        let edited = self.edit_task(terminal, task);
+        let edited = self.edit_task(terminal, &mut m.pane, task);
         m.clock = Moment::now();
         match edited {
             Ok(Some(task)) => {
@@ -655,7 +692,7 @@ impl Runtime {
         text: &str,
     ) {
         Self::fill_screen(m, terminal);
-        let edited = self.edit_task(terminal, text);
+        let edited = self.edit_task(terminal, &mut m.pane, text);
         m.clock = Moment::now();
         let Some(lost) = update::message_edited(m, to, edited.map_err(|e| format!("{e:#}"))) else {
             return;
@@ -674,7 +711,12 @@ impl Runtime {
     /// Edits `task` in `$EDITOR` through a temp file. `None` if the editor
     /// was cancelled. The text is cleaned of carriage returns and control
     /// characters, as pasted text is.
-    fn edit_task(&self, terminal: &mut DefaultTerminal, task: &str) -> Result<Option<String>> {
+    fn edit_task(
+        &self,
+        terminal: &mut DefaultTerminal,
+        pane: &mut Pane,
+        task: &str,
+    ) -> Result<Option<String>> {
         let file = tempfile::Builder::new()
             .prefix("agent-task-")
             .suffix(".md")
@@ -685,7 +727,7 @@ impl Runtime {
             .path()
             .parent()
             .map_or_else(std::env::temp_dir, Path::to_path_buf);
-        if let Edited::Cancelled = self.edit(terminal, &dir, &Target::File(file.path()))? {
+        if let Edited::Cancelled = self.edit(terminal, pane, &dir, &Target::File(file.path()))? {
             return Ok(None);
         }
         let edited = std::fs::read_to_string(file.path())
@@ -764,13 +806,13 @@ fn event_loop(
     let mut last_title = String::new();
 
     loop {
-        if let Pane::Connected(c) = &mut m.pane
-            && c.term.pump() == Liveness::Exited
-        {
-            update::connection_ended(&mut m);
+        for write in pump_pane(&mut m) {
+            if let Err(e) = copy_to_clipboard(terminal, &write) {
+                m.error(format!("copying: {e}"));
+            }
         }
         if let Some(watcher) = m.watch_mut().and_then(Watch::watcher_mut)
-            && watcher.term.pump() == Liveness::Exited
+            && watcher.term.pump().liveness == Liveness::Exited
         {
             update::watcher_ended(&mut m);
         }
@@ -968,6 +1010,42 @@ mod tests {
         }
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
+    }
+
+    #[test]
+    fn the_panes_program_setting_the_clipboard_is_forwarded_and_a_read_is_not() {
+        let mut m = fixtures::model("/r");
+        fixtures::connect_sh(
+            &mut m,
+            "a",
+            "printf '\\033]52;c;aGk=\\007\\033]52;c;?\\007\\033]52;p;aGVs'; \
+             sleep 0.2; printf 'bG8=\\033\\\\'; exec sleep 30",
+        );
+        let mut writes = Vec::new();
+        for _ in 0..300 {
+            writes.extend(pump_pane(&mut m));
+            if writes.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let texts: Vec<_> = writes
+            .iter()
+            .map(|w| (w.selections().as_str(), w.text()))
+            .collect();
+        assert_eq!(texts, [("c", "hi"), ("p", "hello")]);
+    }
+
+    #[test]
+    fn a_forwarded_write_keeps_its_selections_and_is_cut_to_what_terminals_take() {
+        let write = ClipboardWrite::new(Selections::clipboard(), "hi".into());
+        assert_eq!(clipboard_sequence(&write), b"\x1b]52;c;aGk=\x07");
+        let long = ClipboardWrite::new(Selections::clipboard(), "é".repeat(COPY_MAX));
+        let sequence = clipboard_sequence(&long);
+        assert_eq!(
+            sequence.len(),
+            "\x1b]52;c;\x07".len() + (COPY_MAX / 2 * 2).div_ceil(3) * 4
+        );
     }
 
     #[test]

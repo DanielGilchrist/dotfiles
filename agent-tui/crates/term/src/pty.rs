@@ -9,6 +9,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use crate::clipboard::{ClipboardScanner, ClipboardWrite};
 use crate::escapes::{Sequence, consume};
 use crate::hosted::{pty_size, to_io};
 use crate::{Emulator, Modes, Screen, TermSize};
@@ -24,6 +25,14 @@ const PUMP_BUDGET: usize = 256 * 1024;
 pub enum Liveness {
     Running,
     Exited,
+}
+
+/// What a [`Terminal::pump`] fed: whether the program still runs, and the
+/// clipboard writes it asked its terminal for, in order.
+#[derive(Debug)]
+pub struct Pumped {
+    pub liveness: Liveness,
+    pub clipboard: Vec<ClipboardWrite>,
 }
 
 /// The program's pty no longer takes input, so what was sent is lost.
@@ -48,6 +57,7 @@ pub struct Terminal<E> {
     input: Sender<Vec<u8>>,
     write_failed: Arc<AtomicBool>,
     output: Receiver<Vec<u8>>,
+    clipboard: ClipboardScanner,
     size: TermSize,
     liveness: Liveness,
 }
@@ -105,20 +115,45 @@ impl<E: Emulator> Terminal<E> {
             input,
             write_failed,
             output,
+            clipboard: ClipboardScanner::default(),
             size,
             liveness: Liveness::Running,
         })
     }
 
-    /// Feeds pending output to the emulator. Reports whether the program is
-    /// still running.
-    pub fn pump(&mut self) -> Liveness {
+    /// Feeds pending output to the emulator, a frame's worth at most.
+    pub fn pump(&mut self) -> Pumped {
+        let mut clipboard = Vec::new();
+        let liveness = self.feed_queued(PUMP_BUDGET, usize::MAX, &mut clipboard);
+        Pumped {
+            liveness,
+            clipboard,
+        }
+    }
+
+    /// Feeds the output queued while the terminal this process draws on was
+    /// lent to another program, and drops the clipboard writes in it, which
+    /// that program's clipboard use must not be overwritten by.
+    pub fn catch_up(&mut self) -> Liveness {
+        self.feed_queued(usize::MAX, OUTPUT_BACKLOG, &mut Vec::new())
+    }
+
+    fn feed_queued(
+        &mut self,
+        budget: usize,
+        chunks: usize,
+        clipboard: &mut Vec<ClipboardWrite>,
+    ) -> Liveness {
         let mut fed = 0;
-        while fed < PUMP_BUDGET {
+        for _ in 0..chunks {
+            if fed >= budget {
+                break;
+            }
             match self.output.try_recv() {
                 Ok(bytes) => {
                     fed += bytes.len();
                     self.emulator.feed(&bytes);
+                    self.clipboard.feed(&bytes, clipboard);
                     if self.emulator.modes().screen == Screen::Alternate {
                         self.tail.clear();
                     } else {
@@ -252,7 +287,55 @@ impl<E> Drop for Terminal<E> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TAIL_KEPT, keep_tail, last_line};
+    use std::time::Duration;
+
+    use agent_core::process::LaunchSpec;
+
+    use super::{TAIL_KEPT, Terminal, keep_tail, last_line};
+    use crate::{TermSize, Vt100, area_size};
+
+    fn printing(script: &str) -> Terminal<Vt100> {
+        let size: TermSize = area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("a size");
+        Terminal::spawn(
+            &LaunchSpec::new("sh").arg("-c").arg(script),
+            size,
+            Vt100::new(size),
+        )
+        .expect("spawned")
+    }
+
+    #[test]
+    fn clipboard_writes_queued_while_the_terminal_was_lent_are_dropped() {
+        let mut term = printing(
+            "printf '\\033]52;c;bGVudA==\\007lent'; read line; printf '\\033]52;c;YmFjaw==\\007'; exec sleep 30",
+        );
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        for _ in 0..300 {
+            term.catch_up();
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            term.render(area, &mut buf, false);
+            if buf
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .contains("lent")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        term.send(b"\r".to_vec()).expect("sent");
+        let mut texts = Vec::new();
+        for _ in 0..300 {
+            texts.extend(term.pump().clipboard.iter().map(|w| w.text().to_owned()));
+            if !texts.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(texts, ["back"]);
+    }
 
     #[test]
     fn the_last_words_of_a_program_are_its_last_non_blank_line_without_escapes() {

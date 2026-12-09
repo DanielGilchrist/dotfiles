@@ -118,7 +118,7 @@ pub fn mouse_cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
             .arg("printf '\\033[?1000h\\033[?1006h'; exec sleep 30"),
     );
     for _ in 0..200 {
-        term.pump();
+        let _ = term.pump();
         if term.modes().mouse == agent_term::MouseReporting::Sgr {
             break;
         }
@@ -129,6 +129,16 @@ pub fn mouse_cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
 
 pub fn connect_mouse(m: &mut Model, agent: &str, mode: Mode) {
     connect_with(m, agent, mode, mouse_cat());
+}
+
+/// Connects the pane to `sh -c script`.
+pub fn connect_sh(m: &mut Model, agent: &str, script: &str) {
+    let term = spawn(
+        &agent_core::process::LaunchSpec::new("sh")
+            .arg("-c")
+            .arg(script),
+    );
+    connect_with(m, agent, Mode::Nav, term);
 }
 
 pub fn cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {

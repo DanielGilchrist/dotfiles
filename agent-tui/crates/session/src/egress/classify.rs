@@ -2,6 +2,8 @@
 //! parser decides where a sequence ends, this decides which [`Class`] it is,
 //! and [`Class::verdict`] decides what happens to it.
 
+use agent_term::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS};
+
 use super::table::{Class, Mode, ModeQuery, Palette, Query, Refusal, Terminator};
 
 /// The longest a CSI or an escape's intermediates may be, in bytes. One that
@@ -20,9 +22,7 @@ pub(super) enum Reading {
 const TITLE_LIMIT: usize = 2048;
 const HYPERLINK_LIMIT: usize = 4096;
 const COLOUR_LIMIT: usize = 32;
-const CLIPBOARD_LIMIT: usize = 256 * 1024;
 const MAX_URI: usize = 2048;
-const SELECTIONS: &[u8] = b"cpqs01234567";
 const SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 const DECSCUSR_STYLES: u32 = 6;
 
@@ -418,7 +418,10 @@ fn clipboard(rest: &str) -> Class {
     let Some((selection, data)) = rest.split_once(';') else {
         return refused(Refusal::MalformedOsc);
     };
-    if !selection.bytes().all(|byte| SELECTIONS.contains(&byte)) {
+    if !selection
+        .bytes()
+        .all(|byte| CLIPBOARD_SELECTIONS.contains(&byte))
+    {
         return refused(Refusal::MalformedOsc);
     }
     if data == "?" {

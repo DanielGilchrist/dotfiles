@@ -161,6 +161,8 @@ It puts the tty in raw mode, sends `Hello`, writes the replay, then copies stdin
 
 Phase one keeps the pty: the TUI pane runs `agent session attach --as preview --detach-key none <name>`, a transparent pipe. Every key the TUI doesn't claim reaches the agent with no TUI code change. A later, optional direct socket transport inside `Terminal` removes a process and an emulator hop and lets the TUI encode kitty keys from the host's flags. Today `encode_key` (`crates/term/src/input.rs`) legacy-encodes, except a modified Enter, which is `CSI 13;{mods}u` once the pane's emulator has seen the program push kitty flags with the disambiguate bit (host replay included). The TUI can only send that for a Ctrl+Enter it can tell from Enter: a terminal reporting kitty keys, or one bound to send `CSI 13;5u` itself. Without either, WezTerm sends `\r` for Ctrl+Enter (its `modifyOtherKeys` encoding, `CSI 27;5;13~`, is one crossterm can't parse, so the TUI doesn't ask for it).
 
+The raw client writes the host's output to its terminal unchanged, so a clipboard write reaches a window's terminal as it is. The TUI's pane has an emulator in between (`vt100`, which ignores `OSC 52`), so `Terminal::pump` also scans what it feeds for clipboard writes and the TUI writes each to its own terminal (design.md, Copy). The rules are the host's: the selections above, no read, and the same 256 KiB bound on what is kept.
+
 ### Queries, escape policy and clipboard
 
 The host is the app's terminal, so it answers every query itself, attached or not. An app started detached would otherwise wait on its DA query. The queries are removed from the forwarded stream so the outer terminal never answers twice. The vim run showed what real apps send: `CSI 6 n`, `CSI >0 c`, `CSI >4;2 m`, `?1004`, `?2026`, `CSI >1 u`, title push and pop.
@@ -187,7 +189,7 @@ The host is the app's terminal, so it answers every query itself, attached or no
 | CursorStyle | Forwarded to every client, styles 0 to 6 |
 | Hyperlink | Forwarded to every client: schemes `http`, `https` and `mailto`, a URI of at most 2048 bytes, and no parameters beyond `id=` |
 | Title, TitleStack | Owner only: OSC 0 to 2, and `CSI 22 t` and `CSI 23 t` |
-| Clipboard | Owner only, unless `[host] osc52 = "off"` (the default is `"owner"`). Selections `c p q s 0` to `7`. A read (`?`) is always refused |
+| Clipboard | Owner only, unless `[host] osc52 = "off"` (the default is `"owner"`). Selections `c p q s 0` to `7` (`agent_term::CLIPBOARD_SELECTIONS`, which the TUI's pane forwarding reads too). A read (`?`) is always refused |
 | Answered(query) | Answered by the host and not forwarded (below) |
 | Everything else | Dropped: other `CSI t`, any unlisted OSC (OSC 1337 included, since wezterm's `SetUserVar` handlers run Lua keyed on the variable name), DCS, APC, PM, SOS, 8-bit controls and unlisted escapes |
 
