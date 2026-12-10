@@ -1,48 +1,46 @@
-local opt = vim.opt
-
-opt.autoread = true
-opt.autowrite = true
-opt.clipboard = vim.env.SSH_TTY and "" or "unnamedplus"
-opt.cmdheight = 0
-opt.completeopt = "menu,menuone,noselect"
-opt.conceallevel = 2
-opt.confirm = true
-opt.cursorline = true
-opt.expandtab = true
-opt.fillchars = { diff = "╱", eob = " " }
-opt.grepformat = "%f:%l:%c:%m"
-opt.grepprg = "rg --vimgrep"
-opt.ignorecase = true
-opt.inccommand = "nosplit"
-opt.laststatus = 3
-opt.list = true
-opt.mouse = "a"
-opt.number = true
-opt.relativenumber = true
-opt.pumblend = 10
-opt.pumheight = 10
-opt.scrolloff = 4
-opt.shiftround = true
-opt.shiftwidth = 2
-opt.shortmess:append({ W = true, I = true, c = true, C = true })
-opt.showmode = false
-opt.sidescrolloff = 8
-opt.signcolumn = "auto"
-opt.smartcase = true
-opt.smartindent = true
-opt.splitbelow = true
-opt.splitkeep = "screen"
-opt.splitright = true
-opt.tabstop = 2
-opt.termguicolors = true
-opt.timeoutlen = 300
-opt.undofile = true
-opt.undolevels = 10000
-opt.updatetime = 200
-opt.virtualedit = "block"
-opt.wildmode = "longest:full,full"
-opt.winminwidth = 5
-opt.wrap = false
+vim.o.autoread = true
+vim.o.autowrite = true
+vim.o.clipboard = vim.env.SSH_TTY and "" or "unnamedplus"
+vim.o.cmdheight = 0
+vim.o.completeopt = "menu,menuone,noselect"
+vim.o.conceallevel = 2
+vim.o.confirm = true
+vim.o.cursorline = true
+vim.o.expandtab = true
+vim.o.fillchars = "diff:╱,eob: "
+vim.o.grepformat = "%f:%l:%c:%m"
+vim.o.grepprg = "rg --vimgrep"
+vim.o.ignorecase = true
+vim.o.inccommand = "nosplit"
+vim.o.laststatus = 3
+vim.o.list = true
+vim.o.mouse = "a"
+vim.o.number = true
+vim.o.relativenumber = true
+vim.o.pumblend = 10
+vim.o.pumheight = 10
+vim.o.scrolloff = 4
+vim.o.shiftround = true
+vim.o.shiftwidth = 2
+vim.o.shortmess = vim.o.shortmess .. "WIcC"
+vim.o.showmode = false
+vim.o.sidescrolloff = 8
+vim.o.signcolumn = "auto"
+vim.o.smartcase = true
+vim.o.smartindent = true
+vim.o.splitbelow = true
+vim.o.splitkeep = "screen"
+vim.o.splitright = true
+vim.o.tabstop = 2
+vim.o.termguicolors = true
+vim.o.timeoutlen = 300
+vim.o.undofile = true
+vim.o.undolevels = 10000
+vim.o.updatetime = 200
+vim.o.virtualedit = "block"
+vim.o.wildmode = "longest:full,full"
+vim.o.winminwidth = 5
+vim.o.wrap = false
 
 vim.g.markdown_recommended_style = 0
 
@@ -56,3 +54,5 @@ if vim.g.neovide then
   vim.g.neovide_cursor_smooth_blink = true
   vim.g.neovide_cursor_vfx_mode = "railgun"
 end
+
+require("vim._core.ui2").enable({})

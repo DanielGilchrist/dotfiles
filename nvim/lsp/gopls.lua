@@ -2,7 +2,7 @@
 ---@param bufnr  integer
 local function organise_imports_and_format_on_save(client, bufnr)
   vim.api.nvim_create_autocmd("BufWritePre", {
-    buffer = bufnr,
+    buf = bufnr,
     callback = function ()
       local params = vim.lsp.util.make_range_params(nil, client.offset_encoding)
       local code_action_params = vim.tbl_extend("force", params, {

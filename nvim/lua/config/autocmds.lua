@@ -1,16 +1,9 @@
 local autocmd = vim.api.nvim_create_autocmd
 
--- Check if file changed outside Neovim
-autocmd({ "FocusGained", "TermClose", "TermLeave", "WinEnter" }, {
+-- Highlight on yank and put
+autocmd({ "TextYankPost", "TextPutPost" }, {
   callback = function ()
-    if vim.o.buftype ~= "nofile" then vim.cmd("checktime") end
-  end
-})
-
--- Highlight on yank
-autocmd("TextYankPost", {
-  callback = function ()
-    vim.hl.on_yank()
+    vim.hl.hl_op()
   end
 })
 
@@ -57,10 +50,10 @@ autocmd("BufWritePre", {
 
 -- Relative number toggle in insert mode
 autocmd("InsertEnter", {
-  callback = function () vim.opt.relativenumber = false end
+  callback = function () vim.o.relativenumber = false end
 })
 autocmd("InsertLeave", {
-  callback = function () vim.opt.relativenumber = true end
+  callback = function () vim.o.relativenumber = true end
 })
 
 -- Suppress "[Process exited 0]" virtual text in terminal buffers (0.12 feature)

@@ -33,7 +33,7 @@ require("lazy").setup({
         "tarPlugin",
         "tohtml",
         "tutor",
-        "zipPlugin"
+        "zip"
       }
     }
   },

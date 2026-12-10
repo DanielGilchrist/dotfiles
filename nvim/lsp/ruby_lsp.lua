@@ -74,7 +74,7 @@ local function open_file(command, _ctx)
   local args = command.arguments and command.arguments[1]
   local uri = type(args) == "table" and args[1]
   if type(uri) == "string" then
-    vim.cmd("edit " .. vim.uri_to_fname(uri))
+    vim.cmd("edit " .. vim.uri.to_fname(uri))
   end
 end
 

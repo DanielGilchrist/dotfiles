@@ -20,6 +20,8 @@
     ],
     "library": [
       "$VIMRUNTIME",
+      "~/.local/share/nvim/lazy/blink.cmp/lua",
+      "~/.local/share/nvim/lazy/blink.lib/lua",
       "~/.local/share/nvim/lazy/evergarden/lua",
       "~/.local/share/nvim/lazy/flash.nvim/lua",
       "~/.local/share/nvim/lazy/grug-far.nvim/lua",
