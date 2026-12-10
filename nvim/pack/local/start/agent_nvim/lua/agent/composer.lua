@@ -2,6 +2,7 @@
 -- the window hides/shows it without losing what you've typed. Submitting
 -- (`<C-s>` or `:w`/`:wq`) sends the text to the active agent and clears.
 
+local buf_utils = require("utils.buf")
 local is = require("utils.is")
 
 local M = {}
@@ -78,14 +79,6 @@ function M.hide()
   close_all_windows()
 end
 
-function M.toggle()
-  if visible_win() then
-    M.hide()
-  else
-    M.show()
-  end
-end
-
 local function clear()
   if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
     vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, {})
@@ -123,8 +116,7 @@ function M.submit(opts)
   opts = opts or {}
   local close = opts.close ~= false
   if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then return end
-  local lines = vim.api.nvim_buf_get_lines(state.buf, 0, -1, false)
-  local text = vim.trim(table.concat(lines, "\n"))
+  local text = vim.trim(buf_utils.text(state.buf))
   if is.empty(text) then
     if close then M.cancel() end
     return

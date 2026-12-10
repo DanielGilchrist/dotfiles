@@ -53,25 +53,11 @@ function M.directory(path)
   return vim.fn.isdirectory(path) == 1
 end
 
---- Check if a path is not a directory
----@param path string
----@return boolean
-function M.not_directory(path)
-  return not M.directory(path)
-end
-
---- Check if a value is an empty table
----@param value unknown
----@return boolean
-function M.empty_table(value)
-  return M.table(value) and (vim.tbl_isempty(value) or (#value == 1 and value[1] == ""))
-end
-
 --- Check if a value is empty (nil, empty string, or empty table)
 ---@param value unknown
 ---@return boolean
 function M.empty(value)
-  return value == nil or value == "" or M.empty_table(value)
+  return value == nil or value == "" or (M.table(value) and (vim.tbl_isempty(value) or (#value == 1 and value[1] == "")))
 end
 
 --- Check if a value is not empty

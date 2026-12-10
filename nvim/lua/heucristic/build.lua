@@ -1,16 +1,13 @@
 local M = {}
 
 local repo = vim.fs.normalize("~/repos/DanielGilchrist/heucristic")
-local building = false
+---@type vim.async.Task<nil>?
+local building
 
+---@return string?
 local function installed()
-  local file = io.open(repo .. "/bin/.installed-commit", "r")
-  if not file then
-    return nil
-  end
-  local commit = vim.trim(file:read("*a"))
-  file:close()
-  return commit
+  local contents = require("utils.file").read(repo .. "/bin/.installed-commit")
+  return contents and vim.trim(contents) or nil
 end
 
 local function restart()
@@ -32,39 +29,44 @@ function M.ensure()
     return
   end
 
-  building = true
-  local before = installed()
-  local output = {}
-  ---@param _     string?
-  ---@param data? string
-  local function collect(_, data)
-    if not data then
+  building = vim.async.run(function ()
+    local before = installed()
+    local output = {}
+    local result = vim.async.await(3, vim.system, { "script/install", "--if-changed" }, {
+      cwd = repo,
+      text = true,
+      stdout = function (_, data)
+        if not data then
+          return
+        end
+        if #output == 0 then
+          vim.schedule(function ()
+            vim.notify("heucristic: building in the background")
+          end)
+        end
+        table.insert(output, data)
+      end
+    })
+    vim.async.await(1, vim.schedule)
+
+    if result.code ~= 0 then
+      local lines = vim.split(vim.trim(result.stderr ~= "" and result.stderr or table.concat(output)), "\n")
+      vim.notify(
+        "heucristic: build failed\n" .. table.concat(vim.list_slice(lines, math.max(1, #lines - 10)), "\n"),
+        vim.log.levels.ERROR
+      )
       return
     end
-    if #output == 0 then
-      vim.schedule(function ()
-        vim.notify("heucristic: building in the background")
-      end)
+
+    local after = installed()
+    if after and after ~= before then
+      vim.notify("heucristic: built " .. after:sub(1, 7) .. ", restarting")
+      restart()
     end
-    table.insert(output, data)
-  end
-  vim.system({ "script/install", "--if-changed" }, { cwd = repo, text = true, stdout = collect }, function (result)
-    vim.schedule(function ()
-      building = false
-      if result.code ~= 0 then
-        local lines = vim.split(vim.trim(result.stderr ~= "" and result.stderr or table.concat(output)), "\n")
-        vim.notify(
-          "heucristic: build failed\n" .. table.concat(vim.list_slice(lines, math.max(1, #lines - 10)), "\n"),
-          vim.log.levels.ERROR
-        )
-        return
-      end
-      local after = installed()
-      if after and after ~= before then
-        vim.notify("heucristic: built " .. after:sub(1, 7) .. ", restarting")
-        restart()
-      end
-    end)
+  end):raise_on_error()
+
+  building:on_complete(function ()
+    building = nil
   end)
 end
 

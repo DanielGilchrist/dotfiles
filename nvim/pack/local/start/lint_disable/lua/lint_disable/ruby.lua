@@ -11,13 +11,9 @@ return {
       return
     end
 
-    local rubocop_diagnostic = nil
-    for _, diagnostic in ipairs(diagnostics) do
-      if diagnostic.source == "RuboCop" and diagnostic.code then
-        rubocop_diagnostic = diagnostic
-        break
-      end
-    end
+    local rubocop_diagnostic = vim.iter(diagnostics):find(function (diagnostic)
+      return diagnostic.source == "RuboCop" and diagnostic.code
+    end)
 
     if not rubocop_diagnostic then
       notify.error("No RuboCop diagnostic found on this line")

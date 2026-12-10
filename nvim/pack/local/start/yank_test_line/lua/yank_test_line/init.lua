@@ -1,5 +1,4 @@
 local notify = require("utils.notify")
-local str = require("utils.str")
 
 ---@param text string
 ---@return string
@@ -7,13 +6,10 @@ local function double_quote(text)
   return '"' .. text .. '"'
 end
 
+---@return string?
 local function maybe_test_name()
-  local file_path = vim.api.nvim_buf_get_name(0)
-  if str.starts_with(file_path, "test") then
-    return
-  end
-
-  return file_path:match("test/(.*)_test%.rb")
+  local relative_path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
+  return relative_path:match("test/(.*)_test%.rb$")
 end
 
 ---@param test_name    string
@@ -39,20 +35,12 @@ local function not_a_test_file()
   notify.warn("Not a test file!")
 end
 
+---@return integer?
 local function find_test_line_number()
-  local cursor_line = vim.api.nvim_win_get_cursor(0)[1]
+  local line_number = vim.fn.search([[\C\v^\s*(test|it)\s]], "bcnW")
 
-  while cursor_line > 0 do
-    local line_content = vim.api.nvim_buf_get_lines(0, cursor_line - 1, cursor_line, false)[1] or ""
-    if line_content:match("^%s*test%s") then
-      return cursor_line
-    end
-
-    if line_content:match("^%s*it%s") then
-      return cursor_line
-    end
-
-    cursor_line = cursor_line - 1
+  if line_number > 0 then
+    return line_number
   end
 end
 

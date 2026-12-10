@@ -322,10 +322,9 @@ function Chrome:stop()
   if self.handle then
     self:send("Browser.close", nil, nil, true)
     local handle = self.handle
-    local timer = assert(uv.new_timer(), "could not create timer")
-    timer:start(500, 0, function ()
+    vim.defer_fn(function ()
       if handle:is_active() then handle:kill("sigkill") end
-    end)
+    end, 500)
   end
   if self.to_chrome then self.to_chrome:close() end
   if self.from_chrome then self.from_chrome:close() end

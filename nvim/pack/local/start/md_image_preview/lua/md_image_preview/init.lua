@@ -6,7 +6,6 @@
 -- preview follows the cursor in split mode.
 
 local Chrome = require("md_image_preview.chrome")
-local cmd_utils = require("utils.cmd")
 local file_utils = require("utils.file")
 local is = require("utils.is")
 local notify = require("utils.notify").with_title("md preview")
@@ -40,7 +39,7 @@ local notify = require("utils.notify").with_title("md preview")
 local M = {}
 
 local CACHE_DIR = vim.fn.stdpath("cache") .. "/md_image_preview"
-local FRAME_DIR = CACHE_DIR .. "/frames-" .. vim.fn.getpid()
+local FRAME_DIR = CACHE_DIR .. "/frames-" .. vim.uv.os_getpid()
 local TEMPLATE = CACHE_DIR .. "/template.html"
 local BACKGROUND = "#0d1117"
 local ASSETS = {
@@ -73,12 +72,12 @@ end
 
 ---@return boolean
 local function ensure_assets()
-  vim.fn.mkdir(CACHE_DIR, "p")
+  vim.fs.mkdir(CACHE_DIR, { parents = true })
   for name, url in pairs(ASSETS) do
     local target = CACHE_DIR .. "/" .. name
     if not is.file_readable(target) then
       local result = vim.system({ "curl", "-sSfL", "-o", target, url }, { text = true }):wait()
-      if not cmd_utils.success(result.code) then
+      if result.code ~= 0 then
         notify.error("could not download " .. name .. ": " .. (result.stderr or ""))
         return false
       end
@@ -182,13 +181,13 @@ end
 ---@param png_bytes string
 ---@return string path
 local function write_frame(s, png_bytes)
-  vim.fn.mkdir(FRAME_DIR, "p")
+  vim.fs.mkdir(FRAME_DIR, { parents = true })
   frame_sequence = frame_sequence + 1
   local path = ("%s/frame-%d.png"):format(FRAME_DIR, frame_sequence)
   file_utils.write(path, png_bytes)
   table.insert(s.frames, path)
   while #s.frames > FRAMES_KEPT do
-    vim.fn.delete(table.remove(s.frames, 1))
+    vim.fs.rm(table.remove(s.frames, 1), { force = true })
   end
   return path
 end
@@ -384,7 +383,7 @@ local function map_scroll_keys(buf, win)
   ---@param lhs string
   ---@param rhs fun()
   local function map(lhs, rhs)
-    vim.keymap.set("n", lhs, rhs, { buffer = buf, nowait = true, silent = true })
+    vim.keymap.set("n", lhs, rhs, { buf = buf, nowait = true, silent = true })
   end
   local half = function () return math.floor(viewport(win).rows / 2) end
   local page = function () return viewport(win).rows end
@@ -424,7 +423,7 @@ local function map_source_wheel(src_buf)
         return "<Ignore>"
       end
       return lhs
-    end, { buffer = src_buf, expr = true, silent = true }
+    end, { buf = src_buf, expr = true, silent = true }
     )
   end
 end
@@ -434,7 +433,7 @@ local function unmap_source_wheel(src_buf)
   if not vim.api.nvim_buf_is_valid(src_buf) then return end
   for lhs in pairs(WHEEL_KEYS) do
     for _, mode in ipairs(WHEEL_MODES) do
-      pcall(vim.keymap.del, mode, lhs, { buffer = src_buf })
+      pcall(vim.keymap.del, mode, lhs, { buf = src_buf })
     end
   end
 end
@@ -446,19 +445,19 @@ local function attach_autocmds(s)
 
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
     group = s.augroup,
-    buffer = s.src_buf,
+    buf = s.src_buf,
     callback = function () rerender() end
   })
   if s.mode == "split" then
     vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "WinScrolled" }, {
       group = s.augroup,
-      buffer = s.src_buf,
+      buf = s.src_buf,
       callback = function () follow() end
     })
   end
   vim.api.nvim_create_autocmd({ "BufWinLeave", "BufDelete" }, {
     group = s.augroup,
-    buffer = s.src_buf,
+    buf = s.src_buf,
     callback = function () M.close() end
   })
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -552,7 +551,7 @@ function M.close()
   elseif vim.api.nvim_win_is_valid(closing.preview_win) then
     vim.api.nvim_win_close(closing.preview_win, true)
   end
-  vim.fn.delete(FRAME_DIR, "rf")
+  vim.fs.rm(FRAME_DIR, { recursive = true, force = true })
 end
 
 ---@param mode? MdPreviewMode

@@ -1,33 +1,15 @@
-local tanda_cli = function ()
-  return require("tanda_cli")
+---@type table<string, string>
+local commands = {
+  ClockIn = "clock_in",
+  ClockBreakStart = "clock_break_start",
+  ClockBreakFinish = "clock_break_finish",
+  ClockOut = "clock_out",
+  TimeWorked = "time_worked",
+  TimeWorkedDisplay = "time_worked_display"
+}
+
+for command, name in pairs(commands) do
+  vim.api.nvim_create_user_command(command, function ()
+    require("tanda_cli")[name]()
+  end, {})
 end
-
-vim.api.nvim_create_user_command("ClockIn", function ()
-  tanda_cli().clock_in()
-end, {}
-)
-
-vim.api.nvim_create_user_command("ClockBreakStart", function ()
-  tanda_cli().clock_break_start()
-end, {}
-)
-
-vim.api.nvim_create_user_command("ClockBreakFinish", function ()
-  tanda_cli().clock_break_finish()
-end, {}
-)
-
-vim.api.nvim_create_user_command("ClockOut", function ()
-  tanda_cli().clock_out()
-end, {}
-)
-
-vim.api.nvim_create_user_command("TimeWorked", function ()
-  tanda_cli().time_worked()
-end, {}
-)
-
-vim.api.nvim_create_user_command("TimeWorkedDisplay", function ()
-  tanda_cli().time_worked_display()
-end, {}
-)

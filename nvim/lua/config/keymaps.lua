@@ -32,8 +32,8 @@ map("v", "<A-j>", ":<C-u>execute \"'<,'>move '>+\" . v:count1<cr>gv=gv", { desc 
 map("v", "<A-k>", ":<C-u>execute \"'<,'>move '<-\" . (v:count1 + 1)<cr>gv=gv", { desc = "Move Up" })
 
 -- Buffer navigation
-map("n", { "<S-h>", "[b" }, "<cmd>bprevious<cr>", { desc = "Prev Buffer" })
-map("n", { "<S-l>", "]b" }, "<cmd>bnext<cr>", { desc = "Next Buffer" })
+map("n", "<S-h>", "<cmd>bprevious<cr>", { desc = "Prev Buffer" })
+map("n", "<S-l>", "<cmd>bnext<cr>", { desc = "Next Buffer" })
 
 map("n", leader("bd"), function () Snacks.bufdelete() end, { desc = "Delete Buffer" })
 map("n", leader("bD"), function () Snacks.bufdelete.all() end, { desc = "Delete All Buffers" })
@@ -60,32 +60,32 @@ map("t", "<Esc><Esc>", "<C-\\><C-n>", { desc = "Exit Terminal Mode" })
 map("n", leader("to"), "<cmd>TestOpen<cr>", { desc = "Switch to/from test file" })
 
 -- Debug trace
+local ruby_trace = { 'puts "#" * 90', "puts caller", 'puts "#" * 90' }
+
+---@type table<string, string[]>
+local trace_lines = {
+  ruby = ruby_trace,
+  crystal = ruby_trace,
+  haml = { '- puts "#" * 90', "- puts caller", '- puts "#" * 90' },
+  eruby = { '<% puts "#" * 90 %>', "<% puts caller %>", '<% puts "#" * 90 %>' },
+  rust = {
+    'println!("{}", "#".repeat(90));',
+    'eprintln!("{:?}", std::backtrace::Backtrace::capture());',
+    'println!("{}", "#".repeat(90));'
+  },
+  go = { 'fmt.Println(strings.Repeat("#", 90))', "debug.PrintStack()", 'fmt.Println(strings.Repeat("#", 90))' },
+  lua = { 'print(string.rep("#", 90))', "print(debug.traceback())", 'print(string.rep("#", 90))' }
+}
+
 map("n", leader("wtf"), function ()
   local ft = vim.bo.filetype
-  if ft == "ruby" or ft == "crystal" then
-    vim.cmd('normal! oputs "#" * 90')
-    vim.cmd('normal! oputs caller')
-    vim.cmd('normal! oputs "#" * 90')
-  elseif ft == "haml" then
-    vim.cmd('normal! o- puts "#" * 90')
-    vim.cmd('normal! o- puts caller')
-    vim.cmd('normal! o- puts "#" * 90')
-  elseif ft == "eruby" then
-    vim.cmd('normal! o<% puts "#" * 90 %>')
-    vim.cmd('normal! o<% puts caller %>')
-    vim.cmd('normal! o<% puts "#" * 90 %>')
-  elseif ft == "rust" then
-    vim.cmd('normal! oprintln!("{}", "#".repeat(90));')
-    vim.cmd('normal! oeprintln!("{:?}", std::backtrace::Backtrace::capture());')
-    vim.cmd('normal! oprintln!("{}", "#".repeat(90));')
-  elseif ft == "go" then
-    vim.cmd('normal! ofmt.Println(strings.Repeat("#", 90))')
-    vim.cmd('normal! odebug.PrintStack()')
-    vim.cmd('normal! ofmt.Println(strings.Repeat("#", 90))')
-  elseif ft == "lua" then
-    vim.cmd('normal! oprint(string.rep("#", 90))')
-    vim.cmd('normal! oprint(debug.traceback())')
-    vim.cmd('normal! oprint(string.rep("#", 90))')
+  ---@type string[]?
+  local lines = trace_lines[ft]
+  if lines then
+    local indent = vim.api.nvim_get_current_line():match("^%s*")
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    vim.api.nvim_put(vim.tbl_map(function (line) return indent .. line end, lines), "l", true, false)
+    vim.api.nvim_win_set_cursor(0, { row + #lines, 0 })
   else
     print("No <leader>wtf definition for '" .. ft .. "'")
   end
@@ -103,18 +103,15 @@ end, { desc = "Copy relative file path" }
 -- Spotify
 ---@param flags string[]
 local function playback(flags)
-  vim.fn.jobstart(vim.list_extend({ "spotatui", "playback" }, flags), {
-    stderr_buffered = true,
-    on_stderr = function (_, data)
-      local error_message = table.concat(data)
-      if is.empty(error_message) then return end
-      if string.find(error_message, "no") and string.find(error_message, "playback") then
-        notify.warn("A song isn't currently playing.")
-      else
-        notify.error(string.format("Unhandled error: \"%s\"", error_message))
-      end
+  cmd.run("spotatui", vim.list_extend({ "playback" }, flags), function (output)
+    local error_message = output.stderr
+    if is.empty(error_message) then return end
+    if string.find(error_message, "no") and string.find(error_message, "playback") then
+      notify.warn("A song isn't currently playing.")
+    else
+      notify.error(string.format("Unhandled error: \"%s\"", error_message))
     end
-  })
+  end)
 end
 
 map("n", leader("mo"), function () Snacks.terminal.toggle("spotify") end, { desc = "Open spotify" })
@@ -198,67 +195,78 @@ map("n", leader("ts"), function () Snacks.terminal.toggle("tetrigo") end, { desc
 -- Rendered via snacks image (kitty graphics protocol) because nvim's terminal
 -- emulator strips sixel sequences, so img2sixel in a terminal buffer shows nothing.
 map("n", leader("tp"), function ()
-  cmd.tanda_cli({ "clockin", "photo", "list", "-f", "valid" }, {
-    on_stdout = cmd.default_handler(function (data)
-      local photos = vim.tbl_filter(function (line) return vim.startswith(line, "/") end, data)
-      if #photos == 0 then
-        notify.warn("No clockin photos found")
-        return
-      end
+  ---@param output utils.cmd.Output
+  local function slideshow(output)
+    ---@type string[]
+    local photos = vim.tbl_filter(function (line) return vim.startswith(line, "/") end, vim.split(output.stdout, "\n"))
+    if #photos == 0 then
+      notify.warn("No clockin photos found")
+      return
+    end
 
-      ---@return string
-      local random_photo = function ()
-        local photo = assert(photos[math.random(#photos)], "no photos")
-        return photo
-      end
-      local advance ---@type fun()
+    ---@return string
+    local random_photo = function ()
+      return photos[math.random(#photos)] --[[@as string]]
+    end
+    local advance ---@type fun()
 
-      local win = Snacks.win({
-        width = 44,
-        height = 22,
-        border = "rounded",
-        keys = {
-          q = "close",
-          n = { "n", function () advance() end, desc = "Next photo" }
-        },
-        bo = { buftype = "nofile", bufhidden = "wipe" }
+    local win = Snacks.win({
+      width = 44,
+      height = 22,
+      border = "rounded",
+      keys = {
+        q = "close",
+        n = { "n", function () advance() end, desc = "Next photo" }
+      },
+      bo = { buftype = "nofile", bufhidden = "wipe" }
+    })
+
+    ---@param photo    string
+    ---@param on_size  fun(width: integer?, height: integer?)
+    local function photo_size_in_cells(photo, on_size)
+      vim.system({ "sips", "-g", "pixelWidth", "-g", "pixelHeight", photo }, { text = true }, function (out)
+        vim.schedule(function ()
+          local dimensions = out.stdout or ""
+          local pixel_width = tonumber(dimensions:match("pixelWidth: (%d+)"))
+          local pixel_height = tonumber(dimensions:match("pixelHeight: (%d+)"))
+          if not (pixel_width and pixel_height) then
+            on_size(nil, nil)
+            return
+          end
+
+          local terminal = Snacks.image.terminal.size()
+          local width = pixel_width / terminal.cell_width
+          local height = pixel_height / terminal.cell_height
+          local scale = math.min(80 / width, 30 / height, 1)
+
+          on_size(math.max(math.floor(width * scale), 8), math.max(math.floor(height * scale), 4))
+        end)
+      end)
+    end
+
+    ---@param width  integer
+    ---@param height integer
+    local function set_window_size(width, height)
+      local window = assert(win.win, "window is not open")
+      vim.api.nvim_win_set_config(window, {
+        relative = "editor",
+        width = width,
+        height = height,
+        row = math.floor((vim.o.lines - height) / 2),
+        col = math.floor((vim.o.columns - width) / 2)
       })
+    end
 
-      ---@param photo string
-      ---@return integer?, integer?
-      local function photo_size_in_cells(photo)
-        local output = vim.fn.system({ "sips", "-g", "pixelWidth", "-g", "pixelHeight", photo })
-        local pixel_width = tonumber(output:match("pixelWidth: (%d+)"))
-        local pixel_height = tonumber(output:match("pixelHeight: (%d+)"))
-        if not (pixel_width and pixel_height) then return end
+    -- The sips estimate gets the aspect roughly right up front, but snacks
+    -- computes its own render grid (DPI + terminal scale), so we snap the
+    -- window to whatever it actually drew to keep the border tight.
+    ---@param photo string
+    local function show(photo)
+      photo_size_in_cells(photo, function (width, height)
+        if not win:valid() then
+          return
+        end
 
-        local terminal = Snacks.image.terminal.size()
-        local width = pixel_width / terminal.cell_width
-        local height = pixel_height / terminal.cell_height
-        local scale = math.min(80 / width, 30 / height, 1)
-
-        return math.max(math.floor(width * scale), 8), math.max(math.floor(height * scale), 4)
-      end
-
-      ---@param width  integer
-      ---@param height integer
-      local function set_window_size(width, height)
-        local window = assert(win.win, "window is not open")
-        vim.api.nvim_win_set_config(window, {
-          relative = "editor",
-          width = width,
-          height = height,
-          row = math.floor((vim.o.lines - height) / 2),
-          col = math.floor((vim.o.columns - width) / 2)
-        })
-      end
-
-      -- The sips estimate gets the aspect roughly right up front, but snacks
-      -- computes its own render grid (DPI + terminal scale), so we snap the
-      -- window to whatever it actually drew to keep the border tight.
-      ---@param photo string
-      local function show(photo)
-        local width, height = photo_size_in_cells(photo)
         if width and height then
           set_window_size(width, height)
         end
@@ -274,30 +282,32 @@ map("n", leader("tp"), function ()
             set_window_size(loc.width, loc.height)
           end)
         })
-      end
-
-      local timer = assert(vim.uv.new_timer(), "could not create timer")
-
-      local tick = vim.schedule_wrap(function ()
-        if not win:valid() then
-          timer:stop()
-          timer:close()
-          return
-        end
-
-        show(random_photo())
       end)
+    end
 
-      advance = function ()
+    local timer = assert(vim.uv.new_timer(), "could not create timer")
+
+    local tick = vim.schedule_wrap(function ()
+      if not win:valid() then
         timer:stop()
-        show(random_photo())
-        timer:start(2000, 2000, tick)
+        timer:close()
+        return
       end
 
       show(random_photo())
-      timer:start(2000, 2000, tick)
     end)
-  })
+
+    advance = function ()
+      timer:stop()
+      show(random_photo())
+      timer:start(2000, 2000, tick)
+    end
+
+    show(random_photo())
+    timer:start(2000, 2000, tick)
+  end
+
+  cmd.run("tanda_cli", { "clockin", "photo", "list", "-f", "valid" }, slideshow)
 end, { desc = "Clockin photo slideshow" }
 )
 map("n", leader("bt"), function () Snacks.terminal.toggle("btop") end, { desc = "Launch btop" })

@@ -1,99 +1,60 @@
-local is = require("utils.is")
-
---- Build a command with fallback if not setup
----@param command_name string   The name of the command
----@param args         string[] Command arguments
----@return string # The full command string with fallbacks
-local function build_command_with_fallback(command_name, args)
-  local command = string.format("%s %s", command_name, table.concat(args, " "))
-  local fallback = string.format("echo \"\"%s\" isn't setup!\"", command_name)
-
-  return command .. " || " .. fallback
-end
-
----@class CliOpts
----@field on_stdout? fun(job_id: integer, data: string[], name: string) Callback for stdout
----@field on_stderr? fun(job_id: integer, data: string[], name: string) Callback for stderr
-
----@param opts CliOpts
-local function validate_cli_opts(opts)
-  if opts.on_stdout or opts.on_stderr then
-    return
-  end
-
-  error(string.format("`opts` must contain at least one of `on_stdout` or `on_stderr`!"))
-end
+local notify = require("utils.notify")
 
 local M = {}
 
---- Create a default handler that only calls the callback when data is not empty
----@param callback fun(data: string[])
----@return fun(job_id: integer, data: string[], name: string)
-M.default_handler = function (callback)
-  return function (_, data)
-    if is.not_empty(data) then
-      callback(data)
+---@class utils.cmd.Output
+---@field code   integer
+---@field stdout string
+---@field stderr string
+
+---@class utils.cmd.Opts
+---@field progress? string
+
+--- Run a binary without a shell and call back on the main loop when it exits
+---@param bin      string
+---@param args     string[]
+---@param on_exit  fun(output: utils.cmd.Output)
+---@param opts?    utils.cmd.Opts
+function M.run(bin, args, on_exit, opts)
+  local progress = opts and opts.progress
+  local progress_id = "utils.cmd." .. bin .. ":" .. (progress or "")
+
+  if progress then
+    notify.info(progress, { id = progress_id, timeout = false })
+  end
+
+  ---@param result vim.SystemCompleted
+  local function finish(result)
+    if progress then
+      notify.hide(progress_id)
     end
+    on_exit({ code = result.code, stdout = result.stdout or "", stderr = result.stderr or "" })
+  end
+
+  local started, err = pcall(vim.system, vim.list_extend({ bin }, args), { text = true }, vim.schedule_wrap(finish))
+
+  if not started then
+    if progress then
+      notify.hide(progress_id)
+    end
+    local reason = tostring(err):gsub("^[^\n]-:%d+: ", "")
+    notify.error(bin .. " couldn't start: " .. reason)
   end
 end
 
---- Check if a command exit code indicates success
----@param code number
----@return boolean
-M.success = function (code)
-  return code == 0
-end
+--- Show stdout as information and stderr as an error
+---@param output utils.cmd.Output
+function M.report(output)
+  local stdout = vim.trim(output.stdout)
+  local stderr = vim.trim(output.stderr)
 
----@param args  string[] Command arguments
----@param opts? CliOpts  Optional configuration
-M.tanda_cli = function (args, opts)
-  opts = opts or {}
+  if stdout ~= "" then
+    notify.info(stdout)
+  end
 
-  local command = build_command_with_fallback("tanda_cli", args)
-
-  vim.fn.jobstart(command, {
-    stdout_buffered = true,
-    stderr_buffered = true,
-    on_stdout = opts.on_stdout,
-    on_stderr = opts.on_stderr
-  })
-end
-
----@param args string[] Command arguments
----@return string
-M.tanda_cli_command = function (args)
-  return build_command_with_fallback("tanda_cli", args)
-end
-
----@param args  string[] Command arguments
----@param opts? CliOpts  Optional configuration
-M.arduino_cli = function (args, opts)
-  opts = opts or {}
-
-  validate_cli_opts(opts)
-
-  vim.fn.jobstart(vim.list_extend({ "arduino-cli" }, args), {
-    stdout_buffered = true,
-    stderr_buffered = true,
-    on_stdout = opts.on_stdout,
-    on_stderr = opts.on_stderr
-  })
-end
-
----@param args  string[] Command arguments
----@param opts? CliOpts  Optional configuration
-M.shoo = function (args, opts)
-  opts = opts or {}
-
-  validate_cli_opts(opts)
-
-  local command = build_command_with_fallback("shoo", args)
-
-  vim.fn.jobstart(command, {
-    stdout_buffered = true,
-    on_stdout = opts.on_stdout,
-    on_stderr = opts.on_stderr
-  })
+  if stderr ~= "" then
+    notify.error(stderr)
+  end
 end
 
 return M

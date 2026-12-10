@@ -2,26 +2,12 @@ local cmd = require("utils.cmd")
 local notify = require("utils.notify")
 local is = require("utils.is")
 
----@param opts? CliOpts
----@return CliOpts
-local function default_options(opts)
-  opts = opts or {}
-
-  return vim.tbl_extend("force", {
-    on_stdout = cmd.default_handler(notify.info),
-    on_stderr = cmd.default_handler(notify.error)
-  }, opts
-  )
-end
-
----@param command string
----@param args?   string[]
----@param opts?   CliOpts
-local function arduino_cli(command, args, opts)
-  args = args or {}
-  local combined_args = vim.list_extend({ command }, args)
-
-  cmd.arduino_cli(combined_args, default_options(opts))
+---@param command   string
+---@param args?     string[]
+---@param on_exit?  fun(output: utils.cmd.Output)
+---@param opts?     utils.cmd.Opts
+local function arduino_cli(command, args, on_exit, opts)
+  cmd.run("arduino-cli", vim.list_extend({ command }, args or {}), on_exit or cmd.report, opts)
 end
 
 ---@class ArduinoBoard
@@ -48,41 +34,18 @@ end
 ---@param data string[]
 ---@return ArduinoBoard[]
 local function parse_boards(data)
-  local boards = {}
-
-  for i, line in ipairs(data) do
-    -- First line is header
-    if i > 1 and is.not_empty(line) then
-      local board = parse_board_list_line(line)
-
-      if board then
-        table.insert(boards, board)
-      end
-    end
-  end
-
-  return boards
+  return vim.iter(data):skip(1):filter(is.not_empty):map(parse_board_list_line):totable()
 end
 
 ---@param callback fun(boards: ArduinoBoard[])
 local function fetch_board_list(callback)
-  local notify_id = "arduino-board-list-id"
-
-  notify.info("Fetching connected boards...", {
-    id = notify_id,
-    timeout = false
-  })
-
-  ---@param _    integer
-  ---@param data string[]
-  local function on_stdout(_, data)
-    if is.empty(data) or #data == 1 then
+  arduino_cli("board", { "list" }, function (output)
+    if output.code ~= 0 then
+      cmd.report(output)
       return
     end
 
-    local boards = parse_boards(data)
-
-    notify.hide(notify_id)
+    local boards = parse_boards(vim.split(output.stdout, "\n"))
 
     if is.empty(boards) then
       notify.warn("There are no boards connected!")
@@ -90,15 +53,13 @@ local function fetch_board_list(callback)
     end
 
     callback(boards)
-  end
-
-  arduino_cli("board", { "list" }, { on_stdout = on_stdout })
+  end, { progress = "Fetching connected boards..." })
 end
 
 ---@param args? string[]
----@param opts? CliOpts
-local function compile(args, opts)
-  arduino_cli("compile", args, opts)
+---@param on_exit? fun(output: utils.cmd.Output)
+local function compile(args, on_exit)
+  arduino_cli("compile", args, on_exit)
 end
 
 ---@param args? string[]
@@ -108,27 +69,18 @@ end
 
 ---@param board? ArduinoBoard
 local function run(board)
-  local compile_opts = default_options({
-    on_stdout = function (_, _data)
-      notify.info("Compile successful, uploading...")
+  local upload_args = board and { "-p", board.port, "-b", board.fqbn } or {}
+  local compile_args = board and { "-b", board.fqbn } or {}
 
-      local args = {}
-
-      if board then
-        vim.list_extend(args, { "-p", board.port, "-b", board.fqbn })
-      end
-
-      upload(args)
+  compile(compile_args, function (output)
+    if output.code ~= 0 then
+      cmd.report(output)
+      return
     end
-  })
 
-  local args = {}
-
-  if board then
-    vim.list_extend(args, { "-b", board.fqbn })
-  end
-
-  compile(args, compile_opts)
+    notify.info("Compile successful, uploading...")
+    upload(upload_args)
+  end)
 end
 
 local function run_select()

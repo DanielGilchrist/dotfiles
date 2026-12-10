@@ -1,10 +1,9 @@
 local host = require("agent.host")
+local buf_utils = require("utils.buf")
 local is = require("utils.is")
+local notify = require("utils.notify").with_title("agent")
 
 ---@class AgentUI
----@field new_prompt   fun(on_submit: fun(text: string)): nil
----@field agent_name   fun(prompt: string, on_confirm: fun(name: string)): nil
----@field pick_session fun(opts: { include_new?: boolean, on_pick: fun(name: string | nil, is_new: boolean) }): nil
 local M = {}
 
 -- zellij session names are capped by the unix socket path budget on macOS;
@@ -60,7 +59,7 @@ function M.agent_name(prompt, on_confirm, default)
       if name == "" then return end
       local problem = name_problem(name)
       if problem then
-        vim.notify("agent name " .. problem, vim.log.levels.WARN, { title = "agent" })
+        notify.warn("agent name " .. problem)
         M.agent_name(prompt, on_confirm, name)
         return
       end
@@ -86,7 +85,7 @@ function M.new_prompt(on_submit, opts)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   if is.not_empty(opts.initial) then
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(opts.initial, "\n", { plain = true }))
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.initial)
   end
 
   ---@type integer | nil
@@ -104,8 +103,7 @@ function M.new_prompt(on_submit, opts)
   end
 
   local function submit()
-    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-    local text = vim.trim(table.concat(lines, "\n"))
+    local text = vim.trim(buf_utils.text(buf))
     close()
     if is.not_empty(text) then on_submit(text) end
   end
@@ -203,7 +201,7 @@ function M.pick_kill(opts)
 
   ---@type { text: string, name: string } []
   local items = {}
-  if opts.current and vim.tbl_contains(sessions, opts.current) then
+  if opts.current and vim.list_contains(sessions, opts.current) then
     table.insert(items, { text = ("(current) %s"):format(opts.current), name = opts.current })
   end
   for _, s in ipairs(sessions) do

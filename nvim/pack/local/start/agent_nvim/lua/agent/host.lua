@@ -1,4 +1,3 @@
-local cmd_utils = require("utils.cmd")
 local is = require("utils.is")
 
 --- Whatever runs the sessions, asked through the `agent plugin`, `agent prompt`
@@ -16,9 +15,9 @@ end
 ---@return { name: string, cwd: string | nil } []
 local function live(with_cwd)
   local res = agent(with_cwd and { "plugin", "live", "--cwd" } or { "plugin", "live" })
-  if not cmd_utils.success(res.code) then return {} end
+  if res.code ~= 0 then return {} end
   local out = {}
-  for line in (res.stdout or ""):gmatch("[^\n]+") do
+  for _, line in ipairs(vim.split(res.stdout or "", "\n", { trimempty = true })) do
     local name, cwd = line:match("^([^\t]+)\t?(.*)$")
     -- `agents` is the zellij host's multi-pane viewport, not something to
     -- attach to from inside nvim.
@@ -35,7 +34,7 @@ end
 ---@param name string
 ---@return boolean
 function M.session_exists(name)
-  return vim.tbl_contains(M.list_sessions(), name)
+  return vim.list_contains(M.list_sessions(), name)
 end
 
 --- Cwd the host reports for a live session, nil if it reports none or the
@@ -57,7 +56,7 @@ end
 ---@return string | nil why
 function M.send(name, text)
   local res = agent({ "prompt", name, "--", text })
-  if cmd_utils.success(res.code) then return true end
+  if res.code == 0 then return true end
   return false, vim.trim(res.stderr or "")
 end
 
@@ -68,7 +67,7 @@ end
 ---@return string | nil why
 function M.choose(name, number)
   local res = agent({ "plugin", "choice", name, tostring(number) })
-  if cmd_utils.success(res.code) then return true end
+  if res.code == 0 then return true end
   return false, vim.trim(res.stderr or "")
 end
 
@@ -78,7 +77,7 @@ end
 ---@return string | nil why
 function M.attach_cmd(name)
   local res = agent({ "plugin", "argv", name })
-  if not cmd_utils.success(res.code) then return nil, vim.trim(res.stderr or "") end
+  if res.code ~= 0 then return nil, vim.trim(res.stderr or "") end
   local argv = {}
   for line in (res.stdout or ""):gmatch("[^\n]+") do
     table.insert(argv, line)
@@ -94,7 +93,7 @@ end
 function M.scrollback(name, on_lines)
   vim.system({ "agent", "dump", name, "--scrollback", "--plain" }, { text = true }, function (res)
     vim.schedule(function ()
-      if not cmd_utils.success(res.code) then return on_lines(nil, vim.trim(res.stderr or "")) end
+      if res.code ~= 0 then return on_lines(nil, vim.trim(res.stderr or "")) end
       local text = (res.stdout or ""):gsub("%s+$", "")
       on_lines(vim.split(text, "\n", { plain = true }))
     end)

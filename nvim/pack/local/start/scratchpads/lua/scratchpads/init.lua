@@ -1,6 +1,5 @@
 local notify = require("utils.notify")
 local is = require("utils.is")
-local str = require("utils.str")
 local ui = require("utils.ui")
 local scratchpads_dir = vim.fs.normalize("~/.local/share/scratchpads") .. "/"
 
@@ -35,8 +34,15 @@ local function build_new_filename(count, extension)
   return scratchpads_dir .. "scratch" .. count .. extension
 end
 
-local function scratchpads_dir_not_created()
-  return is.not_directory(scratchpads_dir)
+---@return boolean
+local function scratchpads_dir_empty()
+  for name in vim.fs.dir(scratchpads_dir) do
+    if not vim.startswith(name, ".") then
+      return false
+    end
+  end
+
+  return true
 end
 
 -- Scratchpads are shared across nvim instances. A name with a live swapfile
@@ -52,9 +58,7 @@ end
 
 ---@param extension string
 local function create_scratchpad(extension)
-  if scratchpads_dir_not_created() then
-    vim.fn.mkdir(scratchpads_dir, "p")
-  end
+  vim.fs.mkdir(scratchpads_dir, { parents = true })
 
   local count = 1
   local filename = build_new_filename(count, extension)
@@ -64,7 +68,7 @@ local function create_scratchpad(extension)
     filename = build_new_filename(count, extension)
   end
 
-  vim.cmd("edit " .. filename)
+  vim.cmd.edit({ args = { filename } })
 end
 
 local function new_scratchpad()
@@ -93,7 +97,7 @@ local function new_scratchpad()
 end
 
 local function open_scratchpad()
-  if scratchpads_dir_not_created() or #vim.fn.globpath(scratchpads_dir, "*") == 0 then
+  if scratchpads_dir_empty() then
     notify.warn("No scratchpads have been created. Create one with `:ScratchNew`.")
   else
     scratch_search("Search Scratchpads")
@@ -103,7 +107,7 @@ end
 ---@param filename string
 ---@return boolean
 local function valid_scratch_file(filename)
-  return is.not_empty(filename) and is.file_readable(filename) and str.includes(filename, scratchpads_dir, true)
+  return is.not_empty(filename) and is.file_readable(filename) and vim.startswith(filename, scratchpads_dir)
 end
 
 local function rename_scratchpad()
@@ -122,9 +126,15 @@ local function rename_scratchpad()
       if new_name then
         local new_filename = scratchpads_dir .. new_name
 
-        vim.fn.rename(old_filename, new_filename)
-        vim.cmd("bd!")
-        vim.cmd("edit " .. new_filename)
+        local renamed, err = vim.uv.fs_rename(old_filename, new_filename)
+
+        if not renamed then
+          notify.error("Failed to rename " .. old_filename .. ": " .. err)
+          return
+        end
+
+        vim.cmd.bdelete({ bang = true })
+        vim.cmd.edit({ args = { new_filename } })
         notify.info("Scratchpad renamed from " .. old_filename .. " to " .. new_filename)
       end
     end)
@@ -146,8 +156,8 @@ local function remove_scratchpad()
     ui.confirm("Remove selected scratchpads?", function (choice)
       if choice == "Ok" then
         for _, file in ipairs(files_to_delete) do
-          local success, err = os.remove(file)
-          if not success then
+          local removed, err = vim.uv.fs_unlink(file)
+          if not removed then
             notify.error(string.format("Failed to remove %s: %s", file, err))
           else
             notify.info(string.format("Removed %s", file))

@@ -40,22 +40,22 @@ return {
 
     vim.api.nvim_create_autocmd("FileType", {
       callback = function (args)
-        local lang = vim.treesitter.language.get_lang(args.match)
-        local missing = lang and not vim.list_contains(treesitter.get_installed(), lang)
-          and vim.list_contains(treesitter.get_available(), lang)
-
-        if missing then
-          treesitter.install(lang):await(function ()
-            vim.schedule(function ()
-              if vim.api.nvim_buf_is_valid(args.buf) then
-                pcall(vim.treesitter.start, args.buf)
-              end
-            end)
-          end)
+        if pcall(vim.treesitter.start, args.buf) then
           return
         end
 
-        pcall(vim.treesitter.start, args.buf)
+        local lang = vim.treesitter.language.get_lang(args.match)
+        if not lang or not vim.list_contains(treesitter.get_available(), lang) then
+          return
+        end
+
+        treesitter.install(lang):await(function ()
+          vim.schedule(function ()
+            if vim.api.nvim_buf_is_valid(args.buf) then
+              pcall(vim.treesitter.start, args.buf)
+            end
+          end)
+        end)
       end
     })
   end

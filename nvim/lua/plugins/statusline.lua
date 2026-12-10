@@ -25,10 +25,9 @@ return {
           local fileinfo = S.section_fileinfo({ trunc_width = 120 })
           local location = S.section_location({ trunc_width = 75 })
           local search = S.section_searchcount({ trunc_width = 75 })
-          local ok, review = pcall(function () return require("agent.review").status() end)
-          review = (ok and review) or ""
-          local has_heucristic, heucristic = pcall(function () return require("heucristic.status").status() end)
-          heucristic = (has_heucristic and heucristic) or ""
+          local agent_review = package.loaded["agent.review"] ---@type AgentReview?
+          local review = agent_review and agent_review.status() or ""
+          local heucristic = require("heucristic.status").status() or ""
 
           return S.combine_groups({
             { hl = mode_hl, strings = { mode } },

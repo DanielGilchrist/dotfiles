@@ -1,4 +1,3 @@
-local lsp_utils = require("lsp.utils")
 local is = require("utils.is")
 
 ---@class RubyDependency
@@ -74,12 +73,12 @@ local function open_file(command, _ctx)
   local args = command.arguments and command.arguments[1]
   local uri = type(args) == "table" and args[1]
   if type(uri) == "string" then
-    vim.cmd("edit " .. vim.uri.to_fname(uri))
+    vim.cmd.edit(vim.fn.fnameescape(vim.uri.to_fname(uri)))
   end
 end
 
 return {
-  cmd = lsp_utils.mise_shim("ruby-lsp"),
+  cmd = { vim.fs.normalize("~/.local/share/mise/shims/ruby-lsp") },
   filetypes = { "ruby", "eruby" },
   root_markers = { "Gemfile", ".git" },
   workspace_required = true,

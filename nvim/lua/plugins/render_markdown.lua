@@ -1,4 +1,3 @@
-local cmd = require("utils.cmd")
 local notify = require("utils.notify")
 
 ---@param buf  integer
@@ -39,7 +38,7 @@ local function preview_mermaid()
   local png = vim.fn.tempname() .. ".png"
   vim.fn.writefile(vim.split(src, "\n"), mmd)
   local out = vim.system({ "mmdr", "-i", mmd, "-o", png, "-e", "png" }, { text = true }):wait()
-  if not cmd.success(out.code) then
+  if out.code ~= 0 then
     notify.error("mmdr failed: " .. (out.stderr or ""))
     return
   end

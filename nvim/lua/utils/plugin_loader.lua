@@ -7,16 +7,21 @@ local M = {}
 ---@param callback fun(module: table, name: string) Callback for each loaded module
 M.each_config = function (dir_path, callback)
   local full_path = vim.fn.stdpath("config") .. "/lua/" .. dir_path
-  local files = vim.fn.glob(full_path .. "/*.lua", false, true)
 
-  for _, file in ipairs(files) do
-    local name = vim.fn.fnamemodify(file, ":t:r")
+  local names = {}
+  for file, kind in vim.fs.dir(full_path) do
+    local name = file:match("^(.+)%.lua$")
 
-    if name ~= "init" then
-      local ok, module = pcall(require, dir_path:gsub("/", ".") .. "." .. name)
-      if ok and is.table(module) then
-        callback(module, name)
-      end
+    if kind ~= "directory" and name and name ~= "init" then
+      table.insert(names, name)
+    end
+  end
+  table.sort(names)
+
+  for _, name in ipairs(names) do
+    local module = require(dir_path:gsub("/", ".") .. "." .. name)
+    if is.table(module) then
+      callback(module, name)
     end
   end
 end

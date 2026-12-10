@@ -1,6 +1,12 @@
 local notify = require("utils.notify")
 local is = require("utils.is")
-local str = require("utils.str")
+
+---@param s    string
+---@param text string
+---@return boolean
+local function contains(s, text)
+  return s:find(text, 1, true) ~= nil
+end
 
 ---@class TargetPath
 ---@field paths string[]
@@ -24,9 +30,7 @@ function TargetPath.new(path)
 
   local functional_target_path = self.__parse_functional_target_path(target_path)
   local integration_target_path = self.__parse_integration_target_path(target_path)
-  local test_to_file_fallback_path = self.__parse_test_to_file_fallback_path(
-    target_path or functional_target_path or integration_target_path
-  )
+  local test_to_file_fallback_path = self.__parse_test_to_file_fallback_path(target_path)
 
   if functional_target_path then
     table.insert(self.paths, functional_target_path)
@@ -56,7 +60,7 @@ end
 ---@return string?
 function TargetPath:directory()
   for _, path in ipairs(self.paths) do
-    local directory = path:gsub("_test", ""):gsub(".rb", "")
+    local directory = path:gsub("_test%.rb$", ""):gsub("%.rb$", "")
 
     if is.directory(directory) then
       return directory
@@ -68,10 +72,10 @@ end
 ---@param path string
 ---@return string?
 function TargetPath.__parse_target_path(path)
-  if str.includes(path, "app/") then
+  if contains(path, "app/") then
     local result = path:gsub("app/", "test/"):gsub("%.rb$", "_test.rb")
     return result
-  elseif str.includes(path, "test/") then
+  elseif contains(path, "test/") then
     local result = path:gsub("test/", "app/"):gsub("_test%.rb$", ".rb")
     return result
   end
@@ -81,10 +85,10 @@ end
 ---@param path string
 ---@return string?
 function TargetPath.__parse_functional_target_path(path)
-  if str.excludes(path, "app/") and str.includes(path, "controllers/") then
+  if not contains(path, "app/") and contains(path, "controllers/") then
     local result = path:gsub("controllers/", "functional/")
     return result
-  elseif str.includes(path, "test/") and str.includes(path, "functional/") then
+  elseif contains(path, "test/") and contains(path, "functional/") then
     local result = path:gsub("functional/", "controllers/")
     return result
   end
@@ -94,10 +98,10 @@ end
 ---@param path string
 ---@return string?
 function TargetPath.__parse_integration_target_path(path)
-  if str.excludes(path, "app/") and str.includes(path, "controllers/") then
+  if not contains(path, "app/") and contains(path, "controllers/") then
     local result = path:gsub("controllers/", "integration/")
     return result
-  elseif str.includes(path, "test/") and str.includes(path, "integration/") then
+  elseif contains(path, "test/") and contains(path, "integration/") then
     local result = path:gsub("integration/", "controllers/")
     return result
   end
@@ -107,7 +111,7 @@ end
 ---@param path? string
 ---@return string?
 function TargetPath.__parse_test_to_file_fallback_path(path)
-  if not path or str.excludes(path, "app/") then
+  if not path or not contains(path, "app/") then
     return
   end
 

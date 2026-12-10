@@ -21,7 +21,7 @@ autocmd("BufReadPost", {
   callback = function (ev)
     local exclude = { "gitcommit" }
     local buf = ev.buf
-    if vim.tbl_contains(exclude, vim.bo[buf].filetype) or vim.b[buf]._last_loc then
+    if vim.list_contains(exclude, vim.bo[buf].filetype) or vim.b[buf]._last_loc then
       return
     end
     vim.b[buf]._last_loc = true
@@ -45,22 +45,23 @@ autocmd("FileType", {
 -- Strip trailing whitespace on save
 autocmd("BufWritePre", {
   pattern = "*",
-  command = [[%s/\s\+$//e]]
+  callback = function ()
+    local view = vim.fn.winsaveview()
+    vim.cmd([[keeppatterns %s/\s\+$//e]])
+    vim.fn.winrestview(view)
+  end
 })
 
 -- Relative number toggle in insert mode
-autocmd("InsertEnter", {
-  callback = function () vim.o.relativenumber = false end
-})
-autocmd("InsertLeave", {
-  callback = function () vim.o.relativenumber = true end
+autocmd({ "InsertEnter", "InsertLeave" }, {
+  callback = function (ev)
+    vim.o.relativenumber = ev.event == "InsertLeave"
+  end
 })
 
--- Suppress "[Process exited 0]" virtual text in terminal buffers (0.12 feature)
-local term_acs = vim.api.nvim_get_autocmds({ group = "nvim.terminal", event = "TermClose" })
-for _, ac in ipairs(term_acs) do
-  if ac.id and ac.desc and ac.desc:match("Process exited") then
-    vim.api.nvim_del_autocmd(ac.id)
+for _, existing in ipairs(vim.api.nvim_get_autocmds({ group = "nvim.terminal", event = "TermClose" })) do
+  if existing.id and existing.desc == 'Displays the "[Process exited]" virtual text' then
+    vim.api.nvim_del_autocmd(existing.id)
   end
 end
 

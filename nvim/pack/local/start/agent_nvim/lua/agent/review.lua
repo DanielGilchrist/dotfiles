@@ -1,5 +1,6 @@
 local config = require("agent.config")
 local ui = require("agent.ui")
+local agent_session = require("agent.session")
 
 ---@class AgentReview
 ---@field comments ReviewComment[]
@@ -58,7 +59,6 @@ M._active = false
 
 M.reviewed = {}
 
-local cmd_utils = require("utils.cmd")
 local file_utils = require("utils.file")
 local is = require("utils.is")
 local path_utils = require("utils.path")
@@ -106,16 +106,8 @@ local function git(dir, args)
   local cmd = { "git", "-C", dir }
   vim.list_extend(cmd, args)
   local res = vim.system(cmd, { text = true }):wait()
-  if not cmd_utils.success(res.code) then return nil end
+  if res.code ~= 0 then return nil end
   return vim.trim(res.stdout or "")
-end
-
----@param path string | nil
----@return string | nil
-local function repo_root(path)
-  local dir = is.not_empty(path) and vim.fn.fnamemodify(path, ":h") or vim.fn.getcwd()
-  if is.not_directory(dir) then dir = vim.fn.getcwd() end
-  return git(dir, { "rev-parse", "--show-toplevel" })
 end
 
 ---@param root string
@@ -179,7 +171,7 @@ end
 local function parse_changed(root, tracked, untracked, numstat)
   ---@type table<string, { add: integer, del: integer } | nil>
   local stat = {}
-  for line in numstat:gmatch("[^\n]+") do
+  for _, line in ipairs(vim.split(numstat, "\n", { trimempty = true })) do
     local a, d, rel = line:match("^(%S+)\t(%S+)\t(.+)$")
     if rel then
       stat[vim.trim(rel)] = { add = math.floor(tonumber(a) or 0), del = math.floor(tonumber(d) or 0) }
@@ -205,10 +197,10 @@ local function parse_changed(root, tracked, untracked, numstat)
     end
     items[#items + 1] = { text = rel, file = root .. "/" .. rel, untracked = is_untracked, add = adds, del = dels }
   end
-  for line in tracked:gmatch("[^\n]+") do
+  for _, line in ipairs(vim.split(tracked, "\n", { trimempty = true })) do
     add(line, false)
   end
-  for line in untracked:gmatch("[^\n]+") do
+  for _, line in ipairs(vim.split(untracked, "\n", { trimempty = true })) do
     add(line, true)
   end
   return items
@@ -223,15 +215,23 @@ local function list_changed(root, base, cb)
     untracked = { "ls-files", "--others", "--exclude-standard" },
     numstat = { "diff", "--numstat", "--no-renames", base }
   }
-  local outputs, pending = {}, vim.tbl_count(commands)
-  for key, args in pairs(commands) do
-    vim.system(vim.list_extend({ "git", "-C", root }, args), { text = true }, function (res)
-      outputs[key] = cmd_utils.success(res.code) and res.stdout or ""
-      pending = pending - 1
-      if pending > 0 then return end
-      vim.schedule(function () cb(parse_changed(root, outputs.tracked, outputs.untracked, outputs.numstat)) end)
-    end)
-  end
+  vim.async.run(function ()
+    ---@type table<string, vim.async.Task<string>>
+    local tasks = {}
+    for key, args in pairs(commands) do
+      tasks[key] = vim.async.run(function ()
+        local res = vim.async.await(3, vim.system, vim.list_extend({ "git", "-C", root }, args), { text = true })
+        return res.code == 0 and res.stdout or ""
+      end)
+    end
+    ---@type table<string, string>
+    local outputs = {}
+    for key, task in pairs(tasks) do
+      outputs[key] = vim.async.await(task)
+    end
+    vim.async.await(1, vim.schedule)
+    cb(parse_changed(root, outputs.tracked, outputs.untracked, outputs.numstat))
+  end):raise_on_error()
 end
 
 ---@param token integer
@@ -320,7 +320,7 @@ end
 
 ---@param root string
 local function clear_state(root)
-  pcall(vim.fn.delete, state_path(root))
+  vim.fs.rm(state_path(root), { force = true })
 end
 
 ---@param buf integer
@@ -389,13 +389,12 @@ end
 
 ---@param buf integer
 local function ensure_diff(buf)
-  if not M._active then return end
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
   if vim.b[buf].agent_review_session == M._session then return end
   if is.not_empty(vim.bo[buf].buftype) then return end
   local file = vim.api.nvim_buf_get_name(buf)
   if is.empty(file) then return end
-  if M._root and not vim.startswith(file, M._root .. "/") then return end
+  if M._root and not vim.fs.relpath(M._root, file) then return end
   local ok, shown = pcall(require("unified.diff").show, current_base() or "HEAD", buf)
   if not (ok and shown) then return end
   vim.b[buf].agent_review_session = M._session
@@ -406,7 +405,7 @@ end
 ---@param pos? snacks.picker.Pos
 local function open_in_diff(file, pos)
   vim.cmd("edit " .. vim.fn.fnameescape(file))
-  ensure_diff(vim.api.nvim_get_current_buf())
+  if M._active then ensure_diff(vim.api.nvim_get_current_buf()) end
   if pos then pcall(vim.api.nvim_win_set_cursor, 0, pos) end
 end
 
@@ -425,10 +424,7 @@ end
 ---@return string
 function M.status()
   if not M.is_active() then return "" end
-  local done = 0
-  for _ in pairs(M.reviewed) do
-    done = done + 1
-  end
+  local done = vim.tbl_count(M.reviewed)
   local s = ("review %d/%d"):format(done, M._changed and #M._changed or 0)
   if #M.comments > 0 then s = s .. (" · %d✎"):format(#M.comments) end
   return s
@@ -442,6 +438,11 @@ function M.prev_hunk()
   if M.is_active() then require("unified.navigation").previous_hunk() end
 end
 
+local active_group = vim.api.nvim_create_augroup("agent_review_active", { clear = true })
+
+---@type fun()
+local start_tracking
+
 ---@param root  string
 ---@param base  string
 ---@param label string
@@ -451,6 +452,7 @@ local function open_review(root, base, label)
   M._base = base
   M._session = M._session + 1
   M._changed = nil
+  start_tracking()
   refresh_changed()
   vim.cmd("Unified " .. base)
   ensure_diff(vim.api.nvim_get_current_buf())
@@ -463,7 +465,7 @@ function M.pick_commit(root, cb)
   local log = git(root, { "log", "--oneline", "-n", "100", "--no-decorate" }) or ""
   ---@type { text: string, sha: string } []
   local items = {}
-  for line in log:gmatch("[^\n]+") do
+  for _, line in ipairs(vim.split(log, "\n", { trimempty = true })) do
     local sha = line:match("^(%S+)")
     if sha then
       items[#items + 1] = { text = line, sha = sha }
@@ -543,7 +545,7 @@ function M.start()
     return
   end
 
-  local root = repo_root(vim.api.nvim_buf_get_name(0))
+  local root = agent_session.repo_root(vim.api.nvim_buf_get_name(0))
   if not root then
     notify.warn("not in a git repo")
     return
@@ -684,12 +686,9 @@ function M.toggle_reviewed()
   M.reviewed[file] = (not M.reviewed[file]) or nil
 
   local root = M._root
-  local done = 0
-  for _ in pairs(M.reviewed) do
-    done = done + 1
-  end
+  local done = vim.tbl_count(M.reviewed)
   local total = M._changed and tostring(#M._changed) or "?"
-  local rel = (root and vim.startswith(file, root .. "/")) and file:sub(#root + 2) or path_utils.basename(file)
+  local rel = root and vim.fs.relpath(root, file) or path_utils.basename(file)
   notify.info(("%s %s (%d/%s reviewed)"):format(M.reviewed[file] and "✓ marked" or "○ unmarked", rel, done, total))
 end
 
@@ -697,10 +696,8 @@ end
 local function target_range()
   local mode = vim.fn.mode()
   if mode:match("^[vV\022]") then
-    local s, e = vim.fn.line("v"), vim.fn.line(".")
-    if s > e then
-      s, e = e, s
-    end
+    local a, b = vim.fn.line("v"), vim.fn.line(".")
+    local s, e = math.min(a, b), math.max(a, b)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
     return s, e
   end
@@ -786,9 +783,8 @@ function M.add_comment(opts)
     return
   end
 
-  local root = repo_root(file)
-  local relpath = vim.fn.fnamemodify(file, ":.")
-  if root and vim.startswith(file, root .. "/") then relpath = file:sub(#root + 2) end
+  local root = agent_session.repo_root(file)
+  local relpath = root and vim.fs.relpath(root, file) or vim.fn.fnamemodify(file, ":.")
   local ft = vim.bo[buf].filetype
   local file_level = opts.file_level == true
 
@@ -798,10 +794,7 @@ function M.add_comment(opts)
   local loc = relpath .. " (whole file)"
   if not file_level then
     if opts.range then
-      s, e = opts.range[1], opts.range[2]
-      if s > e then
-        s, e = e, s
-      end
+      s, e = math.min(opts.range[1], opts.range[2]), math.max(opts.range[1], opts.range[2])
     else
       s, e = target_range()
     end
@@ -1002,7 +995,7 @@ end
 local function add_local_exclude(root, entry)
   local rel = git(root, { "rev-parse", "--git-path", "info/exclude" })
   if not rel then return end
-  local path = vim.startswith(rel, "/") and rel or (root .. "/" .. rel)
+  local path = vim.fs.abspath(rel, { cwd = root })
   for line in (file_utils.read(path) or ""):gmatch("[^\n]*") do
     if vim.trim(line) == entry then return end
   end
@@ -1023,7 +1016,7 @@ local function deliver(md, count)
     return
   end
 
-  local root = repo_root(vim.api.nvim_buf_get_name(0)) or vim.fn.getcwd()
+  local root = agent_session.repo_root(vim.api.nvim_buf_get_name(0)) or vim.fn.getcwd()
   local fname = cfg.review_file
   local path = root .. "/" .. fname
   if not file_utils.write(path, md) then
@@ -1151,11 +1144,11 @@ end
 
 function M._save_state()
   if not (M._active and M._root) then return end
-  local prefix = M._root .. "/"
   ---@type string[]
   local reviewed = {}
   for file in pairs(M.reviewed) do
-    if vim.startswith(file, prefix) then reviewed[#reviewed + 1] = file:sub(#prefix + 1) end
+    local rel = vim.fs.relpath(M._root, file)
+    if rel then reviewed[#reviewed + 1] = rel end
   end
   ---@type SavedComment[]
   local comments = {}
@@ -1171,7 +1164,7 @@ function M._save_state()
     }
   end
   local path = state_path(M._root)
-  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  vim.fs.mkdir(vim.fs.dirname(path), { parents = true })
   file_utils.write(
     path,
     vim.json.encode({
@@ -1191,6 +1184,7 @@ function M.resume(root, data)
   M._base = data.base
   M._session = M._session + 1
   M._changed = nil
+  start_tracking()
   refresh_changed()
   M.reviewed = {}
   for _, rel in ipairs(data.reviewed) do
@@ -1226,6 +1220,7 @@ function M.resume(root, data)
 end
 
 function M.reset()
+  vim.api.nvim_clear_autocmds({ group = active_group })
   pcall(function () vim.cmd("Unified reset") end)
   if M._root then clear_state(M._root) end
   M._base = nil
@@ -1238,31 +1233,33 @@ function M.reset()
   notify.info("review ended")
 end
 
-local aug = vim.api.nvim_create_augroup("agent_review", { clear = true })
-vim.api.nvim_create_autocmd("BufWinEnter", {
-  group = aug,
-  callback = function (args)
-    local file = vim.api.nvim_buf_get_name(args.buf)
-    if is.empty(file) then return end
-    ensure_diff(args.buf)
-    for _, c in ipairs(M.comments) do
-      if c.file == file and not (c.bufnr == args.buf and extmark_row(c)) then
-        c.bufnr = args.buf
-        M._render(c)
+function start_tracking()
+  vim.api.nvim_clear_autocmds({ group = active_group })
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = active_group,
+    callback = function (args)
+      local file = vim.api.nvim_buf_get_name(args.buf)
+      if is.empty(file) then return end
+      ensure_diff(args.buf)
+      for _, c in ipairs(M.comments) do
+        if c.file == file and not (c.bufnr == args.buf and extmark_row(c)) then
+          c.bufnr = args.buf
+          M._render(c)
+        end
       end
     end
-  end
-})
-
-vim.api.nvim_create_autocmd("BufUnload", {
-  group = aug,
-  callback = function (args)
-    for _, c in ipairs(M.comments) do
-      if c.bufnr == args.buf then c.lnum = current_lnum(c) end
+  })
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = active_group,
+    callback = function (args)
+      for _, c in ipairs(M.comments) do
+        if c.bufnr == args.buf then c.lnum = current_lnum(c) end
+      end
     end
-  end
-})
+  })
+end
 
+local aug = vim.api.nvim_create_augroup("agent_review", { clear = true })
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = aug,
   callback = function () M._save_state() end

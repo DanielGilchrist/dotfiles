@@ -9,13 +9,11 @@ return {
     ["sorbet/showOperation"] = require("lsp.activity").sorbet_show_operation
   },
   root_dir = function (bufnr, on_dir)
-    local start = vim.api.nvim_buf_get_name(bufnr)
-    if start == "" then start = vim.fn.getcwd() end
-    for dir in vim.fs.parents(start) do
-      if vim.uv.fs_stat(dir .. "/sorbet/config") then
-        on_dir(dir)
-        return
-      end
+    local root = vim.fs.root(bufnr, function (name, path)
+      return name == "sorbet" and vim.uv.fs_stat(path .. "/sorbet/config") ~= nil
+    end)
+    if root then
+      on_dir(root)
     end
   end
 }
