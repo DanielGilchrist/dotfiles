@@ -6,7 +6,7 @@ require("agent.keymaps").register()
 vim.api.nvim_create_user_command("AgentNew", function () require("agent").new_agent() end, {})
 vim.api.nvim_create_user_command("AgentNewSession", function () require("agent").new_repo_session() end, {})
 vim.api.nvim_create_user_command("AgentOpen", function () require("agent").open_or_pick() end, {})
-vim.api.nvim_create_user_command("AgentPrompt", function () require("agent").send_prompt() end, {})
+vim.api.nvim_create_user_command("AgentPrompt", function () require("agent.composer").show() end, {})
 vim.api.nvim_create_user_command("AgentKill", function () require("agent").kill_agent() end, {})
 
 vim.api.nvim_create_user_command("AgentReview", function () require("agent.review").start() end, {})

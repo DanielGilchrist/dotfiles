@@ -1,4 +1,3 @@
-local host = require("agent.host")
 local buf_utils = require("utils.buf")
 local is = require("utils.is")
 local notify = require("utils.notify").with_title("agent")
@@ -6,16 +5,15 @@ local notify = require("utils.notify").with_title("agent")
 ---@class AgentUI
 local M = {}
 
--- zellij session names are capped by the unix socket path budget on macOS;
--- `agent` rejects longer names, so refuse them before any prompt is written.
-local NAME_MAX = 20
+local NAME_MAX = 48
+local NAME_RULE = "must start with a letter or digit and contain only letters, digits, '.', '-' or '_'"
 
 ---@param name string
 ---@return string | nil problem
 local function name_problem(name)
   if name == "" then return nil end
   if #name > NAME_MAX then return "too long (" .. #name .. "/" .. NAME_MAX .. ")" end
-  if name:find("[^%w%-]") then return "kebab-case only (a-z, 0-9, -)" end
+  if not name:match("^%w[%w._-]*$") then return NAME_RULE end
   if name == "agents" then return "'agents' is reserved" end
   return nil
 end
@@ -48,9 +46,10 @@ function M.agent_name(prompt, on_confirm, default)
     highlight = function (text)
       local marks = {}
       if #text > NAME_MAX then table.insert(marks, { NAME_MAX, #text, "DiagnosticUnderlineError" }) end
-      for start, stop in text:gmatch("()[^%w%-]+()") do
+      for start, stop in text:gmatch("()[^%w._-]+()") do
         table.insert(marks, { start - 1, stop - 1, "DiagnosticUnderlineError" })
       end
+      if text:match("^[._-]") then table.insert(marks, { 0, 1, "DiagnosticUnderlineError" }) end
       return marks
     end
   },
@@ -75,7 +74,7 @@ function M.agent_name(prompt, on_confirm, default)
 end
 
 ---@param on_submit fun(text: string)
----@param opts?     { title?: string, initial?: string, split?: boolean, height?: integer, on_close?: fun() }
+---@param opts?     { title?: string, initial?: string, split?: boolean, on_close?: fun() }
 function M.new_prompt(on_submit, opts)
   opts = opts or {}
   local title = opts.title or " new agent prompt: <C-s> submit, q/<C-c> cancel "
@@ -109,7 +108,7 @@ function M.new_prompt(on_submit, opts)
   end
 
   if opts.split then
-    vim.cmd("botright " .. (opts.height or 10) .. "split")
+    vim.cmd("botright 10split")
     win_id = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(win_id, buf)
     vim.wo[win_id].winbar = title
@@ -139,80 +138,69 @@ end
 
 local NEW_AGENT_LABEL = "✦ new agent (this worktree)"
 
---- Snacks picker over agent items with ANSI viewport preview per session
---- (via `agent dump`).
----@param opts { title: string, items: { text: string, name?: string, is_new?: boolean } [], on_pick: fun(item?: { text: string, name?: string, is_new?: boolean }) }
-local function pick_with_preview(opts)
+---@class agent.PickItem: snacks.picker.finder.Item
+---@field text     string
+---@field session? agent.Session Nil for the new-agent row
+
+---@class agent.SessionItem: agent.PickItem
+---@field session agent.Session
+
+---@generic T: agent.PickItem
+---@param title   string
+---@param items   T[]
+---@param on_pick fun(item: T)
+local function pick_with_preview(title, items, on_pick)
   Snacks.picker.pick({
     source = "agent_sessions",
-    title = opts.title,
-    items = opts.items,
+    title = title,
+    items = items,
     format = function (item) return { { item.text } } end,
     preview = function (ctx)
-      if not ctx.item.name then
+      local live = ctx.item.session
+      if not live then
         ctx.preview:set_title(ctx.item.text)
         ctx.preview:set_lines({})
         return
       end
-      ctx.preview:set_title(ctx.item.name)
-      Snacks.picker.preview.cmd({ "agent", "dump", ctx.item.name }, ctx)
+      ctx.preview:set_title(live.name)
+      Snacks.picker.preview.cmd({ "agent", "dump", live.name }, ctx)
     end,
     confirm = function (picker, item)
       picker:close()
-      vim.schedule(function () opts.on_pick(item) end)
+      if item then vim.schedule(function () on_pick(item) end) end
     end
   })
 end
 
----@param opts { include_new?: boolean, on_pick: fun(name: string | nil, is_new: boolean) }
-function M.pick_session(opts)
-  local sessions = host.list_sessions()
-  if #sessions == 0 and not opts.include_new then
-    opts.on_pick(nil, false)
-    return
-  end
-
-  ---@type { text: string, name: string | nil, is_new: boolean } []
-  local items = {}
-  if opts.include_new then
-    table.insert(items, { text = NEW_AGENT_LABEL, is_new = true })
-  end
-  for _, s in ipairs(sessions) do
-    table.insert(items, { text = s, name = s, is_new = false })
-  end
-
-  pick_with_preview({
-    title = "agent session",
-    items = items,
-    on_pick = function (item)
-      if not item then return opts.on_pick(nil, false) end
-      opts.on_pick(item.name, item.is_new == true)
-    end
-  })
+--- Sorted by name, with `current` first and marked.
+---@param sessions agent.Sessions
+---@param current? string
+---@return agent.SessionItem[]
+local function session_items(sessions, current)
+  local names = vim.tbl_keys(sessions)
+  table.sort(names, function (a, b)
+    if (a == current) ~= (b == current) then return a == current end
+    return a < b
+  end)
+  return vim.tbl_map(function (name)
+    return { text = name == current and ("(current) " .. name) or name, session = sessions[name] }
+  end, names)
 end
 
----@param opts { current?: string, on_pick: fun(name?: string) }
-function M.pick_kill(opts)
-  local sessions = host.list_sessions()
-  if #sessions == 0 then
-    opts.on_pick(nil)
-    return
-  end
+---@param sessions agent.Sessions
+---@param on_pick  fun(pick: agent.Session | "new")
+function M.pick_session(sessions, on_pick)
+  ---@type agent.PickItem[]
+  local items = { { text = NEW_AGENT_LABEL } }
+  vim.list_extend(items, session_items(sessions))
+  pick_with_preview("agent session", items, function (item) on_pick(item.session or "new") end)
+end
 
-  ---@type { text: string, name: string } []
-  local items = {}
-  if opts.current and vim.list_contains(sessions, opts.current) then
-    table.insert(items, { text = ("(current) %s"):format(opts.current), name = opts.current })
-  end
-  for _, s in ipairs(sessions) do
-    if s ~= opts.current then table.insert(items, { text = s, name = s }) end
-  end
-
-  pick_with_preview({
-    title = "kill agent",
-    items = items,
-    on_pick = function (item) opts.on_pick(item and item.name or nil) end
-  })
+---@param sessions agent.Sessions
+---@param current  string?
+---@param on_pick  fun(live: agent.Session)
+function M.pick_kill(sessions, current, on_pick)
+  pick_with_preview("kill agent", session_items(sessions, current), function (item) on_pick(item.session) end)
 end
 
 return M

@@ -1,10 +1,10 @@
 local config = require("agent.config")
 
+---@class AgentKeymaps
 local M = {}
 
----@param prefix string | nil
-function M.register(prefix)
-  prefix = prefix or config.default_keymap_prefix
+function M.register()
+  local prefix = config.default_keymap_prefix
   local agent = function () return require("agent") end
   local review = function () return require("agent.review") end
 
@@ -24,8 +24,6 @@ function M.register(prefix)
     silent = true
   })
 
-  -- Only a kitty-protocol terminal can send Ctrl+Shift+X, which wezterm has
-  -- off. <leader>ab is the key that works everywhere.
   vim.keymap.set("t", "<C-S-x>", function () agent().edit_scrollback() end, {
     desc = "agent: edit scrollback",
     silent = true
@@ -37,7 +35,7 @@ function M.register(prefix)
   map("s", function () agent().new_repo_session() end, "new (repo cwd)")
   map("o", function () agent().open_or_pick() end, "open/pick")
   map("v", function () agent().send_visual() end, "comment on selection", "x")
-  map("p", function () agent().send_prompt() end, "prompt")
+  map("p", function () require("agent.composer").show() end, "prompt")
   map("k", function () agent().kill_agent() end, "kill agent")
   map("d", function () agent().spawn_dev() end, "spawn dev server")
   map("b", function () agent().edit_scrollback() end, "scrollback in a buffer")
@@ -63,8 +61,6 @@ function M.register(prefix)
   vim.keymap.set("n", "]r", function () review().next_hunk() end, { desc = "review: next change", silent = true })
   vim.keymap.set("n", "[r", function () review().prev_hunk() end, { desc = "review: prev change", silent = true })
 
-  -- Send a single-digit choice (1-9) to the active agent. Works for
-  -- claude's Yes/No prompts (1/2) and any wider multi-choice menu.
   for i = 1, 9 do
     map(tostring(i), function () agent().send_choice(i) end, "choice " .. i)
   end

@@ -222,13 +222,13 @@ The neovim plugin runs the `agent` binary for spawning, removing and previews, a
 | `<leader>aN` | Same as `<leader>an` but skips the seed buffer, so Claude starts with no prompt. |
 | `<leader>ac` | Branch picker (local + remote). Attaches an existing worktree for the pick, or creates one and spawns a bare agent. |
 | `<leader>as` | Repo session: `agent repo --headless`, an agent in the repo's main checkout named after the repo. No prompts. From inside an agent's worktree it opens that agent. |
-| `<leader>ao` | Open/focus the agent for the current worktree. If none, picker over running sessions. |
-| `<leader>av` (visual) | Send visual selection. |
-| `<leader>ap` | Single-line prompt → submit. |
-| `<leader>ak` | Force-remove agent (picker): runs `agent rm --force` and closes its tab. |
+| `<leader>ao` | Attach the agent named after the worktree the cwd is in, if it runs, isn't the one this tab shows, and its directory isn't the cwd itself (from the worktree's root, or a repo session's directory, you get the picker). Otherwise a picker over running sessions with a `new agent` row first, or a warning when none run. |
+| `<leader>av` (visual) | Save the buffer and add `@<path>:<l1>-<l2>` for the selection to the composer, then open it. Nothing is sent until you submit. |
+| `<leader>ap` | Open the composer: a multi-line buffer in a bottom split that keeps its text while hidden. `<C-s>` or `:wq` sends it to the current tab's agent, else the last attached, and closes it, `:w` sends and keeps it open, `q` or `<Esc><Esc>` clears and closes. The text stays locked while it sends, and a failed send keeps it. If the buffer is unlocked and edited while sending, the edit is kept instead of cleared. |
+| `<leader>ak` | Force-remove agent: picker (the current agent first), then a confirmation, then `agent rm --force` and the tab opened for it closes. |
 | `<leader>ar` | **+review**: the review sub-group (all review keys live here). |
 | `<leader>arr` | Start / stop review. On start, pick a mode (working tree / branch / since a commit) → inline unified diff (unified.nvim), or resume a review left open from a previous session. Prompts before discarding pending comments. |
-| `<leader>arf` | Fuzzy-pick a changed file (diff preview). `<CR>` opens it into the inline diff, `<a-m>` marks it reviewed and jumps to the next file. |
+| `<leader>arf` | Fuzzy-pick a changed file (diff preview). `<CR>` opens it into the inline diff, `<a-m>` (or `m` in the list) marks it reviewed and jumps to the next file. |
 | `<leader>arm` | Mark / unmark the current file as reviewed (progress readout). Reviewed files show ✓ and sink to the bottom of the file picker. |
 | `<leader>arc` (n/x) | Add a comment on the current line / selection (review mode only). |
 | `<leader>arC` | Add a whole-file comment (not anchored to a line) on the current buffer. |
@@ -238,10 +238,12 @@ The neovim plugin runs the `agent` binary for spawning, removing and previews, a
 | `<leader>ard` | Delete the comment under the cursor. |
 | `<leader>ars` | Page through the pending comments (`]`/`[`), then `<C-s>` to send all to the active agent. Sending ends the review. |
 | `]r` / `[r` | Jump to the next / previous change in the inline diff (review mode). |
-| `<leader>ab` | Open the current agent's scrollback in a scratch tab (`agent dump <name> --scrollback --plain`), at its end. It replaces zellij's `Ctrl+s e`. `<C-S-x>` in a terminal buffer does the same where the terminal can send it (kitty keyboard protocol only, which wezterm has off) |
-| `<C-.>` (n/i/t/x) | Toggle between the agent tab and wherever you were. |
+| `<leader>ab` | Open the scrollback of the current tab's agent, else the last attached, in a scratch tab (`agent dump <name> --scrollback --plain`), at its end. It replaces zellij's `Ctrl+s e`. `<C-S-x>` in a terminal buffer does the same where the terminal can send it (kitty keyboard protocol only, which wezterm has off). |
+| `<C-.>` (n/i/t/x) | Hide the current tab's agent terminal, or show it here, moving it out of any other tab. In a tab without one, go to the last attached agent's tab or attach it, else open the `<leader>ao` picker. |
+| `<leader>a1`..`<leader>a9` | Answer the agent's menu with that numbered choice (`agent plugin choice`). Goes through while it asks. |
+| `<leader>ad` | Spawn dev-server tabs: if the cwd has `bin/dev`, pick a region and wezterm opens them (`agent-spawn-dev` user var). |
 
-Each agent opens in its own nvim tab page with `tcd` set to the worktree cwd, a Snacks dashboard on the left, and the `agent` attach terminal on the right. Your main work tab is unaffected. Switch between tabs with `gt`/`gT` or the `<leader><Tab>` group (`l` for a picker, `r` to rename, `n`/`p`/`x`/`t`/`o` for next/prev/close/new/only).
+Each agent opens in its own nvim tab page with `tcd` set to the worktree cwd, a Snacks dashboard on the left, and the `agent` attach terminal on the right. An agent whose cwd is the current one (a repo session) opens as a split on the right of the current tab instead. A clean exit closes the tab opened for the agent, a failed attach keeps its terminal so the error stays readable. Switch between tabs with `gt`/`gT` or the `<leader><Tab>` group (`l` for a picker, `r` to rename, `n`/`p`/`x`/`t`/`o` for next/prev/close/new/only).
 
 ## Reviewing an agent's work
 
@@ -252,7 +254,7 @@ The local, iterative alternative to the PR round-trip. Lives in `agent_nvim/lua/
    - **Working tree**: uncommitted changes only (base `HEAD`).
    - **Branch**: everything since the fork point (`merge-base HEAD origin/HEAD`), hidden on the trunk, where it's meaningless.
    - **Since a commit…**: pick a commit from a log picker to see everything after it (to review one commit, pick its parent on a clean tree). The default is preselected (from `config.review.base`), `<cr>` accepts. It then renders an **inline unified diff** (unified.nvim) of the current file vs that base: removed lines in red, added in green, in sequence, GitHub-style, on the real syntax-highlighted buffer. (unified's own file tree is disabled in `plugins/unified.lua`, and `<leader>arf` is the file navigator instead.) `<leader>arr` again stops review (prompts first if comments are still pending, since it discards them).
-3. `<leader>arf` opens a snacks fuzzy picker over the changed files (with a diff preview) as a nicer alternative to the tree. `<CR>` opens one into the inline diff. `<leader>arm` (in a buffer) or `<a-m>` (inside the picker) marks a file reviewed: it gets a ✓ and sinks to the bottom of the picker (nothing is hidden), so the cursor always lands on the next unreviewed file. Good for large reviews. Marks clear when you stop.
+3. `<leader>arf` opens a snacks fuzzy picker over the changed files (with a diff preview) as a nicer alternative to the tree. `<CR>` opens one into the inline diff. `<leader>arm` (in a buffer) or `<a-m>` (inside the picker, or `m` in its list) marks a file reviewed: it gets a ✓ and sinks to the bottom of the picker (nothing is hidden), so the cursor always lands on the next unreviewed file. Good for large reviews. Marks clear when you stop.
 4. Read the code like normal: full LSP, jump to definition, edit, run.
 5. `<leader>arc` on a line (or over a visual selection) → type a note in the floating editor. It's anchored with an extmark (tracks edits) and shown as a gutter sign + virtual note. `<leader>arC` adds a whole-file comment (not tied to a line, rendered as a header above line 1) for feedback about the file as a whole. `<leader>arg` writes an overview message for the review as a whole (prepended to what's sent). `<leader>arl` lists comments, `<leader>are` edits, and `<leader>ard` deletes the one under the cursor. `]r` / `[r` jump between changes in the diff. Only allowed while review is active.
 6. `<leader>ars` opens a paginated preview: the overview message (if any) then one comment per page, `]`/`[` (or `<Tab>`/`<S-Tab>`) to move through them, `<C-s>` to send all, `q` to cancel. On send it writes the overview plus all comments (file:line + quoted code + note, with whole-file comments as headers) to `.agent-review.md` at the repo root, adds it to `.git/info/exclude`, and tells the active agent to read it and work through each one. Sending ends the review (the diff closes and pending state clears). (Set `config.review.delivery = "inline"` to push the markdown straight into the prompt instead.)

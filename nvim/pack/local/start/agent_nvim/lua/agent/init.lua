@@ -1,4 +1,3 @@
-local config = require("agent.config")
 local session = require("agent.session")
 local host = require("agent.host")
 local ui = require("agent.ui")
@@ -9,105 +8,101 @@ local ui_utils = require("utils.ui")
 local notify = require("utils.notify").with_title("agent")
 
 ---@class Agent
----@field config        AgentConfig
----@field last_attached string | nil Most recently focused agent, used by `<C-.>` toggle and as a fallback send target from non-agent tabs
 local M = {}
-M.config = config
 
---- Map of tab page id → agent name. An agent owns one tab page; jumping to
---- that page is the "attach" UX and closing it is the "detach" UX. Cleared
---- on TabClosed so it can't go stale.
----@type table<integer, string>
-M.tab_agents = {}
+---@type table<string, snacks.win?>
+local terminals = {}
 
----@type table<string, snacks.win?> Snacks terminal objects by agent name
-local agent_terminals = {}
+---@type string?
+local last_attached
+
+--- `t:agent_owner` is the agent a tab was opened for and never changes.
+--- `t:agent_shown` is the agent whose terminal the tab shows now.
+---@param tab integer
+---@return string?
+local function shown_in(tab)
+  return vim.t[tab].agent_shown
+end
 
 ---@param name string
----@return integer | nil tabid
+---@return integer? tabid
 local function tab_for_agent(name)
-  for tabid, n in pairs(M.tab_agents) do
-    if n == name and vim.api.nvim_tabpage_is_valid(tabid) then return tabid end
-  end
-  return nil
+  return vim.iter(vim.api.nvim_list_tabpages()):find(function (tab) return shown_in(tab) == name end)
 end
 
---- Agent owning the current tab page (nil for the main / non-agent tab).
----@return string | nil
+--- The only writer of `t:agent_shown`, so no two tabs claim one agent.
+---@param tab  integer
+---@param name string?
+local function show_in(tab, name)
+  local claimed = name and tab_for_agent(name)
+  if claimed and claimed ~= tab then vim.t[claimed].agent_shown = nil end
+  vim.t[tab].agent_shown = name
+end
+
+--- Where an attach was asked from, read before anything is awaited.
+---@class agent.Origin
+---@field tab   integer
+---@field cwd   string
+---@field shown string?
+
+---@return agent.Origin
+local function here()
+  local tab = vim.api.nvim_get_current_tabpage()
+  return { tab = tab, cwd = vim.fn.getcwd(), shown = shown_in(tab) }
+end
+
+---@return string?
 local function current_agent()
-  return M.tab_agents[vim.api.nvim_get_current_tabpage()]
+  return shown_in(vim.api.nvim_get_current_tabpage())
 end
 
---- Resolve which agent a send-style action targets. Priority: explicit arg →
---- agent owning the current tab → most-recently focused agent.
----@param target string | nil
----@return string | nil
-local function require_target(target)
-  target = target or current_agent() or M.last_attached
+---@return string?
+local function require_target()
+  local target = current_agent() or last_attached
   if not target then
-    notify.warn("no agent to send to — attach one with <leader>ao or spawn with <leader>an")
-    return nil
-  end
-  if not host.session_exists(target) then
-    notify.warn("session not running: " .. target)
-    return nil
+    notify.warn("no agent to send to. Attach one with <leader>ao or spawn with <leader>an")
   end
   return target
 end
 
---- Send a message to the active agent and submit it. Returns true if delivered.
+---@async
 ---@param text string
----@return boolean
+---@return boolean sent
 function M.send_text(text)
-  local resolved = require_target(nil)
-  if not resolved then return false end
-  local ok, why = host.send(resolved, text)
-  if not ok then
-    notify.error("couldn't send to " .. resolved .. ": " .. (why or ""))
-    return false
-  end
-  return true
+  local target = require_target()
+  if not target then return false end
+  local ok, why = host.send(target, text)
+  if not ok then notify.error("couldn't send to " .. target .. ": " .. (why or "")) end
+  return ok
 end
 
---- Open the composer with a `@<abs>:<l1>-<l2>` reference to the visual
---- selection pre-filled. Saves the buffer first so claude reads the same
---- content we're pointing at.
+--- Pre-fills the composer with a `@<path>:<l1>-<l2>` reference to the visual
+--- selection, saving the buffer first so the agent reads what it points at.
 function M.send_visual()
+  local a, b = vim.fn.line("v"), vim.fn.line(".")
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
   local path = vim.api.nvim_buf_get_name(0)
   if is.empty(path) then
     notify.warn("buffer has no file path")
     return
   end
-  local s = vim.api.nvim_buf_get_mark(0, "<")
-  local e = vim.api.nvim_buf_get_mark(0, ">")
-  if s[1] == 0 or e[1] == 0 then
-    notify.warn("no visual selection")
-    return
-  end
   if vim.bo.modified then vim.cmd("silent! update") end
-  composer.append(("@%s:%d-%d"):format(path, s[1], e[1]))
+  composer.append(("@%s:%d-%d"):format(path, math.min(a, b), math.max(a, b)))
   composer.show()
 end
 
-function M.send_prompt()
-  composer.show()
-end
-
---- Send a single-digit choice (1-9) + enter to the active agent. Covers
---- claude's Yes/No and broader multi-choice prompts uniformly, and goes
---- through even while the agent asks, which is when a choice is wanted.
+--- Goes through even while the agent asks, which is when a choice is wanted.
 ---@param n integer
 function M.send_choice(n)
-  local resolved = require_target(nil)
-  if not resolved then return end
-  local ok, why = host.choose(resolved, n)
-  if not ok then notify.error("couldn't answer " .. resolved .. ": " .. (why or "")) end
+  local target = require_target()
+  if not target then return end
+  vim.async.run(function ()
+    local ok, why = host.choose(target, n)
+    if not ok then notify.error("couldn't answer " .. target .. ": " .. (why or "")) end
+  end):raise_on_error()
 end
 
---- Spawn a dev-server tab in wezterm for the current tab's cwd. Wezterm
---- pops a region picker and runs the same `[REGION] Open work tabs` flow as
---- CMD+Shift+R. Worktrees under ~/worktrees/<repo>/* cd into the worktree;
---- other cwds fall back to `cdt`.
+--- Asks wezterm to open dev-server tabs for the cwd in a region it picks.
 function M.spawn_dev()
   local cwd = vim.fn.getcwd()
   if not is.executable(cwd .. "/bin/dev") then
@@ -127,43 +122,33 @@ function M.spawn_dev()
   end)
 end
 
---- Attach to an existing session. New sessions are created by the `agent`
---- binary (see `spawn_headless`), which hands back the command to run here.
----@param name string
----@return string[] | nil
-local function build_attach_cmd(name)
-  local argv, why = host.attach_cmd(name)
-  if not argv then notify.error(("can't attach %s: %s"):format(name, why or "")) end
-  return argv
+--- Stops showing `name` anywhere, handing a tab back to the agent it was
+--- opened for while that one's terminal lives. With `close_tab`, closes the
+--- tab opened for `name` unless the tab shows another agent by now.
+---@param name      string
+---@param close_tab boolean
+local function release(name, close_tab)
+  local tabs = vim.api.nvim_list_tabpages()
+  for _, tab in ipairs(tabs) do
+    local shown = shown_in(tab)
+    local owner = vim.t[tab].agent_owner
+    if shown == name then
+      local back = owner ~= name and terminals[owner] and not tab_for_agent(owner)
+      show_in(tab, back and owner or nil)
+    end
+    if close_tab and owner == name and (shown == nil or shown == name) and #tabs > 1 then
+      pcall(vim.cmd.tabclose, vim.api.nvim_tabpage_get_number(tab))
+    end
+  end
+  if last_attached == name then last_attached = nil end
 end
 
---- Tab pages opened by `attach_in_terminal` just for an agent, as opposed to
---- the user's own tab that a repo session was split into.
----@type table<integer, true?>
-M.agent_tabs = {}
-
---- Forget a terminal whose client exited (session ended, detached, or
---- moved to another window by the `agent` TUI) and close what was opened for
---- it, so the next attach starts fresh instead of reusing a dead buffer. A
---- failed attach keeps its buffer so the error stays readable.
+--- A failed attach keeps its buffer so the error stays readable.
 ---@param name   string
 ---@param buf    integer
 ---@param status integer
 local function forget_terminal(name, buf, status)
-  local term = agent_terminals[name]
-  if not (term and term.buf == buf) then return end
-  agent_terminals[name] = nil
-  for tabid, agent in pairs(M.tab_agents) do
-    if agent == name then
-      M.tab_agents[tabid] = nil
-      if status == 0 and M.agent_tabs[tabid]
-        and vim.api.nvim_tabpage_is_valid(tabid) and #vim.api.nvim_list_tabpages() > 1 then
-        pcall(vim.cmd.tabclose, vim.api.nvim_tabpage_get_number(tabid))
-      end
-      M.agent_tabs[tabid] = nil
-    end
-  end
-  if M.last_attached == name then M.last_attached = nil end
+  release(name, status == 0)
   if status ~= 0 then
     notify.warn(("attach %s exited with %d"):format(name, status))
     return
@@ -171,54 +156,65 @@ local function forget_terminal(name, buf, status)
   if vim.api.nvim_buf_is_valid(buf) then pcall(vim.api.nvim_buf_delete, buf, { force = true }) end
 end
 
---- Open the agent terminal. Terminal-mode <C-h/j/k/l> window-nav maps are
---- buffer-local here — globally they'd shadow TUI apps' own bindings
---- (e.g. lazygit's move-commit keys). Snacks calls `on_buf` on every show,
---- so the exit hook is registered once per buffer.
 ---@param name string
 ---@param cmd  string[]
----@return snacks.win?
 local function open_agent_terminal(name, cmd)
-  return Snacks.terminal.open(cmd, {
+  local term = Snacks.terminal.open(cmd, {
     win = {
       position = "right",
       on_win = function (self)
         vim.wo[self.win].winpinned = true
-      end,
-      on_buf = function (self)
-        for _, direction in ipairs({ "h", "j", "k", "l" }) do
-          vim.keymap.set(
-            "t", "<C-" .. direction .. ">", "<C-\\><C-n><C-w>" .. direction,
-            { buffer = self.buf, desc = "agent: go to window " .. direction }
-          )
-        end
-        local buf = self.buf
-        if not buf or vim.b[buf].agent_exit_hook then return end
-        vim.b[buf].agent_exit_hook = true
-        vim.api.nvim_create_autocmd("TermClose", {
-          buffer = buf,
-          once = true,
-          callback = function ()
-            local status = vim.v.event.status or -1
-            vim.schedule(function () forget_terminal(name, buf, status) end)
-          end
-        })
       end
     },
     auto_close = false
   })
+  local buf = assert(term and term.buf, "snacks opened no terminal buffer")
+  terminals[name] = term
+  local function drop()
+    if terminals[name] == term then terminals[name] = nil end
+  end
+  for _, direction in ipairs({ "h", "j", "k", "l" }) do
+    vim.keymap.set(
+      "t", "<C-" .. direction .. ">", "<C-\\><C-n><C-w>" .. direction,
+      { buffer = buf, desc = "agent: go to window " .. direction }
+    )
+  end
+  vim.api.nvim_create_autocmd("TermClose", {
+    buffer = buf,
+    once = true,
+    callback = function ()
+      drop()
+      local status = vim.v.event.status or -1
+      vim.schedule(function () forget_terminal(name, buf, status) end)
+    end
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", { buffer = buf, once = true, callback = drop })
 end
 
---- Show the agent's terminal, reusing the Snacks handle if its buffer lives,
---- then move focus back to the editor window on its left.
+---@param term snacks.win
+---@return boolean
+local function in_current_tab(term)
+  local win = term.win
+  return win ~= nil and vim.api.nvim_win_is_valid(win)
+    and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
+end
+
+--- Moves the terminal into the current tab, closing its window elsewhere.
+---@param term snacks.win
+local function show_here(term)
+  if in_current_tab(term) then return end
+  term:hide()
+  term:show()
+end
+
 ---@param name string
 ---@param cmd  string[]
 local function reveal_terminal(name, cmd)
-  local terminal = agent_terminals[name]
-  if terminal and terminal.buf and vim.api.nvim_buf_is_valid(terminal.buf) then
-    if not terminal:win_valid() then terminal:show() end
+  local term = terminals[name]
+  if term then
+    show_here(term)
   else
-    agent_terminals[name] = open_agent_terminal(name, cmd)
+    open_agent_terminal(name, cmd)
   end
   vim.schedule(function ()
     vim.cmd("wincmd h")
@@ -226,154 +222,155 @@ local function reveal_terminal(name, cmd)
   end)
 end
 
---- Open a tab page for the named agent: tab-local cwd, dashboard on the left,
---- attach terminal on the right. Idempotent — if a tab already exists
---- for this agent, jump to it.
----@param name  string
----@param opts? { cwd?: string, attach_cmd?: string[] }
-function M.attach_in_terminal(name, opts)
-  opts = opts or {}
+---@param name string
+---@return boolean focused
+local function focus_tab_of(name)
+  local tab = tab_for_agent(name)
+  if not tab then return false end
+  vim.api.nvim_set_current_tabpage(tab)
+  last_attached = name
+  return true
+end
 
-  local existing = tab_for_agent(name)
-  if existing then
-    vim.api.nvim_set_current_tabpage(existing)
-    M.last_attached = name
-    return
+--- An agent whose cwd is the origin's, or that has none, is split into the
+--- origin tab. Any other gets a tab of its own with the dashboard beside it.
+---@param name   string
+---@param cwd    string?
+---@param cmd    string[]
+---@param origin agent.Origin
+local function open_agent(name, cwd, cmd, origin)
+  if not cwd or cwd == origin.cwd then
+    if not vim.api.nvim_tabpage_is_valid(origin.tab) then
+      notify.warn(("didn't attach %s: the tab it was asked from is gone"):format(name))
+      return
+    end
+    vim.api.nvim_set_current_tabpage(origin.tab)
+  else
+    vim.cmd("tabnew")
+    vim.cmd("tcd " .. vim.fn.fnameescape(cwd))
+    vim.t.tabname = name
+    vim.t.agent_owner = name
+    require("config.tabs").refresh_title()
+    pcall(function ()
+      Snacks.dashboard({
+        buf = vim.api.nvim_get_current_buf(),
+        win = vim.api.nvim_get_current_win()
+      })
+    end)
   end
-
-  local cwd = opts.cwd or session.session_cwd(name)
-
-  -- If the agent's cwd matches the current cwd (or there's no cwd to swap
-  -- to), the agent belongs *here* — open it as a side split in the current
-  -- tab rather than a new tab page. This is the repo-session case.
-  local current_cwd = vim.fn.getcwd()
-  local new_tab_cwd = cwd ~= current_cwd and cwd or nil
-
-  local cmd = opts.attach_cmd or build_attach_cmd(name)
-  if not cmd then return end
-
-  if not new_tab_cwd then
-    M.last_attached = name
-    M.tab_agents[vim.api.nvim_get_current_tabpage()] = name
-    reveal_terminal(name, cmd)
-    return
-  end
-
-  vim.cmd("tabnew")
-  local tabid = vim.api.nvim_get_current_tabpage()
-  vim.cmd("tcd " .. vim.fn.fnameescape(new_tab_cwd))
-  vim.t.tabname = name
-  M.tab_agents[tabid] = name
-  M.agent_tabs[tabid] = true
-  M.last_attached = name
-  require("config.tabs").refresh_title()
-
-  pcall(function ()
-    Snacks.dashboard({
-      buf = vim.api.nvim_get_current_buf(),
-      win = vim.api.nvim_get_current_win()
-    })
-  end)
-
+  show_in(vim.api.nvim_get_current_tabpage(), name)
+  last_attached = name
   reveal_terminal(name, cmd)
 end
 
---- Hide/show the current tab's agent terminal. snacks.win:toggle() handles
---- the buf-preserving hide and the reopen, so we don't accidentally spawn
---- a duplicate shell. Outside an agent tab, fall back to last-attached or
---- the picker.
-function M.toggle()
-  local agent = current_agent()
-  local term = agent and agent_terminals[agent]
-  if term and term.buf and vim.api.nvim_buf_is_valid(term.buf) then
-    term:toggle()
+---@async
+---@param name   string
+---@param cwd    string?
+---@param origin agent.Origin
+local function attach_from(name, cwd, origin)
+  if focus_tab_of(name) then return end
+  local argv, why = host.attach_cmd(name)
+  if not argv then
+    notify.error(("can't attach %s: %s"):format(name, why or ""))
     return
   end
-
-  if M.last_attached then
-    local tab = tab_for_agent(M.last_attached)
-    if tab then
-      vim.api.nvim_set_current_tabpage(tab)
-      return
-    end
-    if host.session_exists(M.last_attached) then
-      M.attach_in_terminal(M.last_attached)
-      return
-    end
-  end
-  M.open_or_pick()
+  if focus_tab_of(name) then return end
+  open_agent(name, cwd, argv, origin)
 end
 
-function M.open_or_pick()
-  local sessions = host.list_sessions()
-  if #sessions == 0 then
-    notify.warn("no sessions running — <leader>an for a worktree agent, <leader>as for a repo session")
-    return
-  end
-
-  local branch = session.cwd_branch()
-  -- Only auto-attach when the branch agent isn't already the one we're
-  -- looking at. Otherwise re-pressing <leader>ao from the same worktree
-  -- looks like a no-op — the user actually wanted the picker to switch.
-  local already_here = branch
-    and (tab_for_agent(branch) == vim.api.nvim_get_current_tabpage() or M.tab_agents[vim.api.nvim_get_current_tabpage()]
-        == branch or vim.fn.getcwd() == session.session_cwd(branch))
-  if branch and not already_here and host.session_exists(branch) then
-    M.attach_in_terminal(branch)
-    return
-  end
-
-  ui.pick_session({
-    include_new = true,
-    on_pick = function (name, is_new)
-      if is_new then
-        M.new_agent()
-      elseif name then
-        M.attach_in_terminal(name)
-      end
-    end
-  })
+--- Jumps to the tab already showing `name`, or attaches the running session.
+---@param name string
+---@param cwd  string?
+local function attach(name, cwd)
+  local origin = here()
+  vim.async.run(function () attach_from(name, cwd, origin) end):raise_on_error()
 end
 
---- Run `agent <sub> … --headless`, which prepares the agent (worktree,
---- record, session layout) and prints the session, its cwd and command; the
---- session itself starts in this nvim's own terminal. The agent also shows
---- up in the `agent` TUI.
----@param sub  string   subcommand: "attach", "checkout" or "repo"
----@param args string[] its arguments (e.g. { name, "--seed", path })
-local function spawn_headless(sub, args)
-  local repo = session.main_repo_root()
-  local cmd = vim.list_extend({ "agent", sub }, args)
-  table.insert(cmd, "--headless")
-  if repo then vim.list_extend(cmd, { "--repo", repo }) end
+---@param why string?
+local function cant_list(why)
+  notify.error("can't list sessions: " .. (why or ""))
+end
 
-  vim.system(cmd, { text = true }, function (out)
-    vim.schedule(function ()
-      if out.code ~= 0 then
-        notify.error("agent spawn failed: " .. (out.stderr or ""))
-        return
-      end
+--- Attaches the agent of the worktree cwd is in, unless it's the one already
+--- shown here, where pressing <leader>ao again means switching.
+---@async
+---@param sessions agent.Sessions
+---@param origin   agent.Origin
+local function open_or_pick_from(sessions, origin)
+  if vim.tbl_isempty(sessions) then
+    notify.warn("no sessions running. <leader>an for a worktree agent, <leader>as for a repo session")
+    return
+  end
 
-      local stdout = out.stdout or ""
-      local name = stdout:match("headless_session:([^\n]+)")
-      local cwd = stdout:match("headless_cwd:([^\n]+)")
-      local agent_cmd = stdout:match("headless_cmd:([^\n]+)")
-      if not name or not cwd or not agent_cmd then
-        notify.error("agent " .. sub .. " --headless gave no command:\n" .. stdout)
-        return
-      end
+  local branch = session.cwd_branch(origin.cwd)
+  local mine = branch and sessions[branch]
+  if mine and origin.shown ~= mine.name and origin.cwd ~= mine.cwd then
+    attach_from(mine.name, mine.cwd, origin)
+    return
+  end
 
-      notify.info("spawned " .. name .. " (also in the `agent` TUI)")
-      M.attach_in_terminal(name, {
-        cwd = cwd,
-        attach_cmd = { "fish", "-c", "cd " .. vim.fn.shellescape(cwd) .. "; and " .. agent_cmd }
-      })
-    end)
+  ui.pick_session(sessions, function (pick)
+    if pick == "new" then
+      M.new_agent()
+    else
+      attach(pick.name, pick.cwd)
+    end
   end)
 end
 
---- Pick a branch (local or remote), then attach an existing worktree for it
---- or create one and spawn a bare (no-prompt) agent.
+--- Hides or shows the current tab's agent terminal. Outside an agent tab it
+--- goes to the last attached agent, or the picker.
+function M.toggle()
+  local shown = current_agent()
+  local term = shown and terminals[shown]
+  if term then
+    if in_current_tab(term) then term:hide() else show_here(term) end
+    return
+  end
+
+  local last = last_attached
+  if last and focus_tab_of(last) then return end
+  local origin = here()
+  vim.async.run(function ()
+    local sessions, why = host.sessions()
+    if not sessions then return cant_list(why) end
+    local live = last and sessions[last]
+    if live then
+      attach_from(live.name, live.cwd, origin)
+    else
+      open_or_pick_from(sessions, origin)
+    end
+  end):raise_on_error()
+end
+
+function M.open_or_pick()
+  local origin = here()
+  vim.async.run(function ()
+    local sessions, why = host.sessions()
+    if not sessions then return cant_list(why) end
+    open_or_pick_from(sessions, origin)
+  end):raise_on_error()
+end
+
+---@param sub  "attach" | "checkout" | "repo"
+---@param args string[]
+local function spawn_headless(sub, args)
+  local repo = session.main_repo_root()
+  local origin = here()
+  vim.async.run(function ()
+    local prepared, why = host.prepare(sub, args, repo)
+    if not prepared then
+      notify.error("agent spawn failed: " .. (why or ""))
+      return
+    end
+    notify.info("spawned " .. prepared.name .. " (also in the `agent` TUI)")
+    if focus_tab_of(prepared.name) then return end
+    open_agent(prepared.name, prepared.cwd, prepared.cmd, origin)
+  end):raise_on_error()
+end
+
+--- Attaches the worktree of a picked branch, creating it with a bare agent
+--- when there is none.
 function M.checkout_agent()
   Snacks.picker.git_branches({
     all = true,
@@ -386,8 +383,6 @@ function M.checkout_agent()
   })
 end
 
---- Spawn a worktree agent without any seed prompt. Prompts only for the name;
---- Claude starts with no initial message.
 function M.new_agent_no_prompt()
   ui.agent_name("agent name (no prompt)", function (name)
     spawn_headless("attach", { name, "--no-prompt" })
@@ -402,15 +397,13 @@ function M.new_agent()
         notify.error("could not write seed file")
         return
       end
-
       spawn_headless("attach", { name, "--seed", tmp })
     end)
   end)
 end
 
---- Spawn (or attach to) the agent session for the current repo's main
---- checkout. No worktree, no prompts; `agent repo` names it after the repo so
---- it's idempotent and discoverable from the TUI and mobile.
+--- The session in the repo's main checkout, named after the repo by `agent
+--- repo`, so asking again attaches the same one.
 function M.new_repo_session()
   if not session.repo_root() then
     notify.warn("not in a git repo")
@@ -419,37 +412,11 @@ function M.new_repo_session()
   spawn_headless("repo", {})
 end
 
---- Run `agent rm --force <name>` to tear down worktree + session + branch
---- and close the owning tab page if we have one.
----@param name string
-local function tear_down(name)
-  local cmd = { "agent", "rm", "--force", name }
-  vim.system(cmd, { text = true }, function (out)
-    vim.schedule(function ()
-      if out.code ~= 0 then
-        notify.error("kill failed: " .. (out.stderr or out.stdout or ""))
-        return
-      end
-      notify.info(vim.trim(out.stdout or ("killed " .. name)))
-      local tab = tab_for_agent(name)
-      if tab then
-        pcall(vim.cmd.tabclose, vim.api.nvim_tabpage_get_number(tab))
-        M.tab_agents[tab] = nil
-      end
-      if M.last_attached == name then M.last_attached = nil end
-    end)
-  end)
-end
-
---- Open what the current agent's terminal shows and has scrolled off in a
---- scratch buffer, at its end. Reuses the buffer an earlier call made.
 function M.edit_scrollback()
-  local name = current_agent() or M.last_attached
-  if not name then
-    notify.warn("no agent to read the scrollback of")
-    return
-  end
-  host.scrollback(name, function (lines, why)
+  local name = require_target()
+  if not name then return end
+  vim.async.run(function ()
+    local lines, why = host.scrollback(name)
     if not lines then
       notify.error(("couldn't read the scrollback of %s: %s"):format(name, why or ""))
       return
@@ -464,71 +431,58 @@ function M.edit_scrollback()
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.api.nvim_buf_set_name(buf, title)
     vim.cmd("normal! G")
-  end)
+  end):raise_on_error()
+end
+
+---@param name string
+local function tear_down(name)
+  vim.async.run(function ()
+    local summary, why = host.remove(name)
+    if not summary then
+      notify.error("kill failed: " .. (why or ""))
+      return
+    end
+    notify.info(summary)
+    release(name, true)
+  end):raise_on_error()
 end
 
 function M.kill_agent()
-  local sessions = host.list_sessions()
-  if #sessions == 0 then
-    notify.warn("no agent sessions to kill")
-    return
-  end
-
-  -- Defer the picker open so we're not still inside the keymap callback when
-  -- Snacks tries to set up its UI. Avoids E21 when the current buffer is
-  -- non-modifiable (e.g. the dashboard).
-  vim.schedule(function ()
-    ui.pick_kill({
-      current = current_agent() or session.cwd_branch(),
-      on_pick = function (name)
-        if not name then return end
-        ui_utils.confirm("kill " .. name .. " (worktree + session + branch)?", function (choice)
-          if choice ~= "Ok" then return end
-          tear_down(name)
-        end)
-      end
-    })
-  end)
+  local current = current_agent() or session.cwd_branch(vim.fn.getcwd())
+  vim.async.run(function ()
+    local sessions, why = host.sessions()
+    if not sessions then return cant_list(why) end
+    if vim.tbl_isempty(sessions) then
+      notify.warn("no agent sessions to kill")
+      return
+    end
+    ui.pick_kill(sessions, current, function (live)
+      ui_utils.confirm("kill " .. live.name .. " (worktree + session + branch)?", function (choice)
+        if choice ~= "Ok" then return end
+        tear_down(live.name)
+      end)
+    end)
+  end):raise_on_error()
 end
 
 local agent_augroup = vim.api.nvim_create_augroup("agent_nvim_tabs", { clear = true })
 
-vim.api.nvim_create_autocmd("TabClosed", {
-  group = agent_augroup,
-  callback = function ()
-    for id in pairs(M.tab_agents) do
-      if not vim.api.nvim_tabpage_is_valid(id) then M.tab_agents[id] = nil end
-    end
-    for id in pairs(M.agent_tabs) do
-      if not vim.api.nvim_tabpage_is_valid(id) then M.agent_tabs[id] = nil end
-    end
-  end
-})
-
--- If the user `:wq`s their way out and the only thing left in an agent tab
--- is the terminal pane, close the terminal too (which closes the tab).
--- Without this you get stranded on a fullscreen terminal with no way back
--- to the editor.
+-- An agent tab left with only terminal windows after a `:wq` closes them,
+-- which closes the tab, instead of stranding a fullscreen terminal.
 vim.api.nvim_create_autocmd("WinClosed", {
   group = agent_augroup,
   callback = function (args)
     local closing = vim.fn.str2nr(args.match)
     local tab = vim.api.nvim_win_get_tabpage(closing)
-    if not M.tab_agents[tab] then return end
+    if not shown_in(tab) then return end
     vim.schedule(function ()
       if not vim.api.nvim_tabpage_is_valid(tab) then return end
-      local term_wins, non_term = {}, 0
-      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-        if vim.bo[vim.api.nvim_win_get_buf(win)].buftype == "terminal" then
-          table.insert(term_wins, win)
-        else
-          non_term = non_term + 1
-        end
+      local wins = vim.api.nvim_tabpage_list_wins(tab)
+      for _, win in ipairs(wins) do
+        if vim.bo[vim.api.nvim_win_get_buf(win)].buftype ~= "terminal" then return end
       end
-      if non_term == 0 and #term_wins > 0 then
-        for _, win in ipairs(term_wins) do
-          pcall(vim.api.nvim_win_close, win, true)
-        end
+      for _, win in ipairs(wins) do
+        pcall(vim.api.nvim_win_close, win, true)
       end
     end)
   end
