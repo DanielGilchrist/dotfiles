@@ -13,7 +13,9 @@ use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, Launch, RemovalPlan};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
-use agent_core::ports::{ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp};
+use agent_core::ports::{
+    ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
+};
 use agent_term::{CellPos, encode_key, encode_mouse};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
@@ -31,6 +33,9 @@ use crate::model::{
     Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, StatusKind,
     Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
     elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+};
+use crate::switcher::{
+    self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
 };
 use crate::touched::Baseline;
 use crate::track::{Compose, Found, ImagePaste, Probed, Seen};
@@ -181,7 +186,10 @@ pub enum Effect {
         harness: agent_core::ports::HarnessId,
         edit: PromptEdit,
     },
-    /// Ask GitHub which branch the form's linked pull request is from.
+    /// Ask for the pull requests of the agents' branches in a repo.
+    ListPullRequests(PullAsk),
+    /// Ask GitHub which branch the form's or the switcher's linked pull
+    /// request is from.
     LookUpBranch {
         pr: PullRequest,
         ticket: Ticket,
@@ -294,8 +302,10 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
-        Msg::PullRequestBranch { ticket, result } => {
-            in_form(m, |form| form.head.answered(ticket, result))
+        Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
+        Msg::PullRequests { repo, result } => {
+            on_pull_requests(m, repo, result);
+            Vec::new()
         }
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
         Msg::Focus(focus) => {
@@ -494,8 +504,12 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
             }
             paste_in_nav(m, text);
         }
-        Overlay::Switcher(_)
-        | Overlay::Picker(_)
+        Overlay::Switcher(switcher) => {
+            for c in sanitize_paste(text).chars().filter(|c| !c.is_control()) {
+                switcher.query.push(c);
+            }
+        }
+        Overlay::Picker(_)
         | Overlay::Confirm(_)
         | Overlay::Help(_)
         | Overlay::Actions(_)
@@ -614,6 +628,14 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
     m.load(snapshot);
     m.hold_activity_row();
     forget_gone(m);
+    if let Some(snapshot) = m.snapshot() {
+        let roots: HashSet<RepoRoot> = snapshot
+            .repos()
+            .iter()
+            .filter_map(|r| r.key().root().cloned())
+            .collect();
+        m.pulls.retain(&roots);
+    }
     if !warnings.is_empty() && warnings != m.last_warnings {
         let line = first_warning(&warnings, " in `agent ls`");
         m.error(format!("discovery: {line}"));
@@ -779,7 +801,7 @@ pub fn drawn(m: &mut Model, drawn: Drawn) {
         clamp_panel(m);
     }
     match (&mut m.overlay, overlay_offset) {
-        (Overlay::Switcher(query) | Overlay::Picker(query), Some(offset)) => {
+        (Overlay::Switcher(Switcher { query, .. }) | Overlay::Picker(query), Some(offset)) => {
             query.offset = offset;
         }
         (Overlay::Help(help), Some(offset)) => help.offset = offset,
@@ -841,6 +863,8 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     let mut effects = check_timed_out(m);
     effects.extend(ask_for_name(m));
     effects.extend(look_up_branch(m));
+    effects.extend(look_up_linked_branch(m));
+    effects.extend(list_pull_requests(m, PULLS_REFRESH));
     effects.extend(bell(m));
     effects.extend(recheck_elsewhere_when_due(m));
     effects.extend(look(m, SEEN_AFTER).map(Effect::Job));
@@ -2903,7 +2927,7 @@ fn view_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
 fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Option<Vec<Effect>> {
     match key.code {
         KeyCode::Char('p') => m.overlay = Overlay::Picker(Query::default()),
-        KeyCode::Char(' ' | '/') => m.overlay = Overlay::Switcher(Query::default()),
+        KeyCode::Char(' ' | '/') => return Some(open_switcher(m)),
         KeyCode::Char('?') => m.overlay = Overlay::Help(HelpState::default()),
         KeyCode::Char('n') => open_form(m, FormKind::New),
         KeyCode::Char('c') if !m.main_focused() => open_form(m, FormKind::Checkout),
@@ -3405,14 +3429,6 @@ fn edit_query(query: &mut Query, key: &KeyEvent, len: usize, keys: &Sendable) {
     }
 }
 
-pub fn switcher_matches(m: &Model, query: &str) -> Vec<SessionName> {
-    m.switcher_items()
-        .into_iter()
-        .filter(|(repo, e)| fuzzy_match(query, &format!("{} {}", e.name(), repo.name())).is_some())
-        .map(|(_, e)| e.name().clone())
-        .collect()
-}
-
 /// A row of the repo picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -3581,7 +3597,7 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
             Vec::new()
         }
         Overlay::Comment(draft) => on_comment_key(m, draft, &key),
-        Overlay::Switcher(query) => on_switcher_key(m, query, &key),
+        Overlay::Switcher(switcher) => on_switcher_key(m, switcher, &key),
         Overlay::Picker(query) => on_picker_key(m, query, &key),
         Overlay::Confirm(confirm) => on_confirm_key(m, confirm, &key),
         Overlay::Planning { ticket, planning } => {
@@ -3764,19 +3780,114 @@ fn on_comment_key(m: &mut Model, mut draft: CommentDraft, key: &KeyEvent) -> Vec
     Vec::new()
 }
 
-fn on_switcher_key(m: &mut Model, mut query: Query, key: &KeyEvent) -> Vec<Effect> {
-    let matches = switcher_matches(m, &query.text);
+fn on_switcher_key(m: &mut Model, mut switcher: Switcher, key: &KeyEvent) -> Vec<Effect> {
+    let rows = switcher::rows(m, &switcher);
     match key.code {
         KeyCode::Esc | KeyCode::Tab => return Vec::new(),
-        KeyCode::Enter => {
-            if let Some(name) = query.pick(&matches).cloned() {
-                return select(m, &name);
+        KeyCode::Enter => match switcher.query.pick(&rows) {
+            Some(SwitchRow::Agent { name, .. }) => return select(m, &name.clone()),
+            Some(SwitchRow::Checkout(pr)) => {
+                let link = pr.link();
+                open_form(m, FormKind::Checkout);
+                edit_form(m, move |form| form.task = link);
+                return Vec::new();
             }
-        }
-        _ => edit_query(&mut query, key, matches.len(), &m.keys),
+            Some(SwitchRow::Finding(_)) | None => {}
+        },
+        _ => edit_query(&mut switcher.query, key, rows.len(), &m.keys),
     }
-    m.overlay = Overlay::Switcher(query);
+    m.overlay = Overlay::Switcher(switcher);
     Vec::new()
+}
+
+/// Opens the switcher, asking again for pull requests listed longer ago
+/// than [`PULLS_STALE_ON_OPEN`].
+fn open_switcher(m: &mut Model) -> Vec<Effect> {
+    m.overlay = Overlay::Switcher(Switcher::default());
+    list_pull_requests(m, PULLS_STALE_ON_OPEN)
+}
+
+/// Asks for the pull requests of the branches each repo's agents are on,
+/// for every repo answered longer ago than `max_age`, about other branches,
+/// or never.
+fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
+    let Some(snapshot) = m.snapshot() else {
+        return Vec::new();
+    };
+    let wanted: Vec<PullAsk> = snapshot
+        .repos()
+        .iter()
+        .filter_map(|r| {
+            Some(PullAsk {
+                repo: r.key().root()?.clone(),
+                branches: r
+                    .entries()
+                    .iter()
+                    .filter_map(|e| e.head().and_then(|h| h.branch()).cloned())
+                    .collect(),
+            })
+        })
+        .collect();
+    m.pulls
+        .due(wanted, m.clock.mono, max_age)
+        .into_iter()
+        .map(Effect::ListPullRequests)
+        .collect()
+}
+
+fn on_pull_requests(
+    m: &mut Model,
+    repo: RepoRoot,
+    result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
+) {
+    let name = repo.name().into_owned();
+    if let Some(failed) = m.pulls.answered(repo, m.clock.mono, result)
+        && failed.kind != Unlisted::NotHosted
+    {
+        m.info(format!(
+            "no pull requests for {name}: {}",
+            failed.cause.first_line()
+        ));
+    }
+}
+
+/// GitHub answered the lookup `ticket` asked, for the switcher or the form,
+/// whichever is open.
+fn on_pull_request_branch(
+    m: &mut Model,
+    ticket: Ticket,
+    result: Result<agent_core::ports::PullRequestHead, Cause>,
+) -> Vec<Effect> {
+    if let Overlay::Switcher(switcher) = &mut m.overlay {
+        switcher.head.answered(ticket, result);
+        return Vec::new();
+    }
+    in_form(m, |form| form.head.answered(ticket, result))
+}
+
+/// Asks GitHub once for the branch of the pull request the switcher's query
+/// links, when no repo's list has it.
+fn look_up_linked_branch(m: &mut Model) -> Option<Effect> {
+    let Overlay::Switcher(switcher) = &m.overlay else {
+        return None;
+    };
+    let linked = switcher::linked(&switcher.query.text).filter(|pr| m.pulls.find(pr).is_none());
+    if linked.as_ref() == switcher.head.pull_request() {
+        return None;
+    }
+    let ticket = linked.as_ref().map(|_| m.ticket());
+    let Overlay::Switcher(switcher) = &mut m.overlay else {
+        return None;
+    };
+    let (Some(pr), Some(ticket)) = (linked, ticket) else {
+        switcher.head = HeadLookup::Unasked;
+        return None;
+    };
+    switcher.head = HeadLookup::Asking {
+        pr: pr.clone(),
+        ticket,
+    };
+    Some(Effect::LookUpBranch { pr, ticket })
 }
 
 fn on_picker_key(m: &mut Model, mut query: Query, key: &KeyEvent) -> Vec<Effect> {
@@ -4170,6 +4281,25 @@ mod tests {
     use super::*;
     use crate::fixtures::{asking, name, reported, wt};
     use crate::model::{Blocked, CheckoutNaming, Launchable, NameCheck, PrBranch, Row, Visibility};
+
+    fn own_head(branch: &str) -> agent_core::ports::PullRequestHead {
+        agent_core::ports::PullRequestHead {
+            branch: branch.parse().expect("parses"),
+            cross_repository: false,
+        }
+    }
+
+    fn switcher_names(m: &Model, query: &str) -> Vec<SessionName> {
+        let mut switcher = Switcher::default();
+        switcher.query.set_text(query.into());
+        switcher::rows(m, &switcher)
+            .into_iter()
+            .filter_map(|row| match row {
+                SwitchRow::Agent { name, .. } => Some(name),
+                SwitchRow::Finding(_) | SwitchRow::Checkout(_) => None,
+            })
+            .collect()
+    }
 
     fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
         let obs = Observation {
@@ -5633,7 +5763,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket,
-                result: Ok("chore/enum-predicates".parse().expect("parses")),
+                result: Ok(own_head("chore/enum-predicates")),
             },
         );
         let d = derived(&m);
@@ -5662,7 +5792,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket,
-                result: Ok("chore/enum-predicates".parse().expect("parses")),
+                result: Ok(own_head("chore/enum-predicates")),
             },
         );
         assert_eq!(derived(&m).name, "review-enums");
@@ -5685,7 +5815,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket: stale,
-                result: Ok("feature/old".parse().expect("parses")),
+                result: Ok(own_head("feature/old")),
             },
         );
         assert_eq!(derived(&m).name, "pr-482", "an answer for #48");
@@ -5693,7 +5823,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket,
-                result: Ok("feature/x".parse().expect("parses")),
+                result: Ok(own_head("feature/x")),
             },
         );
         assert_eq!(derived(&m).name, "pr-482-feature-x");
@@ -5704,7 +5834,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket,
-                result: Ok("feature/x".parse().expect("parses")),
+                result: Ok(own_head("feature/x")),
             },
         );
         assert_eq!(
@@ -5758,7 +5888,7 @@ mod tests {
             &mut m,
             Msg::PullRequestBranch {
                 ticket,
-                result: Ok("feature/x".parse().expect("parses")),
+                result: Ok(own_head("feature/x")),
             },
         );
         assert_eq!(derived(&m).name, "pr-482-feature-x");
@@ -7613,9 +7743,9 @@ mod tests {
     #[test]
     fn the_switcher_still_finds_hidden_checkouts_and_selecting_one_lists_it() {
         let mut m = filtered(&[]);
-        let found = switcher_matches(&m, "web");
+        let found = switcher_names(&m, "web");
         assert_eq!(found, [name("web")]);
-        assert!(switcher_matches(&m, "idle").contains(&name("idle")));
+        assert!(switcher_names(&m, "idle").contains(&name("idle")));
         m.set_cursor(Cursor::Entry(name("web")));
         assert_eq!(selected(&m).as_deref(), Some("web"));
         assert_eq!(listed(&m), ["web"]);
@@ -10679,6 +10809,7 @@ mod tests {
     mod nav_toggle;
     mod paste;
     mod preview_scroll;
+    mod pull_requests;
     mod restart;
     mod send_edit;
 }

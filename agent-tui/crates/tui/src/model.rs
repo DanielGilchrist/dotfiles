@@ -1813,7 +1813,7 @@ pub struct CommentDraft {
 pub enum Overlay {
     None,
     New(Box<NewAgent>),
-    Switcher(Query),
+    Switcher(crate::switcher::Switcher),
     Picker(Query),
     Confirm(Confirm),
     Help(HelpState),
@@ -2268,6 +2268,8 @@ pub struct Model {
     pub docs: Documents,
     pub screen: Screen,
     pub broadcast: Broadcast,
+    /// Each repo's open pull requests, for the switcher to find agents by.
+    pub pulls: crate::switcher::PullIndex,
 }
 
 impl Model {
@@ -2333,6 +2335,7 @@ impl Model {
             docs: Documents::default(),
             screen: Screen::Split,
             broadcast: Broadcast::Idle,
+            pulls: crate::switcher::PullIndex::default(),
         }
     }
 
@@ -5075,7 +5078,7 @@ pub enum HeadLookup {
     },
     Found {
         pr: PullRequest,
-        branch: BranchName,
+        head: agent_core::ports::PullRequestHead,
     },
     Failed {
         pr: PullRequest,
@@ -5093,7 +5096,11 @@ impl HeadLookup {
 
     /// GitHub answered the lookup `ticket` asked. Kept only if it is still
     /// the one being waited for.
-    pub fn answered(&mut self, ticket: Ticket, result: Result<BranchName, Cause>) {
+    pub fn answered(
+        &mut self,
+        ticket: Ticket,
+        result: Result<agent_core::ports::PullRequestHead, Cause>,
+    ) {
         let Self::Asking { pr, ticket: asked } = self else {
             return;
         };
@@ -5102,7 +5109,7 @@ impl HeadLookup {
         }
         let pr = pr.clone();
         *self = match result {
-            Ok(branch) => Self::Found { pr, branch },
+            Ok(head) => Self::Found { pr, head },
             Err(why) => Self::Failed { pr, why },
         };
     }
@@ -5111,8 +5118,8 @@ impl HeadLookup {
     /// lookup found if it is about `pr`.
     fn name(&self, pr: &PullRequest, stub: AgentName, limit: NameLimit) -> (AgentName, PrBranch) {
         match self {
-            Self::Found { pr: p, branch } if p == pr => {
-                match agent_core::naming::for_pull_request(pr.number, branch, limit) {
+            Self::Found { pr: p, head } if p == pr => {
+                match agent_core::naming::for_pull_request(pr.number, &head.branch, limit) {
                     Some(name) => (name, PrBranch::Found),
                     None => (stub, PrBranch::Found),
                 }

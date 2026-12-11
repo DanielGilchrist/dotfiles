@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
@@ -13,9 +14,10 @@ use crate::names::{
 };
 use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, TrashSlot, WorktreeState};
 use crate::ports::{
-    AgentRecord, Attachment, BranchState, Fetch, Forge, Harness, HarnessError, HarnessId,
-    Harnesses, HostError, LaunchCtx, Listing, PaneCommand, Probe, SessionHost, SessionInfo,
-    SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs, WorktreeStart,
+    AgentRecord, Attachment, BranchPullRequest, BranchState, Fetch, Forge, Harness, HarnessError,
+    HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, PaneCommand, Probe,
+    SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
+    WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -294,6 +296,30 @@ pub fn unlist_repo(svc: Services<'_>, dir: &Path) -> Result<Unlisted> {
     };
     let unlisting = svc.store.unlist_repo(&repo)?;
     Ok(Unlisted { repo, unlisting })
+}
+
+/// The pull requests of the agents' `branches` in `repo`, from one ask of
+/// the forge. Origin's default branch is left out, since forks open pull
+/// requests from branches of the same name; when it can't be read, `main`
+/// and `master` are.
+pub fn branch_pull_requests(
+    svc: Services<'_>,
+    repo: &RepoRoot,
+    branches: &BTreeSet<BranchName>,
+) -> std::result::Result<Vec<BranchPullRequest>, ListError> {
+    let trunk = svc.vcs.trunk(repo).ok().flatten();
+    let asked: Vec<BranchName> = branches
+        .iter()
+        .filter(|branch| match &trunk {
+            Some(trunk) => !trunk.tracks(branch),
+            None => !matches!(branch.as_str(), "main" | "master"),
+        })
+        .cloned()
+        .collect();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    svc.forge.branch_pull_requests(repo, &asked)
 }
 
 /// What [`unlist_repo`] did.
@@ -971,12 +997,7 @@ pub fn checkout(
             let name = name.or_else(|| {
                 crate::naming::for_pull_request(pr.number, &head.branch, svc.host.name_limit())
             });
-            let fetch = if head.cross_repository {
-                Fetch::PullRequest(pr.number)
-            } else {
-                Fetch::Branch(head.branch)
-            };
-            (fetch, name)
+            (head.fetch(pr.number), name)
         }
     };
     checkout_from(svc, repo, &fetch, name)

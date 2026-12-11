@@ -571,6 +571,8 @@ pub trait Vcs: Send + Sync {
     /// remote ref (work on a detached HEAD).
     fn unreachable_commits(&self, worktree: &Path) -> Result<usize, CommandError>;
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError>;
+    /// Origin's default branch, `origin/main`, if origin has one.
+    fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError>;
     /// What a worktree has done since it forked from the default branch,
     /// without taking locks the agent working in it might need.
     fn facts(&self, worktree: &Path) -> Result<WorktreeFacts, CommandError>;
@@ -628,6 +630,13 @@ pub fn pull_request_branch(number: u64) -> BranchName {
         .unwrap_or_else(|_| unreachable!("pr/<digits> is a valid branch name"))
 }
 
+/// The pull request `branch` reviews, when it is a [`pull_request_branch`].
+pub fn reviewed_pull_request(branch: &BranchName) -> Option<u64> {
+    let digits = branch.as_str().strip_prefix("pr/")?;
+    let number: u64 = digits.parse().ok()?;
+    (number.to_string() == digits).then_some(number)
+}
+
 /// Where a pull request's commits live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestHead {
@@ -636,10 +645,77 @@ pub struct PullRequestHead {
     pub cross_repository: bool,
 }
 
+impl PullRequestHead {
+    /// What checking out pull request `number` fetches. The branch it fills
+    /// is the one an agent reviewing the pull request is on.
+    pub fn fetch(&self, number: u64) -> Fetch {
+        if self.cross_repository {
+            Fetch::PullRequest(number)
+        } else {
+            Fetch::Branch(self.branch.clone())
+        }
+    }
+}
+
+/// Whether a pull request is still open, and how it stopped being.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullRequestState {
+    Open,
+    Merged,
+    Closed,
+}
+
+/// The pull request opened from a branch an agent is on: its open one if it
+/// has one, else its newest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPullRequest {
+    pub pr: PullRequest,
+    pub head: PullRequestHead,
+    pub state: PullRequestState,
+    pub title: String,
+    pub url: String,
+}
+
+impl BranchPullRequest {
+    /// The branch an agent checked out for it is on.
+    pub fn local_branch(&self) -> BranchName {
+        self.head.fetch(self.pr.number).branch()
+    }
+}
+
+/// Why a repo's pull requests couldn't be listed, by what would change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unlisted {
+    /// The forge's tool isn't installed.
+    NoTool,
+    /// The repo isn't hosted on the forge.
+    NotHosted,
+    /// The forge couldn't be asked: offline, signed out or slow.
+    Unreachable,
+    /// The forge answered with something that couldn't be read.
+    Unreadable,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct ListError {
+    pub kind: Unlisted,
+    #[source]
+    pub error: CommandError,
+}
+
 /// The code host, for what git alone can't answer.
 pub trait Forge: Send + Sync {
     /// The branch a pull request was opened from, and whether from a fork.
     fn pull_request_head(&self, pr: &PullRequest) -> Result<PullRequestHead, CommandError>;
+    /// The pull request of each of `branches` that has one, by
+    /// [`BranchPullRequest::local_branch`]: a `pr/N` branch is pull
+    /// request N from a fork, any other the one opened from it in `repo`.
+    fn branch_pull_requests(
+        &self,
+        repo: &RepoRoot,
+        branches: &[BranchName],
+    ) -> Result<Vec<BranchPullRequest>, ListError>;
 }
 
 /// Whether a session is running or only resurrectable.

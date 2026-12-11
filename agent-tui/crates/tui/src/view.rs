@@ -6,9 +6,10 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
-use agent_core::model::{Entry, EntryKind, Head, Running};
+use agent_core::model::{Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
 use agent_core::ops::Deletes;
+use agent_core::ports::{BranchPullRequest, PullRequestState};
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -33,9 +34,10 @@ use crate::model::{
     WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
+use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher};
 use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
-use crate::update::{Pick, Picks, Unusable, picker_matches, switcher_matches};
+use crate::update::{Pick, Picks, Unusable, picker_matches};
 
 mod log;
 mod page;
@@ -383,7 +385,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
     match &m.overlay {
         Overlay::None => {}
         Overlay::New(form) => draw_new(frame, m, form),
-        Overlay::Switcher(query) => drawn.overlay_offset = draw_switcher(frame, m, query),
+        Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
         Overlay::Picker(query) => drawn.overlay_offset = Some(draw_picker(frame, m, query)),
         Overlay::Confirm(confirm) => draw_confirm(frame, confirm, m.clock.wall),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
@@ -565,11 +567,17 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
     let identifier = bold();
     let repo_name = repo.name().into_owned();
     let mut title = vec![Span::raw("[0] ")];
+    let mut branch_extra = None;
     match entry {
         Some(e) if e.name().as_str() != repo_name => {
             title.push(Span::styled(repo_name, dim()));
             title.push(Span::styled(" / ", dim()));
             title.push(Span::styled(e.name().to_string(), identifier));
+            branch_extra = e
+                .head()
+                .and_then(Head::branch)
+                .filter(|b| b.as_str() != e.name().as_str())
+                .map(|b| b.as_str().to_owned());
         }
         Some(e) => {
             title.push(Span::styled(repo_name, identifier));
@@ -579,6 +587,13 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         }
         None => title.push(Span::styled(repo_name, identifier)),
     }
+    let pull = entry
+        .and_then(Entry::head)
+        .and_then(Head::branch)
+        .zip(repo.key().root())
+        .and_then(|(branch, root)| m.pulls.for_branch(root, branch))
+        .map(|p| pull_spans(p, dim()));
+    let title = with_work(title, branch_extra, pull, width.saturating_sub(6));
     let corner = if let Focus::Agent(c) = m.focus()
         && let Some(windows) = m.squished(&c.name)
     {
@@ -595,7 +610,46 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         })
         .unwrap_or_default()
     };
-    (fit(title, width.saturating_sub(6)), corner)
+    (title, corner)
+}
+
+/// The title with the checkout's branch and pull request after it, in
+/// `room` columns. The title keeps its own columns first, then the pull
+/// request, and the branch takes what is left, cut with `…`.
+fn with_work(
+    mut title: Vec<Span<'static>>,
+    branch: Option<String>,
+    pull: Option<Vec<Span<'static>>>,
+    room: usize,
+) -> Vec<Span<'static>> {
+    let left = room.saturating_sub(line_width(&title));
+    let pull_width = pull.as_deref().map_or(0, line_width);
+    if line_width(&title) > room || pull_width > left {
+        return fit(title, room);
+    }
+    let for_branch = left - pull_width;
+    if let Some(branch) = branch
+        && for_branch >= WORK_SEPARATOR.chars().count() + BRANCH_MIN
+    {
+        let text = truncate_end(&branch, for_branch - WORK_SEPARATOR.chars().count());
+        title.push(Span::styled(format!("{WORK_SEPARATOR}{text}"), dim()));
+    }
+    title.extend(pull.into_iter().flatten());
+    title
+}
+
+const WORK_SEPARATOR: &str = " · ";
+
+/// ` #N`, then `merged` or `closed` DIM unless the pull request is open.
+fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
+    let state = match p.state {
+        PullRequestState::Open => None,
+        PullRequestState::Merged => Some(" merged"),
+        PullRequestState::Closed => Some(" closed"),
+    };
+    std::iter::once(Span::styled(format!(" #{}", p.pr.number), number))
+        .chain(state.map(|s| Span::styled(s, dim())))
+        .collect()
 }
 
 fn centered(frame: &mut Frame<'_>, area: Rect, lines: Vec<Line<'_>>) {
@@ -987,33 +1041,93 @@ fn draw_query_list(
     offset
 }
 
-fn draw_switcher(frame: &mut Frame<'_>, m: &Model, query: &Query) -> Option<usize> {
+/// An agent's row: its name, then its branch and pull request number DIM
+/// (with `merged` or `closed` when it isn't open),
+/// and its repo on the right when the name isn't the repo's. The branch
+/// yields first when the row is short. The field the query matched is
+/// marked: the name's or branch's matched characters, or the number for a
+/// match on the pull request.
+fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Option<usize> {
     let snapshot = m.snapshot()?;
-    let items: Vec<Item<'_>> = switcher_matches(m, &query.text)
-        .into_iter()
-        .filter_map(|name| snapshot.entry(&name))
-        .map(|(repo, entry)| {
-            let status = m.status(entry);
-            let mut left = vec![glyph(&status, m.clock.wall), Span::raw(" ")];
-            left.extend(highlighted(
-                entry.name().as_str(),
-                &query.text,
-                name_style(&status, false),
-            ));
-            let mut right = Vec::new();
-            if let EntryKind::Main { head, .. } = entry.kind() {
-                if let Head::Branch(branch) = head {
-                    left.push(Span::styled(format!(" {branch}"), dim()));
-                }
-            } else if repo.name() != entry.name().as_str() {
-                right.push(Span::styled(repo.name().into_owned(), dim()));
+    let query = &switcher.query;
+    let width = usize::from(centred(frame, 60, 5).width).saturating_sub(QUERY_ROW_INSET);
+    let rows = switcher::rows(m, switcher);
+    let verb = query.pick(&rows).and_then(SwitchRow::verb);
+    let items: Vec<Item<'_>> = rows
+        .iter()
+        .filter_map(|row| match row {
+            SwitchRow::Agent { name, field } => {
+                let (repo, entry) = snapshot.entry(name)?;
+                Some(switcher_row(m, repo, entry, *field, &query.text, width))
             }
-            (left, right)
+            SwitchRow::Finding(pr) => Some((
+                vec![Span::styled(
+                    format!("finding the branch of #{}", pr.number),
+                    dim(),
+                )],
+                Vec::new(),
+            )),
+            SwitchRow::Checkout(pr) => Some((
+                vec![Span::raw(format!("check out #{}", pr.number))],
+                vec![Span::styled("no agent on it", dim())],
+            )),
         })
         .collect();
-    let verb = (!items.is_empty()).then_some("switch");
     Some(draw_query_list(frame, "Switch", verb, query, items))
 }
+
+fn switcher_row<'a>(
+    m: &'a Model,
+    repo: &'a Repo,
+    entry: &'a Entry,
+    field: SearchField,
+    query: &str,
+    width: usize,
+) -> Item<'a> {
+    let found = Searchable::of(m, repo, entry);
+    let status = m.status(entry);
+    let name_style = name_style(&status, false);
+    let mut left = vec![glyph(&status, m.clock.wall), Span::raw(" ")];
+    left.extend(match field {
+        SearchField::Name => highlighted(entry.name().as_str(), query, name_style),
+        _ => vec![Span::styled(entry.name().as_str(), name_style)],
+    });
+    let number: Vec<Span<'a>> = found.pull.map_or_else(Vec::new, |p| {
+        let style = match field {
+            SearchField::Number | SearchField::Title | SearchField::Url => {
+                accent().add_modifier(Modifier::BOLD)
+            }
+            _ => dim(),
+        };
+        pull_spans(p, style)
+    });
+    let right: Vec<Span<'a>> = (repo.name() != entry.name().as_str())
+        .then(|| Span::styled(repo.name().into_owned(), dim()))
+        .into_iter()
+        .collect();
+    if let Some(branch) = found.branch {
+        let room = width
+            .saturating_sub(line_width(&left) + 1)
+            .saturating_sub(line_width(&number))
+            .saturating_sub(line_width(&right) + usize::from(!right.is_empty()));
+        let branch = truncate_end(branch.as_str(), room);
+        if room >= BRANCH_MIN {
+            left.push(Span::raw(" "));
+            left.extend(match field {
+                SearchField::Branch => highlighted_owned(&branch, query)
+                    .into_iter()
+                    .map(|s| s.patch_style(dim()))
+                    .collect(),
+                _ => vec![Span::styled(branch, dim())],
+            });
+        }
+    }
+    left.extend(number);
+    (left, right)
+}
+
+/// Columns a branch needs to be worth showing cut.
+const BRANCH_MIN: usize = 4;
 
 /// Every row says where its repo is (DIM), since a name alone can't tell
 /// two clones apart, and a listed row its live count before that. A typed

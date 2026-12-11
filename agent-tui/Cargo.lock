@@ -43,6 +43,7 @@ name = "agent-git"
 version = "0.1.0"
 dependencies = [
  "agent-core",
+ "serde_json",
  "tempfile",
 ]
 

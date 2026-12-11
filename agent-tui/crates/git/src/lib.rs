@@ -7,14 +7,16 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_core::model::{Head, Worktree};
-use agent_core::names::{BranchName, NameError, PullRequest};
+use agent_core::names::{self, BranchName, NameError, PullRequest};
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    Added, BranchLog, BranchState, Branches, Change, ChangeKind, Checkout, Compared, DiffBase,
-    Edit, Fetch, FileDiff, FileState, Forge, Lines, LocalBranch, PullRequestHead, RemoteBranch,
-    RemoteRef, RepoWorktrees, TrackedState, Uncommitted, Vcs, WorktreeFacts, WorktreeStart,
+    Added, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind, Checkout,
+    Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError, LocalBranch,
+    PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees, TrackedState,
+    Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
+use serde_json::Value;
 
 /// A diff over this many lines keeps only the first of them.
 const DIFF_LINES: usize = 5000;
@@ -51,6 +53,216 @@ impl Forge for GitHub {
             detail,
         })
     }
+
+    fn branch_pull_requests(
+        &self,
+        repo: &RepoRoot,
+        branches: &[BranchName],
+    ) -> Result<Vec<BranchPullRequest>, ListError> {
+        let mut found = Vec::new();
+        for chunk in branches.chunks(BRANCHES_PER_QUERY) {
+            found.extend(ask_about_branches(repo, chunk)?);
+        }
+        Ok(found)
+    }
+}
+
+/// How long asking about a repo's branches may take.
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Branches asked about in one `gh api graphql` call, to keep each query
+/// well inside GitHub's limits on a query's cost.
+const BRANCHES_PER_QUERY: usize = 50;
+/// Pull requests read per branch name. Forks open theirs from branches of
+/// the same name, so the repo's own may not be the newest.
+const PULLS_PER_BRANCH: usize = 10;
+const PULL_FIELDS: &str = "number title url state isCrossRepository headRefName";
+
+fn ask_about_branches(
+    repo: &RepoRoot,
+    branches: &[BranchName],
+) -> Result<Vec<BranchPullRequest>, ListError> {
+    let query = BranchQuery::of(branches);
+    let mut cmd = process::quiet("gh");
+    cmd.current_dir(repo.path())
+        .args(["api", "graphql"])
+        .args(["-F", "owner={owner}", "-F", "name={repo}"])
+        .args(["-f", &format!("query={}", query.text)]);
+    for (variable, branch) in &query.variables {
+        cmd.args(["-f", &format!("{variable}={branch}")]);
+    }
+    let out = process::output_within(&mut cmd, GH_TIMEOUT).map_err(|error| ListError {
+        kind: match &error {
+            CommandError::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+                Unlisted::NoTool
+            }
+            _ => Unlisted::Unreachable,
+        },
+        error,
+    })?;
+    match parse_branch_pull_requests(&String::from_utf8_lossy(&out.stdout), branches) {
+        Ok(found) => Ok(found),
+        Err(_) if !out.status.success() => Err(ListError {
+            kind: unlisted_by(&String::from_utf8_lossy(&out.stderr)),
+            error: process::failed(&cmd, &out),
+        }),
+        Err(detail) => Err(ListError {
+            kind: Unlisted::Unreadable,
+            error: CommandError::Parse {
+                command: "gh api graphql".into(),
+                detail,
+            },
+        }),
+    }
+}
+
+/// What `gh` says when the repo has no GitHub remote to ask about.
+fn unlisted_by(stderr: &str) -> Unlisted {
+    if stderr.contains("no git remotes found")
+        || stderr.contains("remotes configured for this repository point to a known GitHub host")
+    {
+        Unlisted::NotHosted
+    } else {
+        Unlisted::Unreachable
+    }
+}
+
+/// One GraphQL query asking for the pull requests of `branches`, the `i`th
+/// under the alias `b<i>`: a `pr/N` branch as pull request N, any other by
+/// the head branch its pull requests were opened from.
+#[derive(Debug, PartialEq, Eq)]
+struct BranchQuery {
+    text: String,
+    /// `-f` values: each head branch, by its variable's name.
+    variables: Vec<(String, String)>,
+}
+
+impl BranchQuery {
+    fn of(branches: &[BranchName]) -> Self {
+        let mut declared = vec!["$owner: String!".to_string(), "$name: String!".to_string()];
+        let mut fields = Vec::new();
+        let mut variables = Vec::new();
+        for (i, branch) in branches.iter().enumerate() {
+            let alias = format!("b{i}");
+            match reviewed_pull_request(branch).map(i32::try_from) {
+                Some(Ok(number)) => {
+                    fields.push(format!(
+                        "{alias}: pullRequest(number: {number}) {{ {PULL_FIELDS} }}"
+                    ));
+                }
+                Some(Err(_)) => {}
+                None => {
+                    declared.push(format!("${alias}: String!"));
+                    fields.push(format!(
+                        "{alias}: pullRequests(headRefName: ${alias}, first: {PULLS_PER_BRANCH}, \
+                         orderBy: {{field: CREATED_AT, direction: DESC}}, \
+                         states: [OPEN, MERGED, CLOSED]) {{ nodes {{ {PULL_FIELDS} }} }}"
+                    ));
+                    variables.push((alias, branch.as_str().to_string()));
+                }
+            }
+        }
+        Self {
+            text: format!(
+                "query({}) {{ repository(owner: $owner, name: $name) {{ {} }} }}",
+                declared.join(", "),
+                fields.join(" ")
+            ),
+            variables,
+        }
+    }
+}
+
+/// The answer to a [`BranchQuery`] for `branches`: each branch's open pull
+/// request if it has one, else its newest. An alias that is null or absent
+/// is a branch with none, and a pull request number GitHub can't find is
+/// the only error it may come with.
+fn parse_branch_pull_requests(
+    text: &str,
+    branches: &[BranchName],
+) -> Result<Vec<BranchPullRequest>, String> {
+    let answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(errors) = answer.get("errors").and_then(Value::as_array)
+        && let Some(error) = errors
+            .iter()
+            .find(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
+    {
+        return Err(format!("GitHub said {error}"));
+    }
+    let repository = answer
+        .pointer("/data/repository")
+        .filter(|r| r.is_object())
+        .ok_or_else(|| format!("no repository in {text:?}"))?;
+    let mut found = Vec::new();
+    for (i, branch) in branches.iter().enumerate() {
+        let candidates = match repository.get(format!("b{i}")) {
+            None | Some(Value::Null) => continue,
+            Some(field) => match field.get("nodes") {
+                Some(Value::Array(nodes)) => nodes.iter().collect(),
+                Some(other) => {
+                    return Err(format!("expected a list of pull requests, got {other}"));
+                }
+                None => vec![field],
+            },
+        };
+        let mut from_branch = Vec::new();
+        for node in candidates {
+            let pull = parse_pull_request_node(node)?;
+            if &pull.local_branch() == branch {
+                from_branch.push(pull);
+            }
+        }
+        let open = from_branch
+            .iter()
+            .position(|p| p.state == PullRequestState::Open);
+        if let Some(chosen) = open.or((!from_branch.is_empty()).then_some(0)) {
+            found.push(from_branch.swap_remove(chosen));
+        }
+    }
+    Ok(found)
+}
+
+fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
+    let text = |key: &str| {
+        node.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("expected {key} in {node}"))
+    };
+    let number = node
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("expected a number in {node}"))?;
+    let cross_repository = node
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("expected isCrossRepository in {node}"))?;
+    let state = match text("state")? {
+        "OPEN" => PullRequestState::Open,
+        "MERGED" => PullRequestState::Merged,
+        "CLOSED" => PullRequestState::Closed,
+        other => return Err(format!("unknown pull request state {other:?}")),
+    };
+    let url = text("url")?;
+    let pr = match url.parse() {
+        Ok(names::Checkout::PullRequest(pr)) => pr,
+        Ok(names::Checkout::Branch(_)) | Err(_) => {
+            return Err(format!("expected a pull request link, got {url:?}"));
+        }
+    };
+    if pr.number != number {
+        return Err(format!("{url} isn't pull request {number}"));
+    }
+    Ok(BranchPullRequest {
+        pr,
+        head: PullRequestHead {
+            branch: text("headRefName")?
+                .parse()
+                .map_err(|e: NameError| e.to_string())?,
+            cross_repository,
+        },
+        state,
+        title: text("title")?.to_string(),
+        url: url.to_string(),
+    })
 }
 
 /// `<branch>\t<true|false>`, as `gh --jq @tsv` prints it.
@@ -785,6 +997,10 @@ impl Vcs for Git {
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
         process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
     }
+
+    fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
+        Self::default_base(repo.path())
+    }
 }
 
 /// Undoes git's quoting of a path with a quote, backslash or control
@@ -942,6 +1158,151 @@ fn parse_diff(out: &str, keep: usize, cut: bool) -> Option<FileDiff> {
 mod tests {
     use super::*;
     use agent_core::ports::Readiness;
+
+    fn branch(name: &str) -> BranchName {
+        name.parse().expect("parses")
+    }
+
+    fn node(number: u64, branch: &str, state: &str, cross: bool) -> String {
+        format!(
+            r#"{{"number":{number},"title":"T {number}","url":"https://github.com/acme/api/pull/{number}","state":"{state}","isCrossRepository":{cross},"headRefName":"{branch}"}}"#
+        )
+    }
+
+    #[test]
+    fn a_query_asks_for_each_head_branch_by_variable_and_each_pr_branch_by_number() {
+        let query = BranchQuery::of(&[branch("fix-login"), branch("pr/7"), branch("123")]);
+        assert_eq!(
+            query.variables,
+            [
+                ("b0".to_string(), "fix-login".to_string()),
+                ("b2".to_string(), "123".to_string())
+            ]
+        );
+        assert!(
+            query
+                .text
+                .starts_with("query($owner: String!, $name: String!, $b0: String!, $b2: String!) { repository(owner: $owner, name: $name) { "),
+            "{}",
+            query.text
+        );
+        assert!(query.text.contains(
+            "b0: pullRequests(headRefName: $b0, first: 10, orderBy: {field: CREATED_AT, direction: DESC}, states: [OPEN, MERGED, CLOSED]) { nodes { number title url state isCrossRepository headRefName } }"
+        ), "{}", query.text);
+        assert!(
+            query.text.contains(
+                "b1: pullRequest(number: 7) { number title url state isCrossRepository headRefName }"
+            ),
+            "{}",
+            query.text
+        );
+    }
+
+    #[test]
+    fn a_pr_branch_past_what_github_numbers_is_not_asked_about() {
+        let query = BranchQuery::of(&[branch("pr/99999999999")]);
+        assert!(!query.text.contains("b0"), "{}", query.text);
+    }
+
+    #[test]
+    fn branches_are_asked_about_in_chunks() {
+        let branches: Vec<BranchName> = (0..=BRANCHES_PER_QUERY)
+            .map(|i| branch(&format!("b-{i}")))
+            .collect();
+        let chunks: Vec<BranchQuery> = branches
+            .chunks(BRANCHES_PER_QUERY)
+            .map(BranchQuery::of)
+            .collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].variables.len(), BRANCHES_PER_QUERY);
+        assert_eq!(
+            chunks[1].variables,
+            [("b0".to_string(), format!("b-{BRANCHES_PER_QUERY}"))]
+        );
+    }
+
+    #[test]
+    fn each_branch_gets_its_open_pull_request_over_a_newer_merged_one() {
+        let text = format!(
+            r#"{{"data":{{"repository":{{"b0":{{"nodes":[{},{}]}},"b1":{{"nodes":[]}},"b2":{{"nodes":[{},{}]}}}}}}}}"#,
+            node(20, "fix", "MERGED", false),
+            node(10, "fix", "OPEN", false),
+            node(31, "old", "CLOSED", false),
+            node(30, "old", "MERGED", false),
+        );
+        let found =
+            parse_branch_pull_requests(&text, &[branch("fix"), branch("none"), branch("old")])
+                .expect("parses");
+        let got: Vec<(u64, PullRequestState)> =
+            found.iter().map(|p| (p.pr.number, p.state)).collect();
+        assert_eq!(
+            got,
+            [(10, PullRequestState::Open), (31, PullRequestState::Closed)],
+            "with none open, the newest"
+        );
+        assert_eq!(found[0].title, "T 10");
+        assert_eq!(found[0].pr.slug(), "acme/api");
+    }
+
+    #[test]
+    fn a_forks_pull_request_from_a_branch_of_the_same_name_is_not_the_branchs() {
+        let text = format!(
+            r#"{{"data":{{"repository":{{"b0":{{"nodes":[{}]}}}}}}}}"#,
+            node(40, "fix", "OPEN", true),
+        );
+        assert_eq!(
+            parse_branch_pull_requests(&text, &[branch("fix")]),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_pr_branch_is_its_forks_pull_request_and_one_github_cant_find_is_none() {
+        let text = format!(
+            r#"{{"data":{{"repository":{{"b0":{},"b1":null}}}},"errors":[{{"type":"NOT_FOUND","path":["repository","b1"],"message":"Could not resolve to a PullRequest with the number of 8."}}]}}"#,
+            node(7, "main", "OPEN", true),
+        );
+        let found =
+            parse_branch_pull_requests(&text, &[branch("pr/7"), branch("pr/8")]).expect("parses");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].local_branch(), branch("pr/7"));
+    }
+
+    #[test]
+    fn an_answer_with_other_errors_or_no_repository_is_unreadable() {
+        for text in [
+            r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"slow down"}]}"#,
+            r#"{"data":{"repository":null}}"#,
+            r#"{"data":{"repository":{"b0":{"nodes":[{"number":1}]}}}}"#,
+            "not json",
+        ] {
+            assert!(
+                parse_branch_pull_requests(text, &[branch("fix")]).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_whose_link_disagrees_with_its_number_is_unreadable() {
+        let text = r#"{"data":{"repository":{"b0":{"nodes":[{"number":8,"title":"t","url":"https://github.com/acme/api/pull/7","state":"OPEN","isCrossRepository":false,"headRefName":"fix"}]}}}}"#;
+        assert!(parse_branch_pull_requests(text, &[branch("fix")]).is_err());
+    }
+
+    #[test]
+    fn a_repo_with_no_github_remote_is_not_hosted_and_anything_else_unreachable() {
+        assert_eq!(unlisted_by("no git remotes found\n"), Unlisted::NotHosted);
+        assert_eq!(
+            unlisted_by(
+                "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`"
+            ),
+            Unlisted::NotHosted
+        );
+        assert_eq!(
+            unlisted_by("error connecting to api.github.com"),
+            Unlisted::Unreachable
+        );
+    }
 
     #[test]
     fn fetching_a_ref_origin_lacks_is_nothing_fetched_not_a_failure() {

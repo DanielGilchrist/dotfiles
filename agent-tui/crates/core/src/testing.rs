@@ -13,12 +13,13 @@ use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, Session
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
-    AgentRecord, Attachment, BranchLog, BranchState, Branches, Change, Checkout, ClientControl,
-    Compared, DiffBase, Extent, Fetch, FileDiff, Forge, Harness, HarnessError, HarnessId,
-    Harnesses, Hint, HostError, LaunchCtx, Listing, Liveness, LocalBranch, Lookup, Observation,
-    PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch, Rendering, RepoWorktrees,
-    Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor,
-    SurvivorState, TranscriptStamp, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
+    AgentRecord, Attachment, BranchLog, BranchPullRequest, BranchState, Branches, Change, Checkout,
+    ClientControl, Compared, DiffBase, Extent, Fetch, FileDiff, Forge, Harness, HarnessError,
+    HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError, Listing, Liveness, LocalBranch,
+    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
+    RemoteRef, Rendering, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop,
+    Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs,
+    WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -70,6 +71,8 @@ pub struct FakeVcs {
     /// Listing the worktrees fails, as when git can't run.
     pub listing_fails: Mutex<bool>,
     pub branch_names: Mutex<Branches>,
+    /// Origin's default branch.
+    pub trunk: Mutex<Option<RemoteRef>>,
 }
 
 impl FakeVcs {
@@ -89,6 +92,7 @@ impl FakeVcs {
             offline: Mutex::default(),
             listing_fails: Mutex::default(),
             branch_names: Mutex::default(),
+            trunk: Mutex::default(),
         }
     }
 
@@ -195,6 +199,10 @@ impl Vcs for FakeVcs {
         Ok(())
     }
 
+    fn trunk(&self, _: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
+        Ok(self.trunk.lock().expect("lock").clone())
+    }
+
     fn branches(&self, _: &RepoRoot) -> Result<Branches, CommandError> {
         Ok(self.branch_names.lock().expect("lock").clone())
     }
@@ -292,9 +300,13 @@ impl Vcs for FakeVcs {
 }
 
 #[derive(Default)]
-/// Pull requests and the heads behind them.
+/// Pull requests and the heads behind them, and each repo's pull requests by
+/// branch. A repo with none set isn't hosted.
 pub struct FakeForge {
     pub heads: Mutex<HashMap<PullRequest, PullRequestHead>>,
+    pub by_branch: Mutex<HashMap<RepoRoot, Vec<BranchPullRequest>>>,
+    /// The branches each ask was for, in order.
+    pub asked: Mutex<Vec<Vec<BranchName>>>,
 }
 
 impl Forge for FakeForge {
@@ -309,6 +321,30 @@ impl Forge for FakeForge {
                 status: "exit status: 1".into(),
                 stderr: format!("no pull request {pr}"),
             })
+    }
+
+    fn branch_pull_requests(
+        &self,
+        repo: &RepoRoot,
+        branches: &[BranchName],
+    ) -> Result<Vec<BranchPullRequest>, ListError> {
+        self.asked.lock().expect("lock").push(branches.to_vec());
+        let known = self.by_branch.lock().expect("lock");
+        let Some(prs) = known.get(repo) else {
+            return Err(ListError {
+                kind: Unlisted::NotHosted,
+                error: CommandError::Failed {
+                    command: "gh api graphql".into(),
+                    status: "exit status: 1".into(),
+                    stderr: "no git remotes found".into(),
+                },
+            });
+        };
+        Ok(prs
+            .iter()
+            .filter(|pr| branches.contains(&pr.local_branch()))
+            .cloned()
+            .collect())
     }
 }
 

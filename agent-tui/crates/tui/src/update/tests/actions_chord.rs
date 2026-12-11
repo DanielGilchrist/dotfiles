@@ -124,7 +124,7 @@ fn the_chord_is_off_by_default_and_then_goes_to_the_agent() {
 #[test]
 fn it_does_nothing_while_an_overlay_or_the_peek_is_open() {
     let mut m = on(AGENT);
-    m.overlay = Overlay::Switcher(Query::default());
+    m.overlay = Overlay::Switcher(crate::switcher::Switcher::default());
     update(&mut m, chord());
     assert!(matches!(m.overlay, Overlay::Switcher(_)));
 

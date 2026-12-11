@@ -571,3 +571,110 @@ pub fn restart_approval(
 pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fleet {
     agent_core::ops::plan_restarts(world.svc()).expect("plans")
 }
+
+fn on_branch(path: &str, branch: &str) -> Worktree {
+    Worktree {
+        path: path.into(),
+        head: Head::Branch(branch.parse().expect("parses")),
+    }
+}
+
+fn live(agent: &str, cwd: &str) -> SessionInfo {
+    SessionInfo {
+        name: name(agent),
+        status: SessionStatus::Live {
+            cwd: Some(cwd.into()),
+        },
+    }
+}
+
+/// `api` has `auth` on `fix-login`, `billing` on `chore/invoices` and
+/// `review` on `pr/7`. `web` has `login`, also on a `fix-login` of its own.
+pub fn on_branches() -> Model {
+    let mut m = model("/elsewhere");
+    update(
+        &mut m,
+        Msg::Snapshot(Ok((branches_with_auth_on("fix-login"), Vec::new()))),
+    );
+    m
+}
+
+/// [`on_branches`]'s fleet, with `auth` on `auth_branch`.
+pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
+    let observation = Observation {
+        sessions: vec![
+            live("auth", "/w/api/auth"),
+            live("billing", "/w/api/billing"),
+            live("review", "/w/api/review"),
+            live("login", "/w/web/login"),
+        ],
+        repos: vec![
+            (
+                RepoRoot::new("/src/api".into()).expect("absolute"),
+                RepoWorktrees {
+                    main: wt("/src/api"),
+                    linked: vec![
+                        on_branch("/w/api/auth", auth_branch),
+                        on_branch("/w/api/billing", "chore/invoices"),
+                        on_branch("/w/api/review", "pr/7"),
+                    ],
+                },
+            ),
+            (
+                RepoRoot::new("/src/web".into()).expect("absolute"),
+                RepoWorktrees {
+                    main: wt("/src/web"),
+                    linked: vec![on_branch("/w/web/login", "fix-login")],
+                },
+            ),
+        ],
+        warnings: Vec::new(),
+    };
+    assemble(
+        &observation,
+        &Layout::new("/w".into()).expect("absolute"),
+        &[],
+        agent_core::testing::NAME_LIMIT,
+    )
+    .0
+}
+
+/// An open pull request on `acme/api`.
+pub fn open_pull_request(
+    number: u64,
+    branch: &str,
+    cross_repository: bool,
+    title: &str,
+) -> agent_core::ports::BranchPullRequest {
+    pull_request(
+        number,
+        branch,
+        cross_repository,
+        agent_core::ports::PullRequestState::Open,
+        title,
+    )
+}
+
+/// A pull request on `acme/api`.
+pub fn pull_request(
+    number: u64,
+    branch: &str,
+    cross_repository: bool,
+    state: agent_core::ports::PullRequestState,
+    title: &str,
+) -> agent_core::ports::BranchPullRequest {
+    agent_core::ports::BranchPullRequest {
+        pr: agent_core::names::PullRequest {
+            owner: "acme".into(),
+            repo: "api".into(),
+            number,
+        },
+        head: agent_core::ports::PullRequestHead {
+            branch: branch.parse().expect("parses"),
+            cross_repository,
+        },
+        state,
+        title: title.into(),
+        url: format!("https://github.com/acme/api/pull/{number}"),
+    }
+}

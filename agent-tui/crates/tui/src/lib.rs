@@ -10,6 +10,7 @@ mod output;
 mod palette;
 pub mod probe;
 mod review;
+mod switcher;
 mod touched;
 mod track;
 mod tree;
@@ -555,6 +556,7 @@ impl Runtime {
                     edit,
                 } => self.workers.suggest_name(prompt, harness, edit),
                 Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
+                Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
                 Effect::Attach { name, ticket } => {
                     let spec = self.backend.host.attach(&name, self.backend.attachment);
                     let result = self.connect(m, &name, spec, ticket);

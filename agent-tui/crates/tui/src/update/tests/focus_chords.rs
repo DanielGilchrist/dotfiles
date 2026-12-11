@@ -251,7 +251,7 @@ fn the_user_can_walk_the_list_and_enter_another_agent_with_the_two_chords() {
 fn both_chords_are_inert_while_an_overlay_or_the_peek_is_open() {
     for chord in [left, right] {
         let mut m = typing();
-        m.overlay = Overlay::Switcher(Query::default());
+        m.overlay = Overlay::Switcher(crate::switcher::Switcher::default());
         update(&mut m, chord());
         assert!(matches!(m.overlay, Overlay::Switcher(_)));
         assert_eq!(mode(&m), Some(Mode::Agent));

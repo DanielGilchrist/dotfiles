@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +18,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{
-    ActivityDetail, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint, HostError, Log,
-    Observation, Place, Probe, Rendering, TranscriptStamp, Window,
+    ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
+    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, TranscriptStamp, Window,
 };
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -29,6 +29,7 @@ use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
     RepoChoice, Ticket,
 };
+use crate::switcher::{PullAsk, Unavailable};
 
 /// How much of a failed action's stderr is read for its last line.
 const STDERR_TAIL: u64 = 64 * 1024;
@@ -105,7 +106,13 @@ pub enum Msg {
     /// about is from, or why it couldn't.
     PullRequestBranch {
         ticket: Ticket,
-        result: Result<BranchName, Cause>,
+        result: Result<PullRequestHead, Cause>,
+    },
+    /// The pull requests of the agents' branches in the repo at `repo`, or
+    /// why they couldn't be asked for.
+    PullRequests {
+        repo: RepoRoot,
+        result: Result<Vec<BranchPullRequest>, Unavailable>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
     NameSuggested {
@@ -370,6 +377,7 @@ pub struct Workers {
     documents: Arc<DocumentReader>,
     namer: Arc<Namer>,
     heads: Arc<HeadLookups>,
+    pulls: Arc<PullLists>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -445,6 +453,12 @@ impl Workers {
     /// lookup is answered.
     pub fn look_up_branch(&self, pr: PullRequest, ticket: Ticket) {
         self.heads.request((), (pr, ticket));
+    }
+
+    /// Asks the forge for the pull requests of the agents' branches in a
+    /// repo.
+    pub fn list_pull_requests(&self, ask: PullAsk) {
+        self.pulls.request(ask.repo, ask.branches);
     }
 }
 
@@ -784,11 +798,31 @@ fn spawn_head_lookups(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<HeadLoo
             result: backend
                 .forge
                 .pull_request_head(&pr)
-                .map(|head| head.branch)
                 .map_err(|e| Cause::of(&e)),
         },
         msgs,
     )
+}
+
+/// Asks for the pull requests of repos' agent branches, one thread per slow
+/// repo at most.
+type PullLists = Queue<RepoRoot, BTreeSet<BranchName>>;
+
+/// Threads listing pull requests.
+const PULL_LISTERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLists> {
+    spawn_readers(backend, msgs, PULL_LISTERS, |backend, root, branches| {
+        vec![Msg::PullRequests {
+            repo: root.clone(),
+            result: ops::branch_pull_requests(backend.services(), root, &branches).map_err(|e| {
+                Unavailable {
+                    kind: e.kind,
+                    cause: Cause::of(&e),
+                }
+            }),
+        }]
+    })
 }
 
 /// Answers requests on one thread of its own. A request still waiting when
@@ -961,6 +995,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         )
     };
     let heads = spawn_head_lookups(&backend, &msgs);
+    let pulls = spawn_pull_listers(&backend, &msgs);
     let (restarts, restarts_rx) = mpsc::channel::<Restart>();
     let stopping = Arc::new(AtomicBool::new(false));
     let restarter = spawn_restarter(Arc::clone(&backend), msgs.clone(), restarts_rx, &stopping);
@@ -978,6 +1013,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         documents,
         namer,
         heads,
+        pulls,
         lookouts,
         refresh,
         worker: Some(worker),

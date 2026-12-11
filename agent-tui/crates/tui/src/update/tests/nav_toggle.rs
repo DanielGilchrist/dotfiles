@@ -162,7 +162,7 @@ fn the_escape_hatch_only_leaves_and_never_enters() {
 #[test]
 fn the_nav_key_is_inert_while_an_overlay_or_the_peek_is_open() {
     let mut m = shown();
-    m.overlay = Overlay::Switcher(Query::default());
+    m.overlay = Overlay::Switcher(crate::switcher::Switcher::default());
     update(&mut m, nav());
     assert_eq!(mode(&m), Some(Mode::Nav));
 

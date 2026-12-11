@@ -1038,7 +1038,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| Some(if s.ctx == Ctx::Agents { 6 } else { 4 })),
         Say("switch"),
-        "Fuzzy switcher over every agent. Enter selects the pick and shows it in [0]. ⏎ or i then enters it.",
+        "Fuzzy switcher over every agent, by name, repo, branch or open PR (number, title or a pasted link). Enter selects the pick and shows it in [0]. ⏎ or i then enters it.",
     )
     .with(&["/"]),
     Binding::new(

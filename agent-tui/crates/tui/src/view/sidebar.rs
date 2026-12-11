@@ -3595,7 +3595,10 @@ mod tests {
         assert!(asking.contains("looking up the PR's branch"), "{asking}");
         let found = screen(crate::model::HeadLookup::Found {
             pr: pr.clone(),
-            branch: "feature/x".parse().expect("parses"),
+            head: agent_core::ports::PullRequestHead {
+                branch: "feature/x".parse().expect("parses"),
+                cross_repository: false,
+            },
         });
         assert!(found.contains("pr-482-feature-x"), "{found}");
         assert!(found.contains("from the PR's branch"), "{found}");
@@ -3633,13 +3636,229 @@ mod tests {
         assert!(warned[0].iter().all(|c| c.fg == Color::Rgb(3, 3, 3)));
     }
 
+    fn switcher_on_branches(query: &str) -> Model {
+        switcher_with_pull_requests(
+            query,
+            vec![crate::fixtures::open_pull_request(
+                69181,
+                "fix-login",
+                false,
+                "Refresh tokens on 401",
+            )],
+        )
+    }
+
+    fn switcher_with_pull_requests(
+        query: &str,
+        found: Vec<agent_core::ports::BranchPullRequest>,
+    ) -> Model {
+        let mut m = crate::fixtures::on_branches();
+        let now = m.clock;
+        crate::update::tick_at(&mut m, now);
+        crate::update::update(
+            &mut m,
+            crate::worker::Msg::PullRequests {
+                repo: agent_core::paths::RepoRoot::new("/src/api".into()).expect("absolute"),
+                result: Ok(found),
+            },
+        );
+        let mut switcher = crate::switcher::Switcher::default();
+        switcher.query.set_text(query.into());
+        m.overlay = Overlay::Switcher(switcher);
+        m
+    }
+
+    fn switcher_line(m: &mut Model, size: (u16, u16), holding: &str) -> String {
+        screen(&render(m, size))
+            .into_iter()
+            .find(|row| row.contains(holding))
+            .unwrap_or_else(|| panic!("a row holding {holding}"))
+    }
+
+    #[test]
+    fn a_switcher_row_shows_the_branch_and_pull_request_and_the_branch_yields_first() {
+        let mut m = switcher_on_branches("");
+        let wide = switcher_line(&mut m, (100, 30), "auth fix-login #69181");
+        assert!(wide.contains("api"), "{wide}");
+        let billing = switcher_line(&mut m, (100, 30), "billing chore/invoices ");
+        assert!(!billing.contains('#'), "no pull request: {billing}");
+
+        let narrow = switcher_line(&mut m, (34, 30), "#69181");
+        assert!(narrow.contains("auth"), "{narrow}");
+        assert!(!narrow.contains("fix-login"), "{narrow}");
+    }
+
+    #[test]
+    fn a_switcher_row_says_when_its_pull_request_was_merged_or_closed_in_dim() {
+        use agent_core::ports::PullRequestState::{Closed, Merged};
+        let mut m = switcher_with_pull_requests(
+            "",
+            vec![
+                crate::fixtures::open_pull_request(69181, "fix-login", false, "open"),
+                crate::fixtures::pull_request(60, "chore/invoices", false, Merged, "done"),
+                crate::fixtures::pull_request(7, "main", true, Closed, "dropped"),
+            ],
+        );
+        m.palette = SENTINEL;
+        let terminal = render(&mut m, (100, 30));
+        let rows = screen(&terminal);
+        let row = |holding: &str| {
+            rows.iter()
+                .find(|r| r.contains(holding))
+                .unwrap_or_else(|| panic!("a row holding {holding}: {rows:?}"))
+                .clone()
+        };
+        let open = row("auth fix-login #69181");
+        assert!(
+            !open.contains("merged") && !open.contains("closed"),
+            "{open}"
+        );
+        row("billing chore/invoices #60 merged");
+        row("review pr/7 #7 closed");
+        let buffer = terminal.backend().buffer();
+        let merged: Vec<_> = buffer
+            .content()
+            .windows(6)
+            .filter(|cells| cells.iter().map(Cell::symbol).collect::<String>() == "merged")
+            .collect();
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].iter().all(|c| c.fg == Color::Rgb(2, 2, 2)), "DIM");
+    }
+
+    fn pane_title_of(
+        agent: &str,
+        found: Vec<agent_core::ports::BranchPullRequest>,
+        width: u16,
+    ) -> String {
+        let mut m = switcher_with_pull_requests("", found);
+        m.overlay = Overlay::None;
+        m.set_cursor(Cursor::Entry(name(agent)));
+        let rows = screen(&render(&mut m, (width, 30)));
+        let row = rows
+            .iter()
+            .find(|r| r.contains("[0] "))
+            .unwrap_or_else(|| panic!("a title: {rows:?}"));
+        let start = row.find("[0] ").expect("found");
+        let tail = &row[start..];
+        tail.split(" ─")
+            .next()
+            .unwrap_or(tail)
+            .trim_end()
+            .to_string()
+    }
+
+    fn fix_login(
+        state: agent_core::ports::PullRequestState,
+    ) -> Vec<agent_core::ports::BranchPullRequest> {
+        vec![crate::fixtures::pull_request(
+            69181,
+            "fix-login",
+            false,
+            state,
+            "Refresh tokens",
+        )]
+    }
+
+    #[test]
+    fn the_title_adds_the_checkouts_branch_and_pull_request() {
+        use agent_core::ports::PullRequestState::{Merged, Open};
+        assert_eq!(
+            pane_title_of("auth", fix_login(Open), 140),
+            "[0] api / auth · fix-login #69181"
+        );
+        assert_eq!(
+            pane_title_of("auth", fix_login(Merged), 140),
+            "[0] api / auth · fix-login #69181 merged"
+        );
+        assert_eq!(
+            pane_title_of("billing", fix_login(Open), 140),
+            "[0] api / billing · chore/invoices"
+        );
+    }
+
+    #[test]
+    fn the_title_leaves_out_a_branch_that_is_the_name() {
+        let mut m = switcher_with_pull_requests("", Vec::new());
+        crate::update::update(
+            &mut m,
+            crate::worker::Msg::Snapshot(Ok((
+                crate::fixtures::branches_with_auth_on("auth"),
+                Vec::new(),
+            ))),
+        );
+        m.overlay = Overlay::None;
+        m.set_cursor(Cursor::Entry(name("auth")));
+        let rows = screen(&render(&mut m, (140, 30)));
+        assert!(
+            rows.iter().any(|r| r.contains("[0] api / auth ─")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_title_gives_up_its_branch_before_its_pull_request_before_its_name() {
+        use agent_core::ports::PullRequestState::Merged;
+        let mut seen: Vec<String> = Vec::new();
+        for width in 60..=100 {
+            let title = pane_title_of("auth", fix_login(Merged), width);
+            if seen.last() != Some(&title) {
+                seen.push(title);
+            }
+        }
+        let shapes: Vec<&str> = seen
+            .iter()
+            .map(|t| {
+                if t == "[0] api / auth" {
+                    "name"
+                } else if t == "[0] api / auth #69181 merged" {
+                    "pr"
+                } else if t == "[0] api / auth · fix-login #69181 merged" {
+                    "full"
+                } else if t.contains('…') && t.ends_with("#69181 merged") {
+                    "cut"
+                } else if t.starts_with("[0] api / au") {
+                    "narrower than the name"
+                } else {
+                    panic!("unexpected {t}")
+                }
+            })
+            .collect();
+        let mut compact = shapes.clone();
+        compact.dedup();
+        assert_eq!(compact, ["name", "pr", "cut", "full"], "{seen:?}");
+    }
+
+    #[test]
+    fn a_switcher_row_for_a_linked_pull_request_no_agent_is_on_offers_the_checkout() {
+        let mut m = switcher_on_branches("https://github.com/acme/api/pull/5");
+        let Overlay::Switcher(switcher) = &mut m.overlay else {
+            unreachable!()
+        };
+        switcher.head = crate::model::HeadLookup::Failed {
+            pr: agent_core::names::PullRequest {
+                owner: "acme".into(),
+                repo: "api".into(),
+                number: 5,
+            },
+            why: crate::cause::Cause::message("offline".into()),
+        };
+        let rows = screen(&render(&mut m, (100, 30))).join("\n");
+        assert!(rows.contains("check out #5"), "{rows}");
+        assert!(rows.contains("⏎ check out"), "{rows}");
+    }
+
     #[test]
     fn every_colour_comes_from_the_palette() {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 10] = [
+            let cases: [Surface; 11] = [
                 (Focused::Agents, |_| Overlay::None),
+                (Focused::Agents, |_| {
+                    let mut switcher = crate::switcher::Switcher::default();
+                    switcher.query.set_text("a".into());
+                    Overlay::Switcher(switcher)
+                }),
                 (Focused::activity(), |_| Overlay::None),
                 (Focused::Agents, |_| {
                     Overlay::Help(crate::model::HelpState::default())

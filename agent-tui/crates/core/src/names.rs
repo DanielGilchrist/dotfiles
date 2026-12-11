@@ -349,6 +349,20 @@ impl PullRequest {
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
+
+    pub fn link(&self) -> String {
+        format!("https://github.com/{}/pull/{}", self.slug(), self.number)
+    }
+
+    /// The same pull request: GitHub ignores the case of owners and repos.
+    pub fn same_as(&self, other: &PullRequest) -> bool {
+        self.number == other.number && self.is_in(&other.owner, &other.repo)
+    }
+
+    /// Whether it is in the repo `owner/repo`, ignoring case as GitHub does.
+    pub fn is_in(&self, owner: &str, repo: &str) -> bool {
+        self.owner.eq_ignore_ascii_case(owner) && self.repo.eq_ignore_ascii_case(repo)
+    }
 }
 
 impl fmt::Display for PullRequest {

@@ -1523,3 +1523,48 @@ fn an_interrupted_agent_whose_transcript_went_on_is_working_again() {
 }
 
 mod restart;
+
+fn branches(names: &[&str]) -> BTreeSet<BranchName> {
+    names.iter().map(|n| branch(n)).collect()
+}
+
+#[test]
+fn pull_requests_are_not_asked_for_origins_default_branch() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    *w.vcs.trunk.lock().expect("lock") = Some("origin/trunk".parse().expect("parses"));
+    w.forge
+        .by_branch
+        .lock()
+        .expect("lock")
+        .insert(repo.clone(), Vec::new());
+    branch_pull_requests(w.svc(), &repo, &branches(&["trunk", "main", "fix"])).expect("asks");
+    assert_eq!(
+        *w.forge.asked.lock().expect("lock"),
+        [vec![branch("fix"), branch("main")]]
+    );
+}
+
+#[test]
+fn with_no_default_branch_known_main_and_master_are_left_out() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    w.forge
+        .by_branch
+        .lock()
+        .expect("lock")
+        .insert(repo.clone(), Vec::new());
+    branch_pull_requests(w.svc(), &repo, &branches(&["main", "master", "fix"])).expect("asks");
+    assert_eq!(*w.forge.asked.lock().expect("lock"), [vec![branch("fix")]]);
+}
+
+#[test]
+fn only_the_default_branch_asks_the_forge_nothing() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    assert_eq!(
+        branch_pull_requests(w.svc(), &repo, &branches(&["main"])).expect("nothing to ask"),
+        []
+    );
+    assert!(w.forge.asked.lock().expect("lock").is_empty());
+}
