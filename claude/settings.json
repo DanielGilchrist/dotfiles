@@ -136,6 +136,7 @@
       "url": "https://mcp.sentry.dev/mcp"
     }
   },
+  "skipWorkflowUsageWarning": true,
   "modelSettings": {
     "claude-opus-5-5": {
       "autoCompactWindow": 1000000
