@@ -639,6 +639,37 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
     .0
 }
 
+/// `api` and `web` with their main checkouts live on `main`, both pinned.
+pub fn pinned_main_checkouts() -> Model {
+    let observation = Observation {
+        sessions: vec![live("api", "/src/api"), live("web", "/src/web")],
+        repos: ["api", "web"]
+            .into_iter()
+            .map(|repo| {
+                let root = format!("/src/{repo}");
+                (
+                    RepoRoot::new(root.clone().into()).expect("absolute"),
+                    RepoWorktrees {
+                        main: on_branch(&root, "main"),
+                        linked: Vec::new(),
+                    },
+                )
+            })
+            .collect(),
+        warnings: Vec::new(),
+    };
+    let snapshot = assemble(
+        &observation,
+        &Layout::new("/w".into()).expect("absolute"),
+        &[name("api"), name("web")],
+        agent_core::testing::NAME_LIMIT,
+    )
+    .0;
+    let mut m = model("/elsewhere");
+    update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    m
+}
+
 /// An open pull request on `acme/api`.
 pub fn open_pull_request(
     number: u64,

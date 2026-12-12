@@ -1217,6 +1217,9 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                 let beside = repo_name != entry.label();
                 let title = match place {
                     Placement::Solo => Title::Repo(repo_name),
+                    Placement::Pinned | Placement::Inbox if entry.is_main() => {
+                        Title::Repo(repo_name)
+                    }
                     Placement::Pinned if beside => Title::Pinned(repo_name),
                     Placement::Inbox if beside => Title::Inbox(repo_name),
                     Placement::Nested => Title::Child,
@@ -3275,6 +3278,22 @@ mod tests {
         };
         assert!(card("payroll-fix-3").ends_with('+'), "{rows:#?}");
         assert!(!card("auth-refresh-2").ends_with('+'), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_pinned_main_checkout_is_named_by_its_repo_then_its_branch() {
+        let mut m = crate::fixtures::pinned_main_checkouts();
+        m.show_view(Tab::Pinned);
+        let rows = screen(&render(&mut m, (120, 30)));
+        for repo in ["api", "web"] {
+            let row = rows
+                .iter()
+                .skip(1)
+                .find(|r| r.contains(&format!("{repo} main")))
+                .unwrap_or_else(|| panic!("{repo} listed by name\n{rows:#?}"));
+            let card = row.split("││").next().expect("a card");
+            assert_eq!(card.matches(repo).count(), 1, "{rows:#?}");
+        }
     }
 
     #[test]
