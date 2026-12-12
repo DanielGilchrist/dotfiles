@@ -91,3 +91,6 @@ agent-tui/target/
 
 # cursor
 cursor/
+
+# cagent
+cagent/
