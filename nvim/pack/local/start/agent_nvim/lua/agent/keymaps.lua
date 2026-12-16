@@ -39,6 +39,11 @@ function M.register()
   map("k", function () agent().kill_agent() end, "kill agent")
   map("d", function () agent().spawn_dev() end, "spawn dev server")
   map("b", function () agent().edit_scrollback() end, "scrollback in a buffer")
+  map("g", function () require("agent.generate").generate() end, "generate at cursor / rewrite selection", { "n", "x" })
+  map("G", function () require("agent.generate").follow_up() end, "follow up on hunk under cursor / last generation", { "n", "x" })
+  map("f", function () require("agent.generate").fix() end, "fix diagnostics on line")
+  map("h", function () require("agent.generate.picker").open() end, "pending hunks")
+  map("l", function () require("agent.generate").show_log() end, "last generation log")
 
   ---@param suffix string
   ---@param fn     fun()

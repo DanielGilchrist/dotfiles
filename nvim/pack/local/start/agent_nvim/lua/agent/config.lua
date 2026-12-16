@@ -9,13 +9,28 @@
 ---@field range_hl    string | nil      Optional highlight spanning the commented range
 ---@field editing_hl  string            Highlight for the lines being commented on while the editor is open
 
+---@class AgentGenerateKeys
+---@field accept      string Accept the hunk under the cursor
+---@field decline     string Decline the hunk under the cursor
+---@field accept_all  string Accept every hunk in the buffer
+---@field decline_all string Decline every hunk in the buffer
+---@field next        string Next hunk
+---@field prev        string Previous hunk
+
+---@class AgentGenerateConfig
+---@field model string            Claude model alias for inline generation
+---@field keys  AgentGenerateKeys Buffer-local keys while a buffer has pending hunks
+
 ---@class AgentConfig
 ---@field worktrees_dir         string            Path to the worktrees parent directory
 ---@field default_keymap_prefix string            Leader-prefixed key prefix for all bindings
 ---@field review                AgentReviewConfig
+---@field generate              AgentGenerateConfig
+local prefix = "<leader>a"
+
 local M = {
   worktrees_dir = vim.env.HOME .. "/worktrees",
-  default_keymap_prefix = "<leader>a",
+  default_keymap_prefix = prefix,
   review = {
     base = "fork",
     delivery = "file",
@@ -26,6 +41,17 @@ local M = {
     virt_hl = "Comment",
     range_hl = nil,
     editing_hl = "Visual"
+  },
+  generate = {
+    model = "sonnet",
+    keys = {
+      accept = prefix .. "y",
+      decline = prefix .. "x",
+      accept_all = prefix .. "Y",
+      decline_all = prefix .. "X",
+      next = "]h",
+      prev = "[h"
+    }
   }
 }
 

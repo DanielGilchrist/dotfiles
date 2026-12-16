@@ -1,0 +1,180 @@
+local util = require("agent.generate.util")
+
+---@class AgentGenerateTarget
+local M = {}
+
+local FIX_MAX_LINES = 20
+
+--- Where a pending deletion took lines out, as a gap point's mark.
+---@class agent.gen.GapTarget
+---@field kind "gap"
+---@field at   integer
+---@field edge "above" | "below"
+
+--- Positions are extmark ids, so edits made while the prompt is open move them.
+--- `replace` is a range mark ending at the start of the row after the lines,
+--- with both ends on the left: deleting the last of them shrinks it, and a
+--- line joined onto the last stays outside it. A line split off the end of
+--- the last one joins it.
+---@alias agent.gen.Target
+---| { kind: "insert", at: integer }
+---| agent.gen.GapTarget
+---| { kind: "replace", range: integer }
+
+--- Where a target is now, 0-based. New lines for a gap go before row
+--- `before`, which is the line count for an `below` gap.
+---@alias agent.gen.Anchor
+---| { kind: "insert", row: integer, col: integer }
+---| { kind: "gap", before: integer, edge: "above" | "below" }
+---| { kind: "replace", first: integer, last: integer }
+
+---@param t agent.gen.Target
+---@return string
+function M.here_label(t)
+  return t.kind == "replace" and "selection" or "cursor"
+end
+
+---@param t agent.gen.Target
+---@return integer extmark id on the target's first row
+function M.first_id(t)
+  if t.kind == "replace" then return t.range end
+  return t.at
+end
+
+---@param buf   integer
+---@param ns    integer
+---@param range integer
+---@return integer first, integer end_row, integer end_col where the range starts and ends
+local function range_rows(buf, ns, range)
+  local first, _, details = unpack(vim.api.nvim_buf_get_extmark_by_id(buf, ns, range, { details = true }))
+  assert(first and details, "agent: generation anchor lost")
+  return first, details.end_row, details.end_col
+end
+
+--- A range whose lines were all deleted leaves a gap where they were. One
+--- that ends partway along its first row had the next line joined onto its
+--- only line, which still holds the selected text.
+---@param buf   integer
+---@param ns    integer
+---@param range integer
+---@return agent.gen.Anchor
+local function lines_anchor(buf, ns, range)
+  local first, end_row, end_col = range_rows(buf, ns, range)
+  if end_row > first then return { kind = "replace", first = first, last = end_row - 1 } end
+  if end_col > 0 then return { kind = "replace", first = first, last = first } end
+  return { kind = "gap", before = first, edge = util.gap_point(buf, first).edge }
+end
+
+---@param buf integer
+---@param ns  integer
+---@param t   agent.gen.Target
+---@return agent.gen.Anchor
+function M.anchor(buf, ns, t)
+  if t.kind == "insert" then
+    local row, col = util.pos(buf, ns, t.at)
+    return { kind = "insert", row = row, col = col }
+  end
+  if t.kind == "gap" then
+    return { kind = "gap", before = util.gap_before(t.edge, (util.pos(buf, ns, t.at))), edge = t.edge }
+  end
+  return lines_anchor(buf, ns, t.range)
+end
+
+---@param a agent.gen.Anchor
+---@return integer first, integer last 0-based, inclusive: the rows it is on or, for a gap, next to
+function M.rows(a)
+  if a.kind == "insert" then return a.row, a.row end
+  if a.kind == "gap" then
+    local row = a.edge == "below" and a.before - 1 or a.before
+    return row, row
+  end
+  return a.first, a.last
+end
+
+---@param buf    integer
+---@param ns     integer
+---@param before integer 0-based, up to the line count
+---@return agent.gen.Target
+local function gap(buf, ns, before)
+  local p = util.gap_point(buf, before)
+  local id = vim.api.nvim_buf_set_extmark(buf, ns, p.row, p.col, { right_gravity = util.gap_gravity(p.edge) })
+  return { kind = "gap", at = id, edge = p.edge }
+end
+
+---@param buf   integer
+---@param ns    integer
+---@param first integer 0-based
+---@param last  integer 0-based, inclusive
+---@return agent.gen.Target
+local function replace_lines(buf, ns, first, last)
+  return {
+    kind = "replace",
+    range = vim.api.nvim_buf_set_extmark(buf, ns, first, 0, {
+      end_row = last + 1,
+      end_col = 0,
+      right_gravity = false,
+      end_right_gravity = false,
+      strict = false
+    })
+  }
+end
+
+---@return boolean
+function M.in_visual()
+  local mode = vim.fn.mode()
+  return mode == "v" or mode == "V" or mode == "\22"
+end
+
+---@param buf integer
+---@param ns  integer
+---@return agent.gen.Target
+local function selection(buf, ns)
+  local s, e = vim.fn.line("v") - 1, vim.fn.line(".") - 1
+  if s > e then s, e = e, s end
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  return replace_lines(buf, ns, s, e)
+end
+
+---@param buf integer
+---@param ns  integer
+---@return agent.gen.Target
+local function cursor(buf, ns)
+  local cur = vim.api.nvim_win_get_cursor(0)
+  return { kind = "insert", at = vim.api.nvim_buf_set_extmark(buf, ns, cur[1] - 1, cur[2], { right_gravity = false }) }
+end
+
+--- The cursor row through the end of the diagnostics that start on it, so a
+--- long diagnostic can't make the fix rewrite half the file.
+---@param buf integer
+---@param ns  integer
+---@param fix agent.gen.FixRequest
+---@return agent.gen.Target
+local function fix_lines(buf, ns, fix)
+  local last = fix.row
+  for _, d in ipairs(fix.diagnostics) do last = math.max(last, util.diagnostic_last_row(d)) end
+  last = math.min(last, fix.row + FIX_MAX_LINES - 1, vim.api.nvim_buf_line_count(buf) - 1)
+  return replace_lines(buf, ns, fix.row, last)
+end
+
+---@param buf integer
+---@param ns  integer
+---@param at  agent.gen.FollowTarget
+---@return agent.gen.Target
+local function follow(buf, ns, at)
+  if at.kind == "here" then return cursor(buf, ns) end
+  if at.kind == "lines" then return replace_lines(buf, ns, at.first, at.last) end
+  return gap(buf, ns, at.before)
+end
+
+---@param buf     integer
+---@param ns      integer
+---@param request agent.gen.Request
+---@return agent.gen.Target
+function M.for_request(buf, ns, request)
+  if request.kind == "fix" then return fix_lines(buf, ns, request) end
+  if M.in_visual() then return selection(buf, ns) end
+  if request.kind == "follow_up" then return follow(buf, ns, request.at) end
+  return cursor(buf, ns)
+end
+
+return M

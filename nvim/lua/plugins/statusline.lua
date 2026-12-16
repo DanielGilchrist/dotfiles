@@ -27,6 +27,8 @@ return {
           local search = S.section_searchcount({ trunc_width = 75 })
           local agent_review = package.loaded["agent.review"] ---@type AgentReview?
           local review = agent_review and agent_review.status() or ""
+          local agent_generate = package.loaded["agent.generate"] ---@type AgentGenerate?
+          local generate = agent_generate and agent_generate.statusline() or ""
           local heucristic = require("heucristic.status").status() or ""
 
           return S.combine_groups({
@@ -35,6 +37,7 @@ return {
             "%<",
             { hl = "MiniStatuslineFilename", strings = { filename } },
             "%=",
+            { hl = "AgentGenerateStatusline", strings = { generate } },
             { hl = "MiniStatuslineDevinfo", strings = { heucristic, review } },
             { hl = "MiniStatuslineFileinfo", strings = { fileinfo } },
             { hl = mode_hl, strings = { search, location } }

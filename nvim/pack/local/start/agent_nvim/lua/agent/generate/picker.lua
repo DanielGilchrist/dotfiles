@@ -1,0 +1,107 @@
+local hunks = require("agent.generate.hunks")
+local util = require("agent.generate.util")
+require("agent.generate.highlights")
+local notify = require("utils.notify").with_title("agent")
+
+--- Every pending hunk across buffers, with its diff as the preview.
+---@class AgentGeneratePicker
+local M = {}
+
+---@param p agent.gen.PendingPlaced
+---@return string[]
+local function current_lines(p)
+  if p.hunk.kind == "lines" then return vim.api.nvim_buf_get_lines(p.hunk.buf, p.first, p.stop, false) end
+  return {}
+end
+
+---@param p       agent.gen.PendingPlaced
+---@param current string[]
+---@return string
+local function diff(p, current)
+  local h = p.hunk
+  local out = {
+    ("@@ -%d,%d +%d,%d @@ %s"):format(p.top + 1, #h.original, p.top + 1, #current, util.buf_name(h.buf))
+  }
+  for _, line in ipairs(h.original) do table.insert(out, "-" .. line) end
+  for _, line in ipairs(current) do table.insert(out, "+" .. line) end
+  return table.concat(out, "\n")
+end
+
+---@param p agent.gen.PendingPlaced
+---@return snacks.picker.finder.Item
+local function item(p)
+  local h = p.hunk
+  local current = current_lines(p)
+  local name = util.buf_name(h.buf)
+  local note = util.notes(h.notes)
+  return {
+    text = ("%s:%d %s %s"):format(name, p.top + 1, note, table.concat(current, " ")),
+    name = name,
+    note = note,
+    added = #current,
+    removed = #h.original,
+    buf = h.buf,
+    file = vim.api.nvim_buf_get_name(h.buf),
+    pos = { p.top + 1, 0 },
+    hunk = h,
+    preview = { text = diff(p, current), ft = "diff", loc = false }
+  }
+end
+
+---@param it snacks.picker.Item
+---@return snacks.picker.Highlight[]
+local function format(it)
+  local out = { { it.name, "SnacksPickerFile" }, { ":" .. it.pos[1], "SnacksPickerRow" } }
+  if it.added > 0 then table.insert(out, { " +" .. it.added, "Added" }) end
+  if it.removed > 0 then table.insert(out, { " -" .. it.removed, "Removed" }) end
+  if it.note ~= "" then table.insert(out, { " " .. it.note, "AgentGenerateNote" }) end
+  return out
+end
+
+---@param resolve fun(h: agent.gen.Hunk)
+---@return fun(picker: snacks.Picker)
+local function act(resolve)
+  return function (picker)
+    for _, it in ipairs(picker:selected({ fallback = true })) do resolve(it.hunk) end
+    if #hunks.all() == 0 then
+      picker:close()
+      notify.info("no pending hunks left")
+      return
+    end
+    picker:find({ refresh = true })
+  end
+end
+
+function M.open()
+  if #hunks.all() == 0 then
+    notify.info("no pending hunks")
+    return
+  end
+  Snacks.picker.pick({
+    source = "agent_generate_hunks",
+    title = "pending hunks",
+    finder = function () return vim.tbl_map(item, hunks.all()) end,
+    format = format,
+    preview = "preview",
+    actions = {
+      accept_hunk = act(hunks.accept_hunk),
+      decline_hunk = act(hunks.decline_hunk)
+    },
+    win = {
+      input = {
+        keys = {
+          ["<c-y>"] = { "accept_hunk", mode = { "n", "i" }, desc = "accept hunk" },
+          ["<c-x>"] = { "decline_hunk", mode = { "n", "i" }, desc = "decline hunk" }
+        }
+      },
+      list = {
+        keys = {
+          ["<c-y>"] = { "accept_hunk", desc = "accept hunk" },
+          ["<c-x>"] = { "decline_hunk", desc = "decline hunk" }
+        }
+      }
+    }
+  })
+end
+
+return M
