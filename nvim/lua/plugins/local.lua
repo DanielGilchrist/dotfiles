@@ -23,6 +23,8 @@ return {
       { "<leader>aG", mode = { "n", "x" }, desc = "follow up on hunk under cursor / last generation" },
       { "<leader>af", desc = "fix diagnostics on line" },
       { "<leader>ah", desc = "pending hunks" },
+      { "<leader>ay", desc = "accept all pending changes" },
+      { "<leader>ax", desc = "decline all pending changes" },
       { "<leader>al", desc = "last generation log" },
       { "<leader>ak", desc = "kill agent" },
       { "<leader>ar", desc = "+review" },

@@ -58,17 +58,31 @@ local function format(it)
   return out
 end
 
+---@param picker snacks.Picker
+local function after_resolving(picker)
+  if #hunks.all() == 0 then
+    picker:close()
+    notify.info("no pending hunks left")
+    return
+  end
+  picker:find({ refresh = true })
+end
+
 ---@param resolve fun(h: agent.gen.Hunk)
 ---@return fun(picker: snacks.Picker)
 local function act(resolve)
   return function (picker)
     for _, it in ipairs(picker:selected({ fallback = true })) do resolve(it.hunk) end
-    if #hunks.all() == 0 then
-      picker:close()
-      notify.info("no pending hunks left")
-      return
-    end
-    picker:find({ refresh = true })
+    after_resolving(picker)
+  end
+end
+
+---@param resolve fun()
+---@return fun(picker: snacks.Picker)
+local function everything(resolve)
+  return function (picker)
+    resolve()
+    after_resolving(picker)
   end
 end
 
@@ -85,19 +99,25 @@ function M.open()
     preview = "preview",
     actions = {
       accept_hunk = act(hunks.accept_hunk),
-      decline_hunk = act(hunks.decline_hunk)
+      decline_hunk = act(hunks.decline_hunk),
+      accept_all = everything(hunks.accept_all),
+      decline_all = everything(hunks.decline_all)
     },
     win = {
       input = {
         keys = {
           ["<c-y>"] = { "accept_hunk", mode = { "n", "i" }, desc = "accept hunk" },
-          ["<c-x>"] = { "decline_hunk", mode = { "n", "i" }, desc = "decline hunk" }
+          ["<c-x>"] = { "decline_hunk", mode = { "n", "i" }, desc = "decline hunk" },
+          ["<a-y>"] = { "accept_all", mode = { "n", "i" }, desc = "accept all" },
+          ["<a-x>"] = { "decline_all", mode = { "n", "i" }, desc = "decline all" }
         }
       },
       list = {
         keys = {
           ["<c-y>"] = { "accept_hunk", desc = "accept hunk" },
-          ["<c-x>"] = { "decline_hunk", desc = "decline hunk" }
+          ["<c-x>"] = { "decline_hunk", desc = "decline hunk" },
+          ["<a-y>"] = { "accept_all", desc = "accept all" },
+          ["<a-x>"] = { "decline_all", desc = "decline all" }
         }
       }
     }

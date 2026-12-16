@@ -10,16 +10,16 @@
 ---@field editing_hl  string            Highlight for the lines being commented on while the editor is open
 
 ---@class AgentGenerateKeys
----@field accept      string Accept the hunk under the cursor
----@field decline     string Decline the hunk under the cursor
----@field accept_all  string Accept every hunk in the buffer
----@field decline_all string Decline every hunk in the buffer
----@field next        string Next hunk
----@field prev        string Previous hunk
+---@field accept_all  string Global: accept every pending hunk in every buffer, saving them
+---@field decline_all string Global: decline every pending hunk in every buffer, saving them
+---@field accept      string Buffer-local: accept the hunk under the cursor
+---@field decline     string Buffer-local: decline the hunk under the cursor
+---@field next        string Buffer-local: next hunk
+---@field prev        string Buffer-local: previous hunk
 
 ---@class AgentGenerateConfig
 ---@field model string            Claude model alias for inline generation
----@field keys  AgentGenerateKeys Buffer-local keys while a buffer has pending hunks
+---@field keys  AgentGenerateKeys
 
 ---@class AgentConfig
 ---@field worktrees_dir         string            Path to the worktrees parent directory
@@ -45,10 +45,10 @@ local M = {
   generate = {
     model = "sonnet",
     keys = {
-      accept = prefix .. "y",
-      decline = prefix .. "x",
-      accept_all = prefix .. "Y",
-      decline_all = prefix .. "X",
+      accept_all = prefix .. "y",
+      decline_all = prefix .. "x",
+      accept = prefix .. "Y",
+      decline = prefix .. "X",
       next = "]h",
       prev = "[h"
     }

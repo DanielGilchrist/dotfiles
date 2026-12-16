@@ -11,6 +11,7 @@ local M = {}
 local NS = decor.HUNKS
 local NONE_HERE = "no pending hunk under the cursor"
 local STILL_WRITING = "claude is still writing this hunk"
+local NOTHING_PENDING = "no pending changes"
 
 --- Its mark covers whole rows, from its start row up to, not including, its
 --- end row. The start stays put while the block streams in there. `seq` is
@@ -47,8 +48,26 @@ local STILL_WRITING = "claude is still writing this hunk"
 ---@alias agent.gen.PendingHunk agent.gen.LinesHunk | agent.gen.DeletionHunk
 ---@alias agent.gen.Hunk agent.gen.WritingHunk | agent.gen.PendingHunk
 
+--- What a buffer held when the run that first touched it began, which
+--- decides what resolving its last hunk does with the file. `saved`: the
+--- file as on disk. `unsaved`: edits of the user's not yet written, which
+--- an automatic write would save behind their back. `created`: a file a
+--- `new file` block of the reply made, which never reaches the disk empty.
+--- `unwritten`: a buffer the user named for a file that doesn't exist yet.
+--- `scratch`: nothing to write to. Once the user writes it, it is `saved`.
+---@alias agent.gen.Origin "saved" | "unsaved" | "created" | "unwritten" | "scratch"
+
+--- Whether a reply's `new file` block made the buffer it writes into.
+---@alias agent.gen.Provenance "created" | "found"
+
+--- The file on disk as last seen: its modification time and size, or
+--- `absent`.
+---@alias agent.gen.Stamp string
+
 ---@class agent.gen.BufHunks
 ---@field hunks table<integer, agent.gen.Hunk> by extmark id
+---@field origin agent.gen.Origin
+---@field disk agent.gen.Stamp when the first hunk came, or the user last wrote it
 ---@field saved table<string, table> the user's own maps on our keys
 ---@field group integer
 ---@field seen? integer the undo state hunks were last checked against
@@ -262,10 +281,106 @@ end
 
 local release
 
+---@param buf integer
+---@return agent.gen.BufHunks? record its record, once it has no hunks left and is let go
+local function release_if_empty(buf)
+  local record = bufs[buf]
+  if not record or next(record.hunks) ~= nil then return nil end
+  release(buf)
+  return record
+end
+
+--- Undo took its text away, so nothing was resolved and nothing is saved.
 ---@param h agent.gen.Hunk
 local function drop(h)
   unregister(h)
-  if next(bufs[h.buf].hunks) == nil then release(h.buf) end
+  release_if_empty(h.buf)
+end
+
+---@param buf        integer
+---@param provenance agent.gen.Provenance
+---@return agent.gen.Origin
+local function origin_of(buf, provenance)
+  if vim.bo[buf].buftype ~= "" or vim.api.nvim_buf_get_name(buf) == "" then return "scratch" end
+  if provenance == "created" then return "created" end
+  if vim.bo[buf].modified then return "unsaved" end
+  if not vim.uv.fs_stat(vim.api.nvim_buf_get_name(buf)) then return "unwritten" end
+  return "saved"
+end
+
+---@param buf integer
+---@return agent.gen.Stamp
+local function stamp(buf)
+  local st = vim.uv.fs_stat(vim.api.nvim_buf_get_name(buf))
+  if not st then return "absent" end
+  return ("%d.%09d:%d"):format(st.mtime.sec, st.mtime.nsec, st.size)
+end
+
+--- The Vim error without the Lua location and traceback around it.
+---@param err any
+---@return string
+local function vim_error(err)
+  local first = tostring(err):match("^[^\n]*")
+  return first:match("Vim%b():(.*)$") or first:match("(E%d+:.*)$") or first
+end
+
+--- `:write` rather than an API write, so the user's BufWritePre and
+--- BufWritePost hooks run, the one creating a new file's directory too. A
+--- file changed on disk is left alone, as `:write` would stop to ask.
+---@param buf  integer
+---@param disk agent.gen.Stamp
+local function write(buf, disk)
+  if not vim.bo[buf].modified then return end
+  local name = util.buf_name(buf)
+  if stamp(buf) ~= disk then return notify.warn(("%s changed on disk, not saved"):format(name)) end
+  local ok, err = vim.api.nvim_buf_call(buf, function () return pcall(vim.cmd --[[@as fun(cmd: string)]], "silent write") end)
+  if not ok then notify.error(("couldn't save %s: %s"):format(name, vim_error(err))) end
+end
+
+--- Windows showing it move to another buffer first, so wiping it closes none.
+---@param buf integer
+local function discard(buf)
+  local blank
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    local alt = vim.api.nvim_win_call(win, function () return vim.fn.bufnr("#") end)
+    if not (alt > 0 and alt ~= buf and vim.bo[alt].buflisted) then
+      blank = blank or vim.api.nvim_create_buf(true, false)
+      alt = blank
+    end
+    vim.api.nvim_win_set_buf(win, alt)
+  end
+  vim.api.nvim_buf_delete(buf, { force = true })
+end
+
+---@param buf integer
+local function report_unsaved(buf)
+  if not vim.bo[buf].modified then return end
+  notify.info(("%s had unsaved edits before claude touched it, so it wasn't saved"):format(util.buf_name(buf)))
+end
+
+--- Empty again, as before the run, so there is still nothing to write.
+---@param buf integer
+local function leave_unwritten(buf)
+  vim.bo[buf].modified = false
+end
+
+---@param buf    integer
+---@param record agent.gen.BufHunks
+local function save(buf, record)
+  local origin = record.origin
+  if origin == "scratch" then return end
+  if origin == "unsaved" then return report_unsaved(buf) end
+  if origin == "created" and util.is_empty(buf) then return discard(buf) end
+  if origin == "unwritten" and util.is_empty(buf) then return leave_unwritten(buf) end
+  -- What the user typed while hunks were pending is written too, so the file ends up as the screen shows it.
+  write(buf, record.disk)
+end
+
+--- Saves the buffer once its last hunk is resolved, never before.
+---@param buf integer
+local function resolved(buf)
+  local record = release_if_empty(buf)
+  if record then save(buf, record) end
 end
 
 --- The undo states the current one descends from, itself included. A state
@@ -372,13 +487,14 @@ local function decline(h)
   end
   local record = bufs[h.buf]
   vim.api.nvim_buf_set_lines(h.buf, first, stop, false, h.original)
-  drop(h)
+  unregister(h)
   for _, m in ipairs(moves) do move_deletion(m.hunk, m.gap, record.hinted == m.hunk) end
 end
 
 --- Bottom up, so declining one never moves the rows of the next.
 ---@param buf integer
 ---@param fn  fun(h: agent.gen.PendingHunk)
+---@return integer writing the hunks skipped as still being written
 local function each_pending(buf, fn)
   local writing = 0
   local placed = sorted(buf)
@@ -386,7 +502,7 @@ local function each_pending(buf, fn)
     local h = placed[i].hunk
     if h.kind == "writing" then writing = writing + 1 else fn(h) end
   end
-  if writing > 0 then notify.info(("%d hunk%s still being written"):format(writing, writing == 1 and "" or "s")) end
+  return writing
 end
 
 ---@param rows integer[] sorted, distinct
@@ -429,30 +545,55 @@ local function keymaps(buf)
   return {
     { lhs = keys.accept, rhs = current(M.accept), desc = "agent: accept hunk" },
     { lhs = keys.decline, rhs = current(M.decline), desc = "agent: decline hunk" },
-    { lhs = keys.accept_all, rhs = current(M.accept_all), desc = "agent: accept all hunks in buffer" },
-    { lhs = keys.decline_all, rhs = current(M.decline_all), desc = "agent: decline all hunks in buffer" },
     { lhs = keys.next, rhs = function () jump(1) end, desc = "agent: next hunk" },
     { lhs = keys.prev, rhs = function () jump(-1) end, desc = "agent: previous hunk" }
   }
 end
 
---- Closing the buffer drops its hunks as they are, as if accepted. Reloading
---- it drops them too: the text they marked is gone. The hint follows the
---- cursor, and only while the buffer is the current one.
+--- Unloaded or reloaded: the text the hunks marked is gone, the buffer
+--- may stay, and Neovim keeps its marks and maps, so they go here.
 ---@param buf integer
+local function forget(buf)
+  if not bufs[buf] then return end
+  decor.clear_buf(buf)
+  release(buf)
+  touch(buf)
+end
+
+--- What the user wrote is on disk, so it is theirs to keep.
+---@param buf integer
+local function written(buf)
+  local record = bufs[buf]
+  if not record then return end
+  record.disk = stamp(buf)
+  if record.origin ~= "scratch" then record.origin = "saved" end
+end
+
+--- Closing the buffer drops its hunks as they are, as if accepted. Reloading
+--- it drops them too. The hint follows the cursor, and only while the buffer
+--- is the current one.
+---@param buf    integer
+---@param origin agent.gen.Origin
 ---@return agent.gen.BufHunks
-local function hold(buf)
+local function hold(buf, origin)
   local group = vim.api.nvim_create_augroup("agent_generate_hunks_" .. buf, { clear = true })
   local function on(events, fn)
     vim.api.nvim_create_autocmd(events, { group = group, buffer = buf, callback = function () fn(buf) end })
   end
-  on({ "BufUnload", "BufWipeout", "BufReadPost" }, M.forget)
+  on({ "BufUnload", "BufReadPost" }, forget)
+  on("BufWritePost", written)
   on({ "TextChanged", "TextChangedI", "TextChangedP" }, drop_undone)
   on({ "CursorMoved", "CursorMovedI" }, refresh_hint)
   on({ "BufEnter", "WinEnter" }, touch)
   on({ "BufLeave", "WinLeave" }, hide_hint)
   ---@type agent.gen.BufHunks
-  local record = { hunks = {}, saved = util.map_keys(buf, keymaps(buf)), group = group }
+  local record = {
+    hunks = {},
+    origin = origin,
+    disk = stamp(buf),
+    saved = util.map_keys(buf, keymaps(buf)),
+    group = group
+  }
   bufs[buf] = record
   return record
 end
@@ -524,14 +665,23 @@ local function claim(buf, first, stop)
   return merge(buf, taken, first, stop)
 end
 
----@param buf   integer
----@param c     agent.gen.Claim
----@param added integer lines the change added to the buffer
----@param note? string
+---@param buf        integer
+---@param provenance agent.gen.Provenance
+---@return agent.gen.Origin
+local function origin_before_run(buf, provenance)
+  local record = bufs[buf]
+  return record and record.origin or origin_of(buf, provenance)
+end
+
+---@param buf    integer
+---@param c      agent.gen.Claim
+---@param added  integer lines the change added to the buffer
+---@param note?  string
+---@param origin agent.gen.Origin
 ---@return agent.gen.WritingHunk
-local function writing(buf, c, added, note)
+local function writing(buf, c, added, note, origin)
   for _, h in ipairs(c.taken) do unregister(h) end
-  if not bufs[buf] then hold(buf) end
+  if not bufs[buf] then hold(buf, origin) end
   local id = decor.writing(buf, c.from, c.to + added, c.original)
   ---@type agent.gen.WritingHunk
   local h = { kind = "writing", buf = buf, id = id, original = c.original, seq = c.seq, notes = c.notes }
@@ -542,32 +692,35 @@ end
 
 --- Marks `count` rows from `first` as being written as they are. Pending
 --- hunks they overlap are merged into it, keeping the earliest original.
----@param buf   integer
----@param first integer 0-based
----@param count integer
----@param note? string why, from the block's header
+---@param buf        integer
+---@param first      integer 0-based
+---@param count      integer
+---@param provenance agent.gen.Provenance
+---@param note?      string why, from the block's header
 ---@return agent.gen.WritingHunk? hunk, string? err
-function M.open(buf, first, count, note)
+function M.open(buf, first, count, provenance, note)
   local c, err = claim(buf, first, first + count)
   if not c then return nil, err end
-  return writing(buf, c, 0, note)
+  return writing(buf, c, 0, note, origin_before_run(buf, provenance))
 end
 
 --- Like `open`, but runs `apply` first, which changes `count` rows from
 --- `first` (none: it inserts before `first`) and no others.
----@param buf   integer
----@param first integer 0-based
----@param count integer
----@param note? string
----@param apply fun()
+---@param buf        integer
+---@param first      integer 0-based
+---@param count      integer
+---@param provenance agent.gen.Provenance
+---@param note?      string
+---@param apply      fun()
 ---@return agent.gen.WritingHunk? hunk, string? err
-function M.change(buf, first, count, note, apply)
+function M.change(buf, first, count, provenance, note, apply)
   local c, err = claim(buf, first, first + count)
   if not c then return nil, err end
+  local origin = origin_before_run(buf, provenance)
   local rows = vim.api.nvim_buf_line_count(buf)
   apply()
   c.seq = earliest(c.seq, change_number(buf))
-  return writing(buf, c, vim.api.nvim_buf_line_count(buf) - rows, note)
+  return writing(buf, c, vim.api.nvim_buf_line_count(buf) - rows, note, origin)
 end
 
 --- Call after each write into the hunk's rows.
@@ -649,6 +802,16 @@ function M.settle_removed(h, remove)
   settle_deletion(h, first)
 end
 
+---@return integer[] loaded buffers holding hunks
+local function held()
+  local out = {}
+  for buf in pairs(bufs) do
+    if vim.api.nvim_buf_is_loaded(buf) then table.insert(out, buf) end
+  end
+  table.sort(out)
+  return out
+end
+
 ---@param buf integer
 ---@return agent.gen.PendingPlaced[] by position
 function M.pending(buf)
@@ -658,13 +821,7 @@ end
 ---@return agent.gen.PendingPlaced[] every pending hunk in loaded buffers, by buffer then position
 function M.all()
   local out = {}
-  for buf in pairs(bufs) do
-    if vim.api.nvim_buf_is_loaded(buf) then vim.list_extend(out, M.pending(buf)) end
-  end
-  table.sort(out, function (a, b)
-    if a.hunk.buf ~= b.hunk.buf then return a.hunk.buf < b.hunk.buf end
-    return before(a, b)
-  end)
+  for _, buf in ipairs(held()) do vim.list_extend(out, M.pending(buf)) end
   return out
 end
 
@@ -678,12 +835,16 @@ end
 
 ---@param h agent.gen.Hunk
 function M.accept_hunk(h)
-  if live(h) then drop(h) end
+  if not live(h) then return end
+  unregister(h)
+  resolved(h.buf)
 end
 
 ---@param h agent.gen.Hunk
 function M.decline_hunk(h)
-  if live(h) then decline(h --[[@as agent.gen.PendingHunk]]) end
+  if not live(h) then return end
+  decline(h --[[@as agent.gen.PendingHunk]])
+  resolved(h.buf)
 end
 
 ---@param placed agent.gen.Placed[]
@@ -694,14 +855,6 @@ function M.covers(placed, row)
     if holds(t, row) then return true end
   end
   return false
-end
-
----@param buf integer
-function M.forget(buf)
-  if not bufs[buf] then return end
-  decor.clear_buf(buf)
-  release(buf)
-  touch(buf)
 end
 
 ---@param buf integer
@@ -717,22 +870,51 @@ function M.decline(buf)
   if h then M.decline_hunk(h) end
 end
 
+---@param writing integer
+local function report_writing(writing)
+  if writing > 0 then notify.info(("%d hunk%s still being written"):format(writing, writing == 1 and "" or "s")) end
+end
+
 ---@param buf integer
-function M.accept_all(buf)
-  each_pending(buf, drop)
+---@return integer writing
+local function accept_buf(buf)
+  return each_pending(buf, unregister)
 end
 
 --- One undo step brings their text back, though not as pending hunks.
 ---@param buf integer
-function M.decline_all(buf)
-  local declined = 0
+---@return integer writing
+local function decline_buf(buf)
+  local declined, writing = 0, 0
   vim.api.nvim_buf_call(buf, function ()
-    each_pending(buf, function (h)
+    writing = each_pending(buf, function (h)
       if declined > 0 then pcall(vim.cmd.undojoin) end
       declined = declined + 1
       decline(h)
     end)
   end)
+  return writing
+end
+
+---@param resolve fun(buf: integer): integer
+local function resolve_everywhere(resolve)
+  local buffers = held()
+  if #buffers == 0 then return notify.info(NOTHING_PENDING) end
+  local writing = 0
+  for _, buf in ipairs(buffers) do
+    writing = writing + resolve(buf)
+    resolved(buf)
+  end
+  report_writing(writing)
+end
+
+--- Every pending hunk in every loaded buffer, saving each buffer left with none.
+function M.accept_all()
+  resolve_everywhere(accept_buf)
+end
+
+function M.decline_all()
+  resolve_everywhere(decline_buf)
 end
 
 ---@param buf integer

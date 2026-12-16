@@ -16,7 +16,8 @@ local M = {}
 
 --- What a buffer held when this reply first touched it. `absent`: no file
 --- on disk and an empty buffer, so a block written there creates the file.
----@alias agent.gen.Before "absent" | "present"
+--- `made`: absent, in a buffer this reply made for it.
+---@alias agent.gen.Before "made" | "absent" | "present"
 
 --- What took a line: a `replace lines` block of its own, or the selection,
 --- which holds whatever the blocks written there left.
@@ -62,16 +63,26 @@ local M = {}
 ---@field takes  agent.gen.Takes
 
 ---@param buf integer
----@return boolean
-local function is_empty(buf)
-  return vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
-end
-
----@param buf integer
 ---@return agent.gen.Before
 local function before(buf)
-  if is_empty(buf) and not vim.uv.fs_stat(vim.api.nvim_buf_get_name(buf)) then return "absent" end
+  if util.is_empty(buf) and not vim.uv.fs_stat(vim.api.nvim_buf_get_name(buf)) then return "absent" end
   return "present"
+end
+
+---@param job    agent.gen.Job
+---@param buf    integer
+---@param from   integer
+---@param to     integer
+---@param before agent.gen.Before
+---@return agent.gen.BufState
+local function track_as(job, buf, from, to, before)
+  ---@type agent.gen.BufState
+  local st = { buf = buf, before = before, lines = {}, replaced = {} }
+  for row = from, to do
+    st.lines[row + 1] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, {})
+  end
+  job.bufs[buf] = st
+  return st
 end
 
 --- Marks rows `from`..`to` so `after line N` still finds line N after
@@ -82,13 +93,7 @@ end
 ---@param to   integer 0-based, inclusive
 ---@return agent.gen.BufState
 function M.track(job, buf, from, to)
-  ---@type agent.gen.BufState
-  local st = { buf = buf, before = before(buf), lines = {}, replaced = {} }
-  for row = from, to do
-    st.lines[row + 1] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, {})
-  end
-  job.bufs[buf] = st
-  return st
+  return track_as(job, buf, from, to, before(buf))
 end
 
 ---@param job agent.gen.Job
@@ -220,9 +225,22 @@ end
 ---@return boolean
 local function created_here(job, st)
   for _, r in ipairs(job.regions) do
-    if r.buf == st.buf and (r.dest.kind == "new" or st.before == "absent") then return true end
+    if r.buf == st.buf and (r.dest.kind == "new" or st.before ~= "present") then return true end
   end
   return false
+end
+
+--- Buffer numbers only grow, so one above every existing number is new.
+---@param job agent.gen.Job
+---@param abs string
+---@return agent.gen.BufState
+local function file_state(job, abs)
+  local newest = math.max(0, unpack(vim.api.nvim_list_bufs()))
+  local buf = load_file(abs, job.cwd)
+  if job.bufs[buf] then return job.bufs[buf] end
+  local found = before(buf)
+  local made = buf > newest and found == "absent"
+  return track_as(job, buf, 0, vim.api.nvim_buf_line_count(buf) - 1, made and "made" or found)
 end
 
 ---@param job  agent.gen.Job
@@ -232,10 +250,10 @@ local function resolve_dest(job, dest)
   if dest.kind == "here" or dest.kind == "after" or dest.kind == "replace" then return state_of(job, job.buf), dest end
   local abs, err = resolve(job, dest.path)
   if not abs then return nil, nil, err end
-  local st = state_of(job, load_file(abs, job.cwd))
+  local st = file_state(job, abs)
   if dest.kind ~= "new" then return st, dest end
   if created_here(job, st) then return nil, nil, dest.path .. " was already created by this reply" end
-  if not is_empty(st.buf) then return st, { kind = "append", path = dest.path } end
+  if not util.is_empty(st.buf) then return st, { kind = "append", path = dest.path } end
   return st, dest
 end
 
@@ -464,7 +482,7 @@ end
 ---@return agent.gen.Room
 local function after_here(job, prev)
   local buf = job.buf
-  if prev.outcome == "deleted" and is_empty(buf) then return { kind = "inline", row = 0, col = 0 } end
+  if prev.outcome == "deleted" and util.is_empty(buf) then return { kind = "inline", row = 0, col = 0 } end
   if prev.outcome == "deleted" then return gap_room(buf, (util.pos(buf, job.ns, prev.start))) end
   local r, c = util.pos(buf, job.ns, prev.stop)
   return { kind = "split", row = r, col = c, after = prev.stop }
@@ -530,24 +548,33 @@ local function make_room(job, st, landed)
   return { room = gap_room(st.buf, row), landed = landed, takes = NOTHING }
 end
 
+---@param st     agent.gen.BufState
+---@param landed agent.gen.Dest
+---@return agent.gen.Provenance
+local function provenance(st, landed)
+  if landed.kind == "new" and st.before == "made" then return "created" end
+  return "found"
+end
+
 --- The split row joins the hunk of the block before it.
----@param job   agent.gen.Job
----@param st    agent.gen.BufState
----@param room  agent.gen.Room
----@param note? string
+---@param job       agent.gen.Job
+---@param st        agent.gen.BufState
+---@param placement agent.gen.Placement
+---@param note?     string
 ---@return agent.gen.WritingHunk? hunk, string? err
-local function open_room(job, st, room, note)
-  local buf = st.buf
-  if room.kind == "inline" then return hunks.open(buf, room.row, 1, note) end
+local function open_room(job, st, placement, note)
+  local buf, room = st.buf, placement.room
+  local made = provenance(st, placement.landed)
+  if room.kind == "inline" then return hunks.open(buf, room.row, 1, made, note) end
   if room.kind == "split" then
-    return hunks.change(buf, room.row, 1, note, function ()
+    return hunks.change(buf, room.row, 1, made, note, function ()
       edit(st, function ()
         vim.api.nvim_buf_set_text(buf, room.row, room.col, room.row, room.col, { "", "" })
         vim.api.nvim_buf_set_extmark(buf, job.ns, room.row, room.col, { id = room.after, right_gravity = true })
       end)
     end)
   end
-  return hunks.change(buf, room.first, room.count, note, function () edit(st, room.apply) end)
+  return hunks.change(buf, room.first, room.count, made, note, function () edit(st, room.apply) end)
 end
 
 ---@param room agent.gen.Room
@@ -584,7 +611,7 @@ function M.open_block(job, dest, note)
   placement, err = make_room(job, st, landed)
   if not placement then return nil, nil, err end
   local hunk
-  hunk, err = open_room(job, st, placement.room, note)
+  hunk, err = open_room(job, st, placement, note)
   if not hunk then return nil, nil, err end
   local buf = st.buf
   local row, col = writes_at(placement.room)

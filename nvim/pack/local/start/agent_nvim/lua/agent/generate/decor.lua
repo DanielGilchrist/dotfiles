@@ -78,16 +78,34 @@ local function replaced(buf, original, ranges)
   return removed(buf, original, ranges)
 end
 
+--- `b` without the key names it shares with `a`: `<leader>aX` after
+--- `<leader>aY` is `aX`.
+---@param a string
+---@param b string
+---@return string
+local function after_shared(a, b)
+  local shared = 0
+  for i = 1, math.min(#a, #b) do
+    if a:sub(i, i) ~= b:sub(i, i) then break end
+    if a:sub(i, i) == ">" then shared = i end
+  end
+  return b:sub(shared + 1)
+end
+
+---@return string
+local function hint()
+  local keys = config.generate.keys
+  return ("  %s accept all · %s decline all · %s/%s this hunk"):format(
+    keys.accept_all, keys.decline_all, keys.accept, after_shared(keys.accept, keys.decline))
+end
+
 ---@param notes  string[]
 ---@param hinted boolean
 ---@return agent.gen.Chunk[]
 local function label(notes, hinted)
   local out = {}
   if #notes > 0 then table.insert(out, { " " .. util.notes(notes), "AgentGenerateNote" }) end
-  if hinted then
-    local keys = config.generate.keys
-    table.insert(out, { ("  %s accept · %s decline"):format(keys.accept, keys.decline), "AgentGenerateHint" })
-  end
+  if hinted then table.insert(out, { hint(), "AgentGenerateHint" }) end
   return out
 end
 

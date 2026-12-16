@@ -43,6 +43,10 @@ function M.register()
   map("G", function () require("agent.generate").follow_up() end, "follow up on hunk under cursor / last generation", { "n", "x" })
   map("f", function () require("agent.generate").fix() end, "fix diagnostics on line")
   map("h", function () require("agent.generate.picker").open() end, "pending hunks")
+  local keys = config.generate.keys
+  local hunks = function () return require("agent.generate.hunks") end
+  vim.keymap.set("n", keys.accept_all, function () hunks().accept_all() end, { desc = "accept all pending changes", silent = true })
+  vim.keymap.set("n", keys.decline_all, function () hunks().decline_all() end, { desc = "decline all pending changes", silent = true })
   map("l", function () require("agent.generate").show_log() end, "last generation log")
 
   ---@param suffix string

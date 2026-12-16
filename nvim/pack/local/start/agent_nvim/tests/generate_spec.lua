@@ -2,11 +2,10 @@ local t = require("t")
 local h = require("helpers")
 local hunks = require("agent.generate.hunks")
 local generate = require("agent.generate")
-local keys = require("agent.config").generate.keys
 
 local A = { "local a = 1", "local x = 1", "local c = 3", "local d = 4", "return a" }
 local B = { "print('hi')", "return 2" }
-local HINT = ("%s accept · %s decline"):format(keys.accept, keys.decline)
+local HINT = "<leader>ay accept all · <leader>ax decline all · <leader>aY/aX this hunk"
 
 ---@param buf integer
 ---@return string[]
@@ -65,7 +64,7 @@ t.test("decline restores one buffer and accept-all keeps the other", function ()
   h.cursor(2)
   hunks.decline(a)
   t.eq(h.lines(a), A)
-  hunks.accept_all(b)
+  hunks.accept_all()
   t.eq(h.lines(b), { "print('hello there')", "return 2" })
   t.eq(#hunks.all(), 0)
 end)
@@ -74,7 +73,7 @@ t.test("decline-all restores exact contents", function ()
   local a = h.open("a.lua", A)
   h.run("generate", "more", "@@ replace lines 1-1 # one\nlocal a = 10\n@@ replace lines 4-5 # two\nlocal d = 40\nreturn d\n")
   t.eq(#hunks.pending(a), 2)
-  hunks.decline_all(a)
+  hunks.decline_all()
   t.eq(h.lines(a), A)
   t.eq(#hunks.all(), 0)
 end)
@@ -89,7 +88,7 @@ t.test("a deletion next to a lines hunk", function ()
   h.cursor(3)
   hunks.decline(a)
   t.eq(h.lines(a), { "local a = 1", "local c = 3", "local d = 4", "return a" })
-  hunks.decline_all(a)
+  hunks.decline_all()
   t.eq(h.lines(a), A)
 end)
 
@@ -187,7 +186,7 @@ t.test("follow-up on a hovered deletion inserts at its point", function ()
   t.ok(sent:find("\nCursor: on a line of its own before line 3\n", 1, true), "cursor line missing")
   t.eq(h.lines(a), { "local a = 1", "local x = 1", "local c = 30", "return a" })
   t.eq(#hunks.pending(a), 1)
-  hunks.decline_all(a)
+  hunks.decline_all()
   t.eq(h.lines(a), A)
 end)
 
@@ -201,7 +200,7 @@ t.test("follow-up on a deletion at the end of the buffer appends", function ()
   t.ok(sent:find("4\tlocal d = 4\n<cursor/>\n</file>", 1, true), "cursor tag isn't after the last line")
   t.ok(sent:find("\nCursor: on a line of its own after line 4, the last line\n", 1, true), "cursor line missing")
   t.eq(h.lines(a), { "local a = 1", "local x = 1", "local c = 3", "local d = 4", "return d" })
-  hunks.decline_all(a)
+  hunks.decline_all()
   t.eq(h.lines(a), A)
 end)
 

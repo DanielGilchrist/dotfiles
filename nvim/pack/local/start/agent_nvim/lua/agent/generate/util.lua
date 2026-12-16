@@ -69,6 +69,12 @@ function M.gap_before(edge, row)
   return row
 end
 
+---@param buf integer
+---@return boolean
+function M.is_empty(buf)
+  return vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+end
+
 local NOTE_CHARS = 70
 
 ---@param note string
