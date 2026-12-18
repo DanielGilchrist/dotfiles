@@ -77,6 +77,12 @@ const INHERITED_SESSION_ENV: &[&str] = &[
     "CLAUDE_EFFORT",
 ];
 
+/// Moves Claude Code's temporary root, `claude-<uid>/` with each session's
+/// background command output, images and scratchpad, from `/tmp`. Only the
+/// environment Claude Code starts in moves it, not `--settings`.
+/// <https://code.claude.com/docs/en/env-vars>
+const TEMP_ROOT_ENV: &str = "CLAUDE_CODE_TMPDIR";
+
 pub struct Claude {
     id: HarnessId,
     /// The `claude` executable: `$AGENT_CLAUDE`, or `claude` on the PATH.
@@ -86,9 +92,12 @@ pub struct Claude {
     projects: PathBuf,
     /// Where Claude Code registers its live sessions, one JSON per process.
     sessions: PathBuf,
-    /// Where Claude Code keeps background commands' output, in a directory
-    /// per user. Claude Code uses `/tmp`, so a setup that moves its temp
-    /// directory needs this changed.
+    /// Claude Code's temporary root when nothing moves it, holding a
+    /// directory per user with background commands' output. Claude Code
+    /// uses `/tmp`. An agent launched with a scratch directory has its
+    /// temporary root there instead (see [`TEMP_ROOT_ENV`]), so this is
+    /// where agents launched without one, or before scratch directories,
+    /// keep theirs.
     tasks: PathBuf,
     outputs: Locations,
     task_files: TaskFiles,
@@ -151,17 +160,28 @@ impl Claude {
         })
     }
 
+    /// Where Claude Code may keep the output of an agent with the scratch
+    /// directory `scratch`: there first, then its default root.
+    fn temp_roots<'a>(&'a self, scratch: Option<&'a Path>) -> Vec<&'a Path> {
+        scratch.into_iter().chain([self.tasks.as_path()]).collect()
+    }
+
     /// Where a session of `workdir`'s project has the output file of `task`,
     /// if one does. A task id is unique to a command, and Claude Code names
     /// its task directory after the session its process started under, which
     /// a `/clear` or a resume leaves behind, so this finds what no transcript
     /// of the conversation's chain names. A project that can't be listed has
     /// no such file as far as this can say.
-    fn task_output_in_project(&self, workdir: &Path, task: &TaskId) -> Option<PathBuf> {
+    fn task_output_in_project(
+        &self,
+        workdir: &Path,
+        roots: &[&Path],
+        task: &TaskId,
+    ) -> Option<PathBuf> {
         let project = self.project_dir(workdir);
         let slug = project.file_name()?;
         self.task_files
-            .of(&self.tasks, nix::unistd::getuid(), slug, task)
+            .of(roots, nix::unistd::getuid(), slug, task)
             .ok()
             .flatten()
     }
@@ -516,12 +536,19 @@ impl Harness for Claude {
             .cwd(&workdir)
             .env_remove(INHERITED_SESSION_ENV.iter().copied())
             .env("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE", "1");
+        if let Some(scratch) = ctx.scratch {
+            spec = spec.env(TEMP_ROOT_ENV, scratch);
+        }
         spec = spec.args(["--permission-mode", self.permission_mode.as_str()]);
-        spec = spec.arg("--settings").arg(launch_settings(
-            ctx.report,
-            ctx.session.as_str(),
-            &self.add_dirs,
-        ));
+        let dirs: Vec<PathBuf> = self
+            .add_dirs
+            .iter()
+            .cloned()
+            .chain(ctx.scratch.map(Path::to_path_buf))
+            .collect();
+        spec = spec
+            .arg("--settings")
+            .arg(launch_settings(ctx.report, ctx.session.as_str(), &dirs));
         if let Some(conversation) = resume {
             spec = spec.args(["--resume", conversation.resumable().as_str()]);
         }
@@ -666,6 +693,7 @@ impl Harness for Claude {
     fn command_output(
         &self,
         workdir: &Path,
+        scratch: Option<&Path>,
         at: Option<&TranscriptRef>,
         task: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
@@ -674,10 +702,11 @@ impl Harness for Claude {
             source,
         };
         let me = nix::unistd::getuid();
-        let named = self.task_output_in_project(workdir, task);
+        let roots = self.temp_roots(scratch);
+        let named = self.task_output_in_project(workdir, &roots, task);
         let refused = match named
             .as_deref()
-            .map(|path| OutputFile::open(&self.tasks, path, task, me))
+            .map(|path| OutputFile::open_under(&roots, path, task, me))
         {
             Some(Ok(file)) => return file.tail(OUTPUT_BYTES).map_err(context),
             Some(Err(refusal)) => {
@@ -699,7 +728,7 @@ impl Harness for Claude {
             Ok(Located::Searching) => return Ok(CommandOutput::Searching),
             Err(e) => return Err(context(e)),
         };
-        let file = match OutputFile::open(&self.tasks, &claimed, task, me) {
+        let file = match OutputFile::open_under(&roots, &claimed, task, me) {
             Ok(file) => file,
             Err(Refusal::Gone) => return Ok(CommandOutput::Gone),
             Err(refusal) => return Err(context(io::Error::other(refusal.to_string()))),
@@ -1555,6 +1584,65 @@ mod tests {
     }
 
     #[test]
+    fn the_scratch_directory_is_one_the_agent_may_write_to() {
+        let home = tempfile::tempdir().expect("a temp dir");
+        let work = tempfile::tempdir().expect("a temp dir");
+        let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+        let session = "fix".parse().expect("parses");
+        let spec = claude
+            .launch(&LaunchCtx {
+                session: &session,
+                workdir: work.path(),
+                bootstrap: None,
+                report: Path::new("/bin/agent"),
+                scratch: Some(Path::new("/state/scratch/fix")),
+            })
+            .expect("succeeds");
+        let settings = spec
+            .arguments()
+            .iter()
+            .skip_while(|a| *a != "--settings")
+            .nth(1)
+            .and_then(|a| a.to_str())
+            .expect("settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).expect("json");
+        assert_eq!(
+            settings.pointer("/permissions/additionalDirectories"),
+            Some(&serde_json::json!(["/tmp", "/state/scratch/fix"]))
+        );
+    }
+
+    #[test]
+    fn claudes_temporary_root_moves_into_the_scratch_directory_only_when_there_is_one() {
+        let home = tempfile::tempdir().expect("a temp dir");
+        let work = tempfile::tempdir().expect("a temp dir");
+        let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+        let session = "fix".parse().expect("parses");
+        let launch = |scratch| {
+            claude
+                .launch(&LaunchCtx {
+                    session: &session,
+                    workdir: work.path(),
+                    bootstrap: None,
+                    report: Path::new("/bin/agent"),
+                    scratch,
+                })
+                .expect("succeeds")
+        };
+        let temp_root = |spec: &LaunchSpec| {
+            spec.environment()
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_TMPDIR")
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            temp_root(&launch(Some(Path::new("/state/scratch/fix")))),
+            Some("/state/scratch/fix".into())
+        );
+        assert_eq!(temp_root(&launch(None)), None);
+    }
+
+    #[test]
     fn launches_fresh_with_the_bootstrap_then_resumes_the_newest_spoken_transcript() {
         let home = tempfile::tempdir().expect("a temp dir");
         let work = tempfile::tempdir().expect("a temp dir");
@@ -1567,6 +1655,7 @@ mod tests {
             workdir: work.path(),
             bootstrap,
             report: Path::new("/bin/agent"),
+            scratch: None,
         };
         let fresh = claude.launch(&ctx(Some(&go))).expect("succeeds");
         let tail: Vec<_> = fresh.arguments().iter().rev().take(2).collect();
@@ -1707,6 +1796,7 @@ mod tests {
                     workdir: self.work.path(),
                     bootstrap,
                     report: Path::new("/bin/agent"),
+                    scratch: None,
                 })
             }
 
@@ -2992,7 +3082,7 @@ mod tests {
 
         fn read(s: &Setup) -> CommandOutput {
             s.claude
-                .command_output(Path::new("/unused"), Some(&s.transcript), &task())
+                .command_output(Path::new("/unused"), None, Some(&s.transcript), &task())
                 .expect("reads")
         }
 
@@ -3030,7 +3120,7 @@ mod tests {
             let s = setup(|_| announces(&secret));
             let failed = s
                 .claude
-                .command_output(Path::new("/unused"), Some(&s.transcript), &task())
+                .command_output(Path::new("/unused"), None, Some(&s.transcript), &task())
                 .expect_err("refused");
             let said = failed.to_string();
             assert!(
@@ -3053,6 +3143,7 @@ mod tests {
         struct Layout {
             _home: tempfile::TempDir,
             tasks: tempfile::TempDir,
+            scratch: tempfile::TempDir,
             work: tempfile::TempDir,
             claude: Claude,
             main_in_b: TranscriptRef,
@@ -3066,6 +3157,7 @@ mod tests {
         fn layout() -> Layout {
             let home = tempfile::tempdir().expect("a temp dir");
             let tasks = tempfile::tempdir().expect("a temp dir");
+            let scratch = tempfile::tempdir().expect("a temp dir");
             let work = tempfile::tempdir().expect("a temp dir");
             let mut claude = Claude::with_program(home.path(), "/usr/bin/true".into());
             claude.tasks = tasks.path().to_path_buf();
@@ -3081,6 +3173,7 @@ mod tests {
             Layout {
                 _home: home,
                 tasks,
+                scratch,
                 work,
                 claude,
                 main_in_b: TranscriptRef::new(main_in_b.to_string_lossy()),
@@ -3091,6 +3184,18 @@ mod tests {
         impl Layout {
             fn output_in(&self, session: &str) -> PathBuf {
                 let dir = self.tasks_of.join(session).join("tasks");
+                std::fs::create_dir_all(&dir).expect("creates");
+                dir.join("ba8zzg27b.output")
+            }
+
+            /// Where `session` writes the task's output when Claude Code's
+            /// temporary root is `root`, as it is in a scratch directory.
+            fn output_under(&self, root: &Path, session: &str) -> PathBuf {
+                let dir = root
+                    .join(format!("claude-{}", nix::unistd::getuid()))
+                    .join(self.tasks_of.file_name().expect("a slug"))
+                    .join(session)
+                    .join("tasks");
                 std::fs::create_dir_all(&dir).expect("creates");
                 dir.join("ba8zzg27b.output")
             }
@@ -3122,8 +3227,12 @@ mod tests {
             }
 
             fn try_read(&self) -> Result<CommandOutput, HarnessError> {
-                self.claude
-                    .command_output(self.work.path(), Some(&self.main_in_b), &task())
+                self.claude.command_output(
+                    self.work.path(),
+                    Some(self.scratch.path()),
+                    Some(&self.main_in_b),
+                    &task(),
+                )
             }
         }
 
@@ -3164,6 +3273,47 @@ mod tests {
             assert_eq!(l.read(), CommandOutput::Unlocated, "not in this project");
             l.announce("session-b", &output);
             assert_eq!(text_of(&l.read()), "by the record\n");
+        }
+
+        #[test]
+        fn a_task_in_the_scratch_directory_is_found_by_its_file_and_by_its_announcement() {
+            let l = layout();
+            let output = l.output_under(l.scratch.path(), "session-0");
+            std::fs::write(&output, "in scratch\n").expect("writes");
+            assert_eq!(text_of(&l.read()), "in scratch\n", "by its file");
+
+            let l = layout();
+            let elsewhere = l.scratch.path().join(format!(
+                "claude-{}/-another-slug/s/tasks",
+                nix::unistd::getuid()
+            ));
+            std::fs::create_dir_all(&elsewhere).expect("creates");
+            let output = elsewhere.join("ba8zzg27b.output");
+            std::fs::write(&output, "announced\n").expect("writes");
+            l.announce("session-b", &output);
+            assert_eq!(text_of(&l.read()), "announced\n", "by its announcement");
+        }
+
+        #[test]
+        fn a_task_of_an_agent_launched_before_its_scratch_directory_is_still_found() {
+            let l = layout();
+            std::fs::write(l.output_in("session-0"), "old root\n").expect("writes");
+            assert_eq!(text_of(&l.read()), "old root\n");
+        }
+
+        #[test]
+        fn a_task_in_another_agents_scratch_directory_is_never_read() {
+            let l = layout();
+            let other = tempfile::tempdir().expect("a temp dir");
+            let output = l.output_under(other.path(), "session-0");
+            std::fs::write(&output, "not this agent's\n").expect("writes");
+            assert_eq!(l.read(), CommandOutput::Unlocated, "not looked for");
+            l.announce("session-b", &output);
+            let said = l.try_read().expect_err("refused").to_string();
+            assert!(
+                said.contains("not under the task output directory"),
+                "{said}"
+            );
         }
 
         #[test]

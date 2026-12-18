@@ -8,15 +8,17 @@ use std::sync::Arc;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::Presence;
-use agent_core::names::{AgentName, Checkout, Prompt, SessionName};
+use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
-    self, Backend, Consent, Delivery, Hazard, Launch, Planned, Removed, Services,
+    self, Backend, Consent, Deletes, Delivery, DoomedBranch, Launch, Planned, RemovalPlan, Removed,
+    Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
     Attachment, Extent, Harness, HarnessId, Listing, Liveness, Rendering, SessionHost,
     SessionStatus, Unlisting,
 };
+use agent_core::several::Several;
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
 use agent_native::{Hosts, Native};
@@ -121,7 +123,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         no_focus: bool,
     },
-    /// Remove an agent's session, worktree and branch (inferred from the cwd)
+    /// Remove an agent's session, worktree, the branches it created and its scratch directory (inferred from the cwd)
     Rm {
         name: Option<SessionName>,
         /// Discard unmerged commits
@@ -617,13 +619,37 @@ fn consent(force: bool) -> Consent {
     }
 }
 
-fn refuse_unless_forced(name: &SessionName, hazards: &[Hazard], consent: Consent) -> Result<()> {
+/// ` and its branches a, b`, or nothing when it deletes none.
+fn and_branches<'a>(branches: impl IntoIterator<Item = &'a BranchName>) -> String {
+    let names: Vec<&str> = branches.into_iter().map(BranchName::as_str).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => format!(" and its branch {one}"),
+        many => format!(" and its branches {}", many.join(", ")),
+    }
+}
+
+fn planned_branches(plan: &RemovalPlan) -> String {
+    match plan.deletes() {
+        Deletes::Agent { branches, .. } => and_branches(
+            branches
+                .into_iter()
+                .flat_map(Several::iter)
+                .map(DoomedBranch::name),
+        ),
+        Deletes::Session => String::new(),
+    }
+}
+
+fn refuse_unless_forced(name: &SessionName, plan: &RemovalPlan, consent: Consent) -> Result<()> {
+    let hazards = plan.hazards();
     if hazards.is_empty() || consent == Consent::Discard {
         return Ok(());
     }
     let why: Vec<String> = hazards.iter().map(ToString::to_string).collect();
     bail!(
-        "refusing to remove {name}: {} (re-run with --force to discard)",
+        "refusing to remove {name}{}: {} (re-run with --force to discard)",
+        planned_branches(plan),
         why.join(", ")
     );
 }
@@ -631,7 +657,7 @@ fn refuse_unless_forced(name: &SessionName, hazards: &[Hazard], consent: Consent
 fn remove(svc: Services<'_>, name: &SessionName, consent: Consent) -> Result<String> {
     let plan = match ops::plan_removal(svc, ops::removable(svc, name)?)? {
         Planned::Own(own) => {
-            refuse_unless_forced(name, own.plan().hazards(), consent)?;
+            refuse_unless_forced(name, own.plan(), consent)?;
             let needed = if own.plan().hazards().is_empty() {
                 Consent::Clean
             } else {
@@ -644,20 +670,23 @@ fn remove(svc: Services<'_>, name: &SessionName, consent: Consent) -> Result<Str
     let approved = match plan.approve() {
         Ok(approved) => approved,
         Err(hazardous) => {
-            refuse_unless_forced(name, hazardous.plan().hazards(), consent)?;
+            refuse_unless_forced(name, hazardous.plan(), consent)?;
             hazardous.force()
         }
     };
     Ok(match ops::remove(svc, approved)? {
         Removed::Session(name) => format!("killed {name}. It has no worktree to remove"),
         Removed::Agent {
-            worktree, warnings, ..
+            worktree,
+            branches,
+            warnings,
+            ..
         } => {
             ops::spawn_sweep(svc, std::slice::from_ref(&worktree))?;
             for warning in &warnings {
                 eprintln!("agent rm: warning: {warning}");
             }
-            format!("removed {}", worktree.name())
+            format!("removed {}{}", worktree.name(), and_branches(&branches))
         }
     })
 }

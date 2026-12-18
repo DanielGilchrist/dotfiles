@@ -728,8 +728,7 @@ fn spawn_output_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Outpu
                 name: name.clone(),
                 id: id.clone(),
                 ticket,
-                result: ops::harness_for(backend.services(), name)
-                    .and_then(|harness| Ok(harness.command_output(&workdir, at.as_ref(), id)?))
+                result: ops::command_output(backend.services(), name, &workdir, at.as_ref(), id)
                     .map_err(|e| Cause::of(&e)),
             })]
         },

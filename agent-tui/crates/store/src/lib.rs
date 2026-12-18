@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Going, Reported, Stopped};
-use agent_core::names::SessionName;
+use agent_core::names::{AgentName, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Store, StoreError, Unlisting};
 use nix::fcntl::{Flock, FlockArg};
@@ -70,6 +71,19 @@ impl FsStore {
 
     fn record_path(&self, name: &SessionName) -> PathBuf {
         self.dir.join("records").join(format!("{name}.json"))
+    }
+
+    /// `.` and `..` are session names too, and would name the scratch root
+    /// or the state directory itself, so they have no scratch directory.
+    fn scratch_path(&self, name: &str) -> Result<PathBuf, StoreError> {
+        let path = self.dir.join("scratch").join(name);
+        if matches!(name, "." | "..") {
+            return Err(StoreError::Io {
+                path,
+                source: io::Error::new(io::ErrorKind::InvalidInput, "not a directory of its own"),
+            });
+        }
+        Ok(path)
     }
 
     fn activity_dir(&self) -> PathBuf {
@@ -367,6 +381,34 @@ impl Store for FsStore {
         Ok(())
     }
 
+    fn scratch(&self, name: &SessionName) -> Result<PathBuf, StoreError> {
+        let path = self.scratch_path(name.as_str())?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .map_err(io_err(&path))?;
+        Ok(path)
+    }
+
+    fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError> {
+        let path = self.scratch_path(name.as_str())?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => Ok(Some(path)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(&path)(e)),
+        }
+    }
+
+    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError> {
+        let path = self.scratch_path(name.as_str())?;
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(&path)(e)),
+            _ => Ok(()),
+        }
+    }
+
     fn report(&self, name: &SessionName, event: Reported) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         let path = self.activity_path(name);
@@ -531,6 +573,57 @@ mod tests {
         store.forget(&name("a")).expect("succeeds");
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(store.pinned().expect("succeeds"), [name("b")]);
+    }
+
+    #[test]
+    fn a_scratch_directory_outlives_forgetting_and_goes_only_with_its_own_removal() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let scratch = store.scratch(&name("a")).expect("succeeds");
+        assert_eq!(scratch, dir.path().join("scratch/a"));
+        std::fs::write(scratch.join("notes.txt"), "x").expect("writes");
+        let other = store.scratch(&name("b")).expect("succeeds");
+        assert_eq!(store.scratch(&name("a")).expect("succeeds"), scratch);
+        assert!(scratch.join("notes.txt").exists());
+        store.forget(&name("a")).expect("succeeds");
+        assert!(scratch.join("notes.txt").exists());
+        let agent: AgentName = "a".parse().expect("parses");
+        store.remove_scratch(&agent).expect("succeeds");
+        assert!(!scratch.exists());
+        assert!(other.is_dir());
+        store
+            .remove_scratch(&agent)
+            .expect("nothing left is nothing to delete");
+    }
+
+    #[test]
+    fn an_existing_scratch_directory_is_found_and_a_missing_one_is_never_made() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        assert_eq!(store.existing_scratch(&name("a")).expect("succeeds"), None);
+        assert!(!dir.path().join("scratch/a").exists());
+        let scratch = store.scratch(&name("a")).expect("succeeds");
+        assert_eq!(
+            store.existing_scratch(&name("a")).expect("succeeds"),
+            Some(scratch)
+        );
+        let elsewhere = tempfile::tempdir().expect("a temp dir");
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("scratch/b")).expect("links");
+        assert_eq!(
+            store.existing_scratch(&name("b")).expect("succeeds"),
+            None,
+            "a link is not a scratch directory"
+        );
+    }
+
+    #[test]
+    fn a_dot_session_name_has_no_scratch_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        for dots in [".", ".."] {
+            assert!(store.scratch(&name(dots)).is_err(), "{dots}");
+        }
+        assert!(!dir.path().join("scratch").exists());
     }
 
     #[test]

@@ -3,10 +3,13 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use super::*;
-use crate::activity::{Activity, Input, Move, Standing, State, TranscriptRef};
-use crate::model::Head;
+use crate::activity::{Activity, Input, Move, Standing, State, TaskId, TranscriptRef};
+use crate::model::{Head, Removable};
 use crate::names::PullRequest;
-use crate::ports::{LocalBranch, Probe, PullRequestHead, SessionStatus, TranscriptStamp};
+use crate::ports::{
+    BranchState, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus, TranscriptStamp,
+};
+use crate::several::Several;
 use crate::testing::World;
 
 fn agent(s: &str) -> AgentName {
@@ -594,6 +597,7 @@ fn removal_refuses_unmerged_work_unless_forced() {
     let w = World::new();
     let wt = w.existing_worktree("fix");
     w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_created(wt.path(), &[branch("fix")]);
     w.vcs.set_state(
         &branch("fix"),
         BranchState::Unmerged {
@@ -610,7 +614,9 @@ fn removal_refuses_unmerged_work_unless_forced() {
     let plan = plan.approve().expect_err("fails");
     assert!(wt.path().exists());
     let removed = remove(w.svc(), plan.force()).expect("succeeds");
-    assert!(matches!(removed, Removed::Agent { ref warnings, .. } if warnings.is_empty()));
+    assert!(
+        matches!(removed, Removed::Agent { ref warnings, ref branches, .. } if warnings.is_empty() && *branches == [branch("fix")])
+    );
     assert!(!wt.path().exists());
     assert_eq!(*w.vcs.deleted.lock().expect("lock"), [branch("fix")]);
 }
@@ -620,6 +626,7 @@ fn a_refused_removal_leaves_the_session_running() {
     let w = World::new();
     let wt = w.existing_worktree("fix");
     w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_created(wt.path(), &[branch("fix")]);
     w.add_session("fix", SessionStatus::Live { cwd: None });
     let approved = plan_removal(
         w.svc(),
@@ -663,7 +670,7 @@ fn uncommitted_files_and_detached_commits_block_removal() {
     .elsewhere()
     .expect("succeeds");
     assert!(matches!(
-        plan.hazards(),
+        plan.hazards()[..],
         [Hazard::Uncommitted { .. }, Hazard::Detached { .. }]
     ));
     assert!(plan.approve().is_err());
@@ -674,6 +681,7 @@ fn forced_removal_still_refuses_after_a_branch_switch() {
     let w = World::new();
     let wt = w.existing_worktree("fix");
     w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_created(wt.path(), &[branch("fix")]);
     w.vcs.set_state(
         &branch("fix"),
         BranchState::Unmerged {
@@ -741,6 +749,229 @@ fn removal_notices_a_branch_switch() {
     .expect("succeeds");
     w.vcs.set_head(wt.path(), Head::Branch(branch("new-work")));
     assert!(matches!(remove(w.svc(), approved), Err(Error::Changed(_))));
+}
+
+fn planned_removal(w: &World, name: &str) -> RemovalPlan {
+    plan_removal(
+        w.svc(),
+        removable(w.svc(), &session(name)).expect("succeeds"),
+    )
+    .expect("succeeds")
+    .elsewhere()
+    .expect("succeeds")
+}
+
+fn doomed(plan: &RemovalPlan) -> Vec<(BranchName, Option<BranchLoss>)> {
+    match plan.deletes() {
+        Deletes::Agent { branches, .. } => branches
+            .into_iter()
+            .flat_map(Several::iter)
+            .map(|b| (b.name().clone(), b.loss()))
+            .collect(),
+        Deletes::Session => Vec::new(),
+    }
+}
+
+fn ahead(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("not zero")
+}
+
+#[test]
+fn every_branch_the_agent_created_is_planned_with_its_own_loss_and_forcing_deletes_them_all() {
+    let w = World::new();
+    let wt = w.existing_worktree("fix");
+    w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_created(
+        wt.path(),
+        &[branch("first-try"), branch("fix"), branch("spike")],
+    );
+    w.vcs.set_state(
+        &branch("first-try"),
+        BranchState::Unmerged { ahead: ahead(2) },
+    );
+    w.vcs.set_state(
+        &branch("spike"),
+        BranchState::UpstreamGone { ahead: ahead(1) },
+    );
+    let plan = planned_removal(&w, "fix");
+    assert_eq!(
+        doomed(&plan),
+        [
+            (
+                branch("first-try"),
+                Some(BranchLoss::Unmerged { ahead: ahead(2) })
+            ),
+            (branch("fix"), None),
+            (
+                branch("spike"),
+                Some(BranchLoss::UpstreamGone { ahead: ahead(1) })
+            ),
+        ]
+    );
+    assert_eq!(
+        plan.hazards(),
+        [
+            Hazard::Unmerged {
+                branch: branch("first-try"),
+                ahead: ahead(2)
+            },
+            Hazard::UpstreamGone {
+                branch: branch("spike"),
+                ahead: ahead(1)
+            },
+        ]
+    );
+    let removed =
+        remove(w.svc(), plan.approve().expect_err("loses work").force()).expect("succeeds");
+    let all = [branch("first-try"), branch("fix"), branch("spike")];
+    assert!(matches!(removed, Removed::Agent { ref branches, .. } if *branches == all));
+    assert_eq!(*w.vcs.deleted.lock().expect("lock"), all);
+}
+
+#[test]
+fn the_trunk_and_a_branch_checked_out_in_another_worktree_are_never_planned() {
+    let w = World::new();
+    let wt = w.existing_worktree("fix");
+    let other = w.existing_worktree("other");
+    w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_head(other.path(), Head::Branch(branch("shared")));
+    *w.vcs.trunk.lock().expect("lock") = Some("origin/main".parse::<RemoteRef>().expect("parses"));
+    w.vcs.set_created(
+        wt.path(),
+        &[branch("main"), branch("fix"), branch("shared")],
+    );
+    let plan = planned_removal(&w, "fix");
+    assert_eq!(doomed(&plan), [(branch("fix"), None)]);
+    remove(w.svc(), plan.approve().expect("clean")).expect("succeeds");
+    assert_eq!(*w.vcs.deleted.lock().expect("lock"), [branch("fix")]);
+}
+
+#[test]
+fn a_branch_the_agent_only_checked_out_is_kept() {
+    let w = World::new();
+    let wt = w.existing_worktree("fix");
+    w.vcs.set_head(wt.path(), Head::Branch(branch("theirs")));
+    w.vcs.set_older(wt.path(), &[branch("theirs")]);
+    w.vcs
+        .set_state(&branch("theirs"), BranchState::Unmerged { ahead: ahead(3) });
+    let plan = planned_removal(&w, "fix");
+    assert_eq!(doomed(&plan), Vec::new());
+    assert_eq!(plan.hazards(), Vec::new());
+    let removed = remove(w.svc(), plan.approve().expect("clean")).expect("succeeds");
+    assert!(matches!(removed, Removed::Agent { ref branches, .. } if branches.is_empty()));
+    assert!(w.vcs.deleted.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn the_branch_the_agent_is_on_is_deleted_unless_it_is_proved_older_than_the_worktree() {
+    let w = World::new();
+    let wt = w.existing_worktree("fix");
+    w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs.set_created(wt.path(), &[branch("abandoned")]);
+    w.vcs
+        .set_state(&branch("fix"), BranchState::Unmerged { ahead: ahead(1) });
+    let plan = planned_removal(&w, "fix");
+    let dooms = |plan: &RemovalPlan| match plan.deletes() {
+        Deletes::Agent { branches, .. } => branches
+            .into_iter()
+            .flat_map(Several::iter)
+            .map(|b| (b.name().clone(), b.doom()))
+            .collect(),
+        Deletes::Session => Vec::new(),
+    };
+    assert_eq!(
+        dooms(&plan),
+        [
+            (branch("abandoned"), Doom::Created),
+            (branch("fix"), Doom::Head)
+        ]
+    );
+    assert_eq!(
+        plan.hazards(),
+        [Hazard::Unmerged {
+            branch: branch("fix"),
+            ahead: ahead(1)
+        }]
+    );
+
+    w.vcs.set_older(wt.path(), &[branch("fix")]);
+    assert_eq!(
+        dooms(&planned_removal(&w, "fix")),
+        [(branch("abandoned"), Doom::Created)]
+    );
+}
+
+#[test]
+fn a_forced_removal_is_refused_when_the_branches_it_would_delete_changed() {
+    let w = World::new();
+    let wt = w.existing_worktree("fix");
+    let other = w.existing_worktree("other");
+    w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
+    w.vcs
+        .set_created(wt.path(), &[branch("fix"), branch("old")]);
+    w.vcs
+        .set_state(&branch("old"), BranchState::Unmerged { ahead: ahead(1) });
+    let forced = || {
+        planned_removal(&w, "fix")
+            .approve()
+            .expect_err("loses work")
+            .force()
+    };
+
+    let gained = forced();
+    w.vcs
+        .set_created(wt.path(), &[branch("fix"), branch("old"), branch("new")]);
+    assert!(matches!(remove(w.svc(), gained), Err(Error::Changed(_))));
+
+    w.vcs
+        .set_created(wt.path(), &[branch("fix"), branch("old")]);
+    let taken = forced();
+    w.vcs.set_head(other.path(), Head::Branch(branch("old")));
+    assert!(matches!(remove(w.svc(), taken), Err(Error::Changed(_))));
+
+    assert!(wt.path().exists());
+    assert!(w.vcs.deleted.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn launching_gives_the_harness_a_scratch_directory_as_tmpdir_and_removal_deletes_it() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    attach(w.svc(), &agent("fix"), None, Some(&repo), w.harness()).expect("succeeds");
+    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    let scratch = crate::testing::MemStore::scratch_path(&session("fix"));
+    assert_eq!(
+        spec.environment(),
+        [("TMPDIR".into(), scratch.into_os_string())]
+    );
+    assert_eq!(*w.store.scratches.lock().expect("lock"), [session("fix")]);
+    remove(w.svc(), approved_removal(&w, "fix")).expect("succeeds");
+    assert!(w.store.scratches.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn command_output_is_read_in_the_scratch_directory_only_while_it_exists() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    attach(w.svc(), &agent("fix"), None, Some(&repo), w.harness()).expect("succeeds");
+    let task: TaskId = "b1".parse().expect("visible");
+    let read = || {
+        command_output(w.svc(), &session("fix"), Path::new("/x"), None, &task).expect("succeeds");
+    };
+    read();
+    exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    read();
+    remove(w.svc(), approved_removal(&w, "fix")).expect("succeeds");
+    read();
+    let scratch = crate::testing::MemStore::scratch_path(&session("fix"));
+    assert_eq!(
+        *w.harnesses.0.outputs_read_in.lock().expect("lock"),
+        [None, Some(scratch), None]
+    );
+    assert!(
+        w.store.scratches.lock().expect("lock").is_empty(),
+        "reading never makes one"
+    );
 }
 
 fn approved_removal(w: &World, name: &str) -> Approved {

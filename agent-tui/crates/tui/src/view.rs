@@ -8,8 +8,9 @@ use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
-use agent_core::ops::Deletes;
+use agent_core::ops::{Deletes, DoomedBranch};
 use agent_core::ports::{BranchPullRequest, PullRequestState};
+use agent_core::several::Several;
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -1764,22 +1765,27 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(bulk, now),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
-            let mut body = vec![match plan.deletes() {
+            let mut body = match plan.deletes() {
                 Deletes::Agent {
-                    branch: Some(branch),
+                    branches: Some(branches),
                     ..
-                } => Line::raw(format!(
-                    "Deletes the session, the worktree and the {branch} branch."
-                )),
-                Deletes::Agent { branch: None, .. } => {
-                    Line::raw("Deletes the session and the worktree. It's on no branch.")
+                } => {
+                    let mut lines = vec![Line::raw(format!(
+                        "Deletes the session, the worktree and {}:",
+                        branch_count(branches)
+                    ))];
+                    lines.extend(branch_rows(branches, danger.add_modifier(Modifier::BOLD)));
+                    lines
                 }
-                Deletes::Session => {
-                    Line::raw("Deletes the session. No files or branches are touched.")
-                }
-            }];
+                Deletes::Agent { branches: None, .. } => vec![Line::raw(
+                    "Deletes the session and the worktree. It created no branch.",
+                )],
+                Deletes::Session => vec![Line::raw(
+                    "Deletes the session. No files or branches are touched.",
+                )],
+            };
             body.extend(
-                plan.hazards()
+                plan.worktree_hazards()
                     .iter()
                     .map(|h| Line::styled(h.to_string(), danger.add_modifier(Modifier::BOLD))),
             );
@@ -2007,6 +2013,27 @@ const MARKED_LISTED: usize = 8;
 /// One row or more per agent a bulk confirmation goes ahead with, up to
 /// [`MARKED_LISTED`] agents, then a row per agent it leaves alone, after
 /// `lead` so its name lines up with the others'.
+fn branch_count(branches: &Several<DoomedBranch>) -> String {
+    match branches.count().get() {
+        1 => "1 branch".to_string(),
+        n => format!("{n} branches"),
+    }
+}
+
+/// One row per branch a removal deletes, with what deleting it loses.
+fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'static>> {
+    branches
+        .iter()
+        .map(|branch| {
+            let mut spans = vec![Span::raw(format!("  {}", branch.name()))];
+            if let Some(loss) = branch.loss() {
+                spans.push(Span::styled(format!("  {loss}"), danger));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 fn marked_rows<T>(
     bulk: &Bulk<T>,
     lead: &str,
@@ -2048,27 +2075,31 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
     let danger = error().add_modifier(Modifier::BOLD);
     let mut body = marked_rows(bulk, "", |proposal| {
         let plan = proposal.plan();
-        let deletes = match plan.deletes() {
+        let (deletes, branches) = match plan.deletes() {
             Deletes::Agent {
-                branch: Some(branch),
+                branches: Some(branches),
                 ..
-            } => format!("worktree and {branch}"),
-            Deletes::Agent { branch: None, .. } => "worktree".to_string(),
-            Deletes::Session => "session only".to_string(),
+            } => (
+                format!("worktree and {}", branch_count(branches)),
+                branch_rows(branches, danger),
+            ),
+            Deletes::Agent { branches: None, .. } => ("worktree".to_string(), Vec::new()),
+            Deletes::Session => ("session only".to_string(), Vec::new()),
         };
         let mut rows = vec![Line::from(vec![
             Span::raw(plan.name().to_string()),
             Span::styled(format!("  {deletes}"), dim()),
         ])];
+        rows.extend(branches);
         rows.extend(
-            plan.hazards()
+            plan.worktree_hazards()
                 .iter()
                 .map(|h| Line::styled(format!("  {h}"), danger)),
         );
         rows
     });
     body.push(Line::styled(
-        "Deletes each session, worktree and branch.",
+        "Deletes each session, worktree and the branches listed.",
         dim(),
     ));
     let (key, label, border) = if bulk.loses_work() {
@@ -2847,6 +2878,90 @@ mod tests {
     }
 
     use super::*;
+
+    fn removal_with_branches(world: &agent_core::testing::World, agent: &str) -> Proposal {
+        use agent_core::model::Head;
+        use agent_core::ports::BranchState;
+
+        let at = world.agent(agent, agent_core::testing::Doing::Idle);
+        let path = at.cwd().to_path_buf();
+        let branch = |name: &str| name.parse().expect("a branch name");
+        world.vcs.set_head(&path, Head::Branch(branch("fix")));
+        world
+            .vcs
+            .set_created(&path, &[branch("first-try"), branch("fix")]);
+        world.vcs.set_state(
+            &branch("first-try"),
+            BranchState::Unmerged {
+                ahead: NonZeroUsize::new(2).expect("not zero"),
+            },
+        );
+        world.vcs.dirty.lock().expect("lock").insert(path, 3);
+        let name: SessionName = agent.parse().expect("a name");
+        let target = agent_core::ops::removable(world.svc(), &name).expect("removable");
+        Proposal::from(
+            agent_core::ops::plan_removal(world.svc(), target)
+                .expect("plans")
+                .elsewhere()
+                .expect("not own"),
+        )
+    }
+
+    fn texts(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_removal_confirmation_lists_every_branch_it_deletes_with_what_each_loses() {
+        let world = agent_core::testing::World::new();
+        let card = confirm_card(
+            &Confirm::Remove(removal_with_branches(&world, "payroll-fix")),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(
+            texts(&card.body),
+            [
+                "Deletes the session, the worktree and 2 branches:",
+                "  first-try  2 unmerged commits",
+                "  fix",
+                "3 uncommitted files",
+            ]
+        );
+        let loss = card.body[1].spans.last().expect("the loss");
+        assert_eq!(loss.style.fg, error().fg);
+    }
+
+    #[test]
+    fn the_marked_removal_confirmation_lists_each_agents_branches_with_what_each_loses() {
+        let world = agent_core::testing::World::new();
+        let bulk = crate::marks::Bulk {
+            go: Several::of([
+                removal_with_branches(&world, "payroll-fix"),
+                removal_with_branches(&world, "auth-refresh"),
+            ])
+            .expect("two"),
+            skipped: Vec::new(),
+        };
+        let card = confirm_card(
+            &Confirm::MarkedRemovals(Box::new(bulk)),
+            SystemTime::UNIX_EPOCH,
+        );
+        let body = texts(&card.body);
+        for agent in ["payroll-fix", "auth-refresh"] {
+            let at = body
+                .iter()
+                .position(|line| *line == format!("{agent}  worktree and 2 branches"))
+                .expect("the agent's row");
+            assert_eq!(
+                body[at + 1..at + 4],
+                [
+                    "  first-try  2 unmerged commits",
+                    "  fix",
+                    "  3 uncommitted files"
+                ]
+            );
+        }
+    }
 
     #[test]
     fn times_read_in_the_largest_whole_unit() {

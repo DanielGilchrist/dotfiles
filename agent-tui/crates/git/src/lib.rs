@@ -10,13 +10,15 @@ use agent_core::model::{Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    Added, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind, Checkout,
-    Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError, LocalBranch,
-    PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees, TrackedState,
-    Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
+    Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
+    Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
+    LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees,
+    TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
 use serde_json::Value;
+
+mod reflog;
 
 /// A diff over this many lines keeps only the first of them.
 const DIFF_LINES: usize = 5000;
@@ -594,6 +596,34 @@ impl Git {
         Ok(BranchState::UpstreamGone { ahead })
     }
 
+    /// `branch` among the local branches, from any of the repo's
+    /// worktrees: refs are shared.
+    fn local_branch_in(
+        dir: &Path,
+        branch: &BranchName,
+    ) -> Result<Option<LocalBranch>, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"));
+        Ok(query(&mut cmd)?.then(|| LocalBranch::found(branch.clone())))
+    }
+
+    /// `reference`'s reflog as seen from `dir`, oldest first. `HEAD` is the
+    /// worktree's own.
+    fn reflog(dir: &Path, reference: &str) -> Result<Vec<reflog::Entry>, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args([
+            "reflog",
+            "show",
+            "--date=unix",
+            reflog::FORMAT,
+            reference,
+            "--",
+        ]);
+        let out = process::run(&mut cmd)?;
+        reflog::parse(&out).map_err(|e| parse_error(&cmd, e))
+    }
+
     fn checkout(dir: &Path) -> Result<Checkout, CommandError> {
         let mut cmd = git(dir);
         cmd.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -819,10 +849,7 @@ impl Vcs for Git {
         repo: &RepoRoot,
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args(["rev-parse", "--verify", "--quiet"])
-            .arg(format!("refs/heads/{branch}"));
-        Ok(query(&mut cmd)?.then(|| LocalBranch::found(branch.clone())))
+        Self::local_branch_in(repo.path(), branch)
     }
 
     fn remote_branch(
@@ -996,6 +1023,29 @@ impl Vcs for Git {
 
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
         process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
+    }
+
+    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError> {
+        let current = self.head(worktree)?.into_branch();
+        let arrivals = reflog::arrivals(&Self::reflog(worktree, "HEAD")?, current.as_ref());
+        let mut created = Vec::new();
+        for branch in reflog::candidates(&arrivals) {
+            let Some(local) = Self::local_branch_in(worktree, &branch)? else {
+                continue;
+            };
+            let log = Self::reflog(worktree, &format!("refs/heads/{branch}"))?;
+            if reflog::created_by(&arrivals, &branch, &log) {
+                created.push(local);
+            }
+        }
+        Ok(created)
+    }
+
+    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError> {
+        Ok(reflog::age(
+            &Self::reflog(worktree, "HEAD")?,
+            &Self::reflog(worktree, &format!("refs/heads/{branch}"))?,
+        ))
     }
 
     fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {

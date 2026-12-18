@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::activity::{Activity, AgentId, Going, Reported, Stopped, TaskId, ToolId, TranscriptRef};
 use crate::config::HostKind;
 use crate::model::{Head, Presence, Running, Worktree};
-use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{
+    AgentName, BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
+};
 use crate::paths::{AgentWorktree, RepoRoot};
 use crate::process::{CommandError, LaunchSpec};
 use crate::size::TermSize;
@@ -513,6 +515,16 @@ pub enum WorktreeStart {
     AtRemote(RemoteBranch),
 }
 
+/// Whether a branch is known to have existed before a worktree was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchAge {
+    /// Its reflog has an entry from before the worktree's own first one.
+    PredatesWorktree,
+    /// Nothing proves it: the reflogs that would were never written or have
+    /// expired, or say it came later.
+    Unproven,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchState {
     Missing,
@@ -571,6 +583,20 @@ pub trait Vcs: Send + Sync {
     /// remote ref (work on a detached HEAD).
     fn unreachable_commits(&self, worktree: &Path) -> Result<usize, CommandError>;
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError>;
+    /// The local branches created in `worktree` while it existed, read from
+    /// reflogs, which `git worktree prune` deletes with the worktree's
+    /// admin dir: call it before. A branch counts when its own reflog
+    /// starts with its creation and the worktree's HEAD reflog shows HEAD
+    /// arriving on it at the same commit within a second of that (`git
+    /// checkout -b`, `git switch -c`, `git worktree add -b`). Renames of the
+    /// checked-out branch are followed. Missing or expired reflogs leave a
+    /// branch out, never in.
+    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError>;
+    /// Whether `branch` existed before `worktree` was made, read from the
+    /// same reflogs as [`Vcs::created_branches`], so call it before pruning
+    /// too. Only a complete record of the worktree's first entry and an
+    /// older entry in the branch's own log prove it.
+    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError>;
     /// Origin's default branch, `origin/main`, if origin has one.
     fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError>;
     /// What a worktree has done since it forked from the default branch,
@@ -1030,6 +1056,11 @@ pub struct LaunchCtx<'a> {
     /// The agent binary. Harnesses with hooks report through it with
     /// `<report> event <session>`, the hook's JSON payload on stdin.
     pub report: &'a Path,
+    /// The agent's own directory for temporary files, its `TMPDIR`, which
+    /// the harness lets it write to as freely as its working directory. A
+    /// harness keeps its own temporary files there too where it can be told
+    /// to, so they go when the agent is removed.
+    pub scratch: Option<&'a Path>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1179,16 +1210,18 @@ pub trait Harness: Send + Sync {
         Ok(None)
     }
     /// The end of what the background command `task` of the agent working in
-    /// `workdir` has printed. `at` is where the hooks last said the transcript
-    /// is. The default says the harness doesn't know where its commands write.
-    /// Reads files: call it off the UI thread.
+    /// `workdir` has printed. `scratch` is the agent's scratch directory, as
+    /// [`LaunchCtx::scratch`] gave it, and `at` is where the hooks last said
+    /// the transcript is. The default says the harness doesn't know where its
+    /// commands write. Reads files: call it off the UI thread.
     fn command_output(
         &self,
         workdir: &Path,
+        scratch: Option<&Path>,
         at: Option<&TranscriptRef>,
         task: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
-        let _ = (workdir, at, task);
+        let _ = (workdir, scratch, at, task);
         Ok(CommandOutput::Unlocated)
     }
     /// Whether the user has interrupted the activity, from the end of the
@@ -1683,6 +1716,16 @@ pub trait Store: Send + Sync {
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError>;
     fn put_record(&self, name: &SessionName, record: &AgentRecord) -> Result<(), StoreError>;
     fn forget(&self, name: &SessionName) -> Result<(), StoreError>;
+    /// `name`'s own directory for temporary files, made if missing. It
+    /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
+    /// deletes it.
+    fn scratch(&self, name: &SessionName) -> Result<PathBuf, StoreError>;
+    /// `name`'s scratch directory if one has been made, never making one, so
+    /// a read can't bring back one that removal deleted.
+    fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError>;
+    /// Deletes `name`'s scratch directory and everything in it. One never
+    /// made is nothing to delete.
+    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError>;
     /// Appends `message` to the error log. It can't fail the caller.
     fn note(&self, message: &str);
     /// Applies what `name`'s harness reported to its activity.

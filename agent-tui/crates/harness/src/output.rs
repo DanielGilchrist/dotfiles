@@ -80,6 +80,23 @@ pub(crate) struct OutputFile {
 }
 
 impl OutputFile {
+    /// [`open`](Self::open) under the first of `roots` that holds `claimed`.
+    /// A root that can't be resolved holds nothing.
+    pub(crate) fn open_under(
+        roots: &[&Path],
+        claimed: &Path,
+        task: &TaskId,
+        me: Uid,
+    ) -> Result<Self, Refusal> {
+        for root in roots.iter().filter(|root| root.canonicalize().is_ok()) {
+            match Self::open(root, claimed, task, me) {
+                Err(Refusal::Outside) => {}
+                opened => return opened,
+            }
+        }
+        Err(Refusal::Outside)
+    }
+
     /// The only way in. `claimed` is the path the transcript names, `me` the
     /// user running this.
     pub(crate) fn open(
@@ -209,13 +226,14 @@ fn decode(bytes: &[u8], start: u64) -> CommandOutput {
 }
 
 /// Where `task`'s output file is, if a session of `project` has one under
-/// `<root>/claude-<uid>/<project>/<session>/tasks/` as a regular file, the
-/// newest when several do. A task id is unique to a command, so no
-/// transcript is needed to find it, and what is found is only a path to be
-/// opened through [`OutputFile`]. It costs one stat per session directory of
-/// the project, and a session directory that can't be read is skipped.
+/// `<root>/claude-<uid>/<project>/<session>/tasks/` for one of `roots` as a
+/// regular file, the newest when several do. A task id is unique to a
+/// command, so no transcript is needed to find it, and what is found is only
+/// a path to be opened through [`OutputFile`]. It costs one stat per session
+/// directory of the project, and a session directory that can't be read is
+/// skipped.
 pub(crate) fn find_in_tasks(
-    root: &Path,
+    roots: &[&Path],
     me: Uid,
     project: &std::ffi::OsStr,
     task: &TaskId,
@@ -227,15 +245,28 @@ pub(crate) fn find_in_tasks(
     if !plain {
         return Ok(None);
     }
-    let sessions = match std::fs::read_dir(root.join(format!("claude-{me}")).join(project)) {
-        Ok(sessions) => sessions,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
     let name = format!("{}.output", task.as_str());
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for root in roots {
+        let sessions = match std::fs::read_dir(root.join(format!("claude-{me}")).join(project)) {
+            Ok(sessions) => sessions,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        newest = newest_output(sessions, &name, newest);
+    }
+    Ok(newest.map(|(_, path)| path))
+}
+
+/// The newer of `newest` and the newest regular file `name` in the `tasks`
+/// directory of one of `sessions`.
+fn newest_output(
+    sessions: std::fs::ReadDir,
+    name: &str,
+    mut newest: Option<(std::time::SystemTime, PathBuf)>,
+) -> Option<(std::time::SystemTime, PathBuf)> {
     for session in sessions.filter_map(Result::ok) {
-        let candidate = session.path().join("tasks").join(&name);
+        let candidate = session.path().join("tasks").join(name);
         let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
             continue;
         };
@@ -249,7 +280,7 @@ pub(crate) fn find_in_tasks(
             newest = Some((modified, candidate));
         }
     }
-    Ok(newest.map(|(_, path)| path))
+    newest
 }
 
 /// Where the output files of commands were found by name, so a command's
@@ -275,10 +306,11 @@ const RELIST_EVERY: u32 = 10;
 const REMEMBERED_TASKS: usize = 1024;
 
 impl TaskFiles {
-    /// The file of `task` in `project`, from memory or by looking.
+    /// The file of `task` in `project` under one of `roots`, from memory or
+    /// by looking.
     pub(crate) fn of(
         &self,
-        root: &Path,
+        roots: &[&Path],
         me: Uid,
         project: &std::ffi::OsStr,
         task: &TaskId,
@@ -293,7 +325,7 @@ impl TaskFiles {
                 }
             }
         }
-        let found = find_in_tasks(root, me, project, task)?;
+        let found = find_in_tasks(roots, me, project, task)?;
         let mut remembered = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         match &found {
             Some(path) => {

@@ -1093,7 +1093,7 @@ pub const BINDINGS: &[Binding] = &[
             verb: "remove",
             single: |s| s.can(|a| a.remove).then_some("remove"),
         },
-        "Remove the session, worktree and branch. It lists anything that would be lost and asks first.",
+        "Remove the session, worktree, the branches the agent created and its scratch directory. It lists each branch and anything that would be lost and asks first.",
     ),
     Binding::new(
         &["r"],

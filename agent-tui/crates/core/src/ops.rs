@@ -1,20 +1,18 @@
 use std::collections::BTreeSet;
-use std::fmt;
 use std::io;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use crate::activity::{Hold, Join, MainEvent, Move, Reported, Standing, TranscriptRef};
+use crate::activity::{Hold, Join, MainEvent, Move, Reported, Standing, TaskId, TranscriptRef};
 use crate::discover::{self, Warning};
-use crate::model::{HostedRepo, HostedWorktree, Presence, Removable, Running, Snapshot, Startable};
+use crate::model::{HostedRepo, HostedWorktree, Presence, Running, Snapshot, Startable};
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
 };
-use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, TrashSlot, WorktreeState};
+use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
-    AgentRecord, Attachment, BranchPullRequest, BranchState, Fetch, Forge, Harness, HarnessError,
+    AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge, Harness, HarnessError,
     HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, PaneCommand, Probe,
     SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
     WorktreeStart,
@@ -68,7 +66,7 @@ pub enum Error {
     Held { name: SessionName, hold: Hold },
     #[error("{0}'s harness has no way to paste an image")]
     NoImagePaste(SessionName),
-    #[error("would lose work: {}", describe_hazards(.0))]
+    #[error("would lose work: {}", removal::describe_hazards(.0))]
     Hazards(Vec<Hazard>),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
@@ -622,6 +620,21 @@ pub fn harness_for<'a>(svc: Services<'a>, name: &SessionName) -> Result<&'a dyn 
     }
 }
 
+/// What the background command `task` of `name`, working in `workdir`, has
+/// printed, as its harness can find it in the agent's own files and its
+/// scratch directory. `at` is where the hooks last said the transcript is.
+pub fn command_output(
+    svc: Services<'_>,
+    name: &SessionName,
+    workdir: &Path,
+    at: Option<&TranscriptRef>,
+    task: &TaskId,
+) -> Result<CommandOutput> {
+    let harness = harness_for(svc, name)?;
+    let scratch = svc.store.existing_scratch(name)?;
+    Ok(harness.command_output(workdir, scratch.as_deref(), at, task)?)
+}
+
 /// Reads `name`'s transcript for what `standing` asks, and records the move
 /// the answer makes, if it makes one. Nothing is read while `seen` still
 /// describes the file.
@@ -963,12 +976,27 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
         svc.store.put_record(name, &record)?;
     }
     let bootstrap = record.pending().map(|p| &p.prompt);
+    // A scratch directory that can't be made leaves the system's temporary
+    // directory in place rather than stopping the agent.
+    let scratch = svc
+        .store
+        .scratch(name)
+        .inspect_err(|e| {
+            svc.store
+                .note(&format!("{name}: no scratch directory: {e}"));
+        })
+        .ok();
     let spec = harness.launch(&LaunchCtx {
         session: name,
         workdir,
         bootstrap,
         report: svc.exe,
+        scratch: scratch.as_deref(),
     })?;
+    let spec = match scratch {
+        Some(scratch) => spec.env("TMPDIR", scratch),
+        None => spec,
+    };
     // The harness replaces this process, keeping its pid. A failed write
     // must not stop the launch.
     let _ = svc
@@ -1111,243 +1139,6 @@ pub fn checkout_launch(
     execute(svc, plan, None, harness)
 }
 
-/// Something a removal would destroy that exists nowhere else.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Hazard {
-    /// Modified, staged or untracked files.
-    Uncommitted { files: NonZeroUsize },
-    /// Commits on a detached HEAD that no branch or remote holds.
-    Detached { commits: NonZeroUsize },
-    Unmerged {
-        branch: BranchName,
-        ahead: NonZeroUsize,
-    },
-    /// The branch's upstream was deleted, but later commits can't be ruled out.
-    UpstreamGone {
-        branch: BranchName,
-        ahead: NonZeroUsize,
-    },
-    /// No default branch to compare against.
-    Unverifiable { branch: BranchName },
-}
-
-impl fmt::Display for Hazard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let plural = |n: NonZeroUsize, one: &str, many: &str| {
-            format!("{n} {}", if n.get() == 1 { one } else { many })
-        };
-        match self {
-            Self::Uncommitted { files } => write!(
-                f,
-                "{}",
-                plural(*files, "uncommitted file", "uncommitted files")
-            ),
-            Self::Detached { commits } => {
-                write!(f, "{} on no branch", plural(*commits, "commit", "commits"))
-            }
-            Self::Unmerged { branch, ahead } => write!(
-                f,
-                "{branch} has {}",
-                plural(*ahead, "unmerged commit", "unmerged commits")
-            ),
-            Self::UpstreamGone { branch, ahead } => {
-                write!(
-                    f,
-                    "{branch} has {} and its upstream is gone",
-                    plural(*ahead, "commit", "commits")
-                )
-            }
-            Self::Unverifiable { branch } => write!(f, "can't tell whether {branch} is merged"),
-        }
-    }
-}
-
-fn describe_hazards(hazards: &[Hazard]) -> String {
-    hazards
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Everything in `worktree` that removing it would lose.
-fn hazards(
-    svc: Services<'_>,
-    repo: &RepoRoot,
-    worktree: &AgentWorktree,
-    branch: Option<&BranchName>,
-) -> Result<Vec<Hazard>> {
-    let mut found = Vec::new();
-    if let Some(files) = NonZeroUsize::new(svc.vcs.dirty_files(worktree.path())?) {
-        found.push(Hazard::Uncommitted { files });
-    }
-    match branch {
-        None => {
-            if let Some(commits) = NonZeroUsize::new(svc.vcs.unreachable_commits(worktree.path())?)
-            {
-                found.push(Hazard::Detached { commits });
-            }
-        }
-        Some(branch) => match svc.vcs.branch_state(repo, branch)? {
-            BranchState::Missing | BranchState::Safe => {}
-            BranchState::Unmerged { ahead } => found.push(Hazard::Unmerged {
-                branch: branch.clone(),
-                ahead,
-            }),
-            BranchState::UpstreamGone { ahead } => found.push(Hazard::UpstreamGone {
-                branch: branch.clone(),
-                ahead,
-            }),
-            BranchState::Unknown => found.push(Hazard::Unverifiable {
-                branch: branch.clone(),
-            }),
-        },
-    }
-    Ok(found)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Agent {
-        worktree: AgentWorktree,
-        repo: RepoRoot,
-        branch: Option<BranchName>,
-    },
-    Session(SessionName),
-}
-
-/// What removing an agent would do, as seen when it was planned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemovalPlan {
-    target: Target,
-    /// Its session, if running, for killing it alone instead.
-    running: Option<Running>,
-    hazards: Vec<Hazard>,
-}
-
-/// A plan that would lose something. Only this can be forced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hazardous(Box<RemovalPlan>);
-
-impl Hazardous {
-    pub fn plan(&self) -> &RemovalPlan {
-        &self.0
-    }
-
-    /// Go ahead despite the hazards the user saw.
-    pub fn force(self) -> Approved {
-        Approved(Box::new(Approval::Forced(*self.0)))
-    }
-}
-
-/// What a removal deletes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deletes<'a> {
-    /// The session only: there's no worktree or branch.
-    Session,
-    /// The session, the worktree and its branch, if it's on one.
-    Agent {
-        worktree: &'a AgentWorktree,
-        branch: Option<&'a BranchName>,
-    },
-}
-
-/// What removal checks again just before deleting anything.
-enum Recheck {
-    /// Refuse if anything could now be lost.
-    Hazards,
-    /// The user accepted the losses, so only refuse if the branch changed.
-    BranchOnly,
-}
-
-/// A removal the user has agreed to. Only [`RemovalPlan::approve`] and
-/// [`Hazardous::force`] make one.
-#[derive(Debug)]
-pub struct Approved(Box<Approval>);
-
-#[derive(Debug)]
-enum Approval {
-    /// Refused at removal time if anything changed or could be lost.
-    Clean(RemovalPlan),
-    /// Goes ahead despite the hazards the user saw, but still refused if the
-    /// worktree switched branch since.
-    Forced(RemovalPlan),
-}
-
-/// What the user agreed to lose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Consent {
-    /// Nothing: refuse if anything would be lost.
-    Clean,
-    /// Unmerged commits and uncommitted files.
-    Discard,
-}
-
-impl Approved {
-    pub fn plan(&self) -> &RemovalPlan {
-        match &*self.0 {
-            Approval::Clean(plan) | Approval::Forced(plan) => plan,
-        }
-    }
-
-    pub fn name(&self) -> SessionName {
-        self.plan().name()
-    }
-}
-
-impl RemovalPlan {
-    pub fn name(&self) -> SessionName {
-        match &self.target {
-            Target::Agent { worktree, .. } => worktree.name().session(),
-            Target::Session(name) => name.clone(),
-        }
-    }
-
-    pub fn hazards(&self) -> &[Hazard] {
-        &self.hazards
-    }
-
-    /// What removal deletes, for describing it.
-    pub fn deletes(&self) -> Deletes<'_> {
-        match &self.target {
-            Target::Agent {
-                worktree, branch, ..
-            } => Deletes::Agent {
-                worktree,
-                branch: branch.as_ref(),
-            },
-            Target::Session(_) => Deletes::Session,
-        }
-    }
-
-    pub fn running(&self) -> Option<&Running> {
-        self.running.as_ref()
-    }
-
-    /// Approval without forcing, refused when anything could be lost.
-    pub fn approve(self) -> Result<Approved, Hazardous> {
-        if self.hazards.is_empty() {
-            Ok(Approved(Box::new(Approval::Clean(self))))
-        } else {
-            Err(Hazardous(Box::new(self)))
-        }
-    }
-}
-
-/// What `name` refers to for removal: its agent worktree if it has one,
-/// otherwise its session.
-pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
-    if let Ok(agent) = name.as_str().parse::<AgentName>()
-        && let Some(worktree) = find_worktree(svc, &agent)?
-    {
-        return Ok(Removable::Worktree(worktree));
-    }
-    match find_session(svc, name)? {
-        Some(_) => Ok(Removable::Session(name.clone())),
-        None => Err(Error::NotFound(name.clone())),
-    }
-}
-
 /// A plan for a session other than the caller's own, the only kind that can
 /// be approved. `O` is what is known of the caller's own session.
 #[derive(Debug)]
@@ -1386,166 +1177,6 @@ impl<P> Own<P> {
     pub fn plan(&self) -> &P {
         &self.plan
     }
-}
-
-/// The session this process runs in is never offered for killing, and
-/// removing it is a [`Planned::Own`].
-pub fn plan_removal(svc: Services<'_>, target: Removable) -> Result<Planned<RemovalPlan>> {
-    let plan = plan_target(svc, target, svc.own)?;
-    Ok(if svc.own == Some(&plan.name()) {
-        Planned::Own(Own::new(plan.name(), plan))
-    } else {
-        Planned::Elsewhere(plan)
-    })
-}
-
-fn plan_target(
-    svc: Services<'_>,
-    target: Removable,
-    own: Option<&SessionName>,
-) -> Result<RemovalPlan> {
-    let running = |session: Option<SessionInfo>| match session {
-        Some(SessionInfo {
-            name,
-            status: SessionStatus::Live { .. },
-        }) if own != Some(&name) => Some(Running::new(name)),
-        _ => None,
-    };
-    match target {
-        Removable::Session(name) => {
-            let session = find_session(svc, &name)?.ok_or_else(|| Error::NotFound(name.clone()))?;
-            Ok(RemovalPlan {
-                target: Target::Session(name),
-                running: running(Some(session)),
-                hazards: Vec::new(),
-            })
-        }
-        Removable::Worktree(worktree) => {
-            let running = running(find_session(svc, &worktree.name().session())?);
-            let repo = svc
-                .vcs
-                .repo_of(worktree.path())?
-                .ok_or_else(|| Error::NotARepo(worktree.path().to_path_buf()))?;
-            let branch = svc.vcs.head(worktree.path())?.into_branch();
-            let hazards = hazards(svc, &repo, &worktree, branch.as_ref())?;
-            Ok(RemovalPlan {
-                target: Target::Agent {
-                    worktree,
-                    repo,
-                    branch,
-                },
-                running,
-                hazards,
-            })
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum Removed {
-    Session(SessionName),
-    /// The worktree was moved into the trash. [`sweep`] finishes deleting it.
-    /// Later cleanup steps that failed are reported, not fatal.
-    Agent {
-        worktree: AgentWorktree,
-        trashed: TrashSlot,
-        warnings: Vec<String>,
-    },
-}
-
-pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
-    let (plan, recheck) = match *approved.0 {
-        Approval::Clean(plan) => (plan, Recheck::Hazards),
-        Approval::Forced(plan) => (plan, Recheck::BranchOnly),
-    };
-    let name = plan.name();
-    let (worktree, repo, planned) = match plan.target {
-        Target::Session(name) => {
-            svc.host.delete(&name)?;
-            svc.store.forget(&name)?;
-            return Ok(Removed::Session(name));
-        }
-        Target::Agent {
-            worktree,
-            repo,
-            branch,
-        } => (worktree, repo, branch),
-    };
-
-    // Stop the agent (resurrectably) so nothing changes under the final
-    // check. Only once the worktree is safely in the trash is the session
-    // deleted for good. The session may have been started since the plan.
-    let stopped = match find_session(svc, &name)?.map(|s| s.status) {
-        Some(SessionStatus::Live { .. }) => {
-            svc.host.kill(&Running::new(name.clone()))?;
-            Some(&name)
-        }
-        Some(SessionStatus::Exited { .. }) => Some(&name),
-        None => None,
-    };
-    let branch = svc.vcs.head(worktree.path())?.into_branch();
-    if branch != planned {
-        return Err(Error::Changed(name));
-    }
-    if let Recheck::Hazards = recheck {
-        let found = hazards(svc, &repo, &worktree, branch.as_ref())?;
-        if !found.is_empty() {
-            return Err(Error::Hazards(found));
-        }
-    }
-
-    let trash = svc.layout.trash();
-    std::fs::create_dir_all(&trash).map_err(io_error(format!("creating {}", trash.display())))?;
-    let slot = svc.layout.trash_slot(worktree.name());
-    std::fs::rename(worktree.path(), slot.path()).map_err(io_error(format!(
-        "moving {} to the trash",
-        worktree.path().display()
-    )))?;
-
-    let mut warnings = Vec::new();
-    let mut warn = |step: &str, result: Result<()>| {
-        if let Err(e) = result {
-            warnings.push(format!("{step}: {e}"));
-        }
-    };
-    if let Some(session) = stopped {
-        warn(
-            "deleting the session",
-            svc.host.delete(session).map_err(Error::from),
-        );
-    }
-    warn(
-        "pruning worktrees",
-        svc.vcs.prune_worktrees(&repo).map_err(Error::from),
-    );
-    if let Some(branch) = &branch {
-        let delete = svc
-            .vcs
-            .local_branch(&repo, branch)
-            .and_then(|found| match found {
-                Some(local) => svc.vcs.delete_branch(&repo, local),
-                None => Ok(()),
-            });
-        warn(&format!("deleting {branch}"), delete.map_err(Error::from));
-    }
-    warn(
-        "forgetting the agent",
-        svc.store.forget(&name).map_err(Error::from),
-    );
-    if let Some(parent) = worktree.path().parent()
-        && let Err(e) = std::fs::remove_dir(parent)
-        && !matches!(
-            e.kind(),
-            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
-        )
-    {
-        warnings.push(format!("removing {}: {e}", parent.display()));
-    }
-    Ok(Removed::Agent {
-        worktree,
-        trashed: slot,
-        warnings,
-    })
 }
 
 /// Stop a session. It can be resurrected later.
@@ -1590,20 +1221,11 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
     Ok(())
 }
 
-/// Agent worktrees that can be removed without losing anything.
-pub fn merged(svc: Services<'_>) -> Result<Vec<(AgentWorktree, Option<BranchName>)>> {
-    let mut clean = Vec::new();
-    for worktree in svc.layout.scan().map_err(io_error("scanning worktrees"))? {
-        let Some(repo) = svc.vcs.repo_of(worktree.path())? else {
-            continue;
-        };
-        let branch = svc.vcs.head(worktree.path())?.into_branch();
-        if hazards(svc, &repo, &worktree, branch.as_ref())?.is_empty() {
-            clean.push((worktree, branch));
-        }
-    }
-    Ok(clean)
-}
+mod removal;
+pub use removal::{
+    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, RemovalPlan,
+    Removed, merged, plan_removal, removable, remove,
+};
 
 mod restart;
 pub use restart::{

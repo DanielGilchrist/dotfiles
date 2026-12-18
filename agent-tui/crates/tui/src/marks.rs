@@ -1,10 +1,9 @@
 //! Agents marked in [1], which `s`, `r`, `d` and `D` act on together while
 //! any are marked, and what those bulk actions hold while they run.
 
-use std::num::NonZeroUsize;
-
 use agent_core::names::SessionName;
 use agent_core::ops::{RemovalPlan, RestartApproval};
+pub use agent_core::several::Several;
 
 use crate::model::{Proposal, StatusKind, Ticket};
 use crate::typed::Message;
@@ -23,39 +22,6 @@ impl Mark {
             Self::Unmarked => Self::Marked,
             Self::Marked => Self::Unmarked,
         }
-    }
-}
-
-/// At least one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Several<T> {
-    first: T,
-    rest: Vec<T>,
-}
-
-impl<T> Several<T> {
-    pub fn of(items: impl IntoIterator<Item = T>) -> Option<Self> {
-        let mut items = items.into_iter();
-        let first = items.next()?;
-        Some(Self {
-            first,
-            rest: items.collect(),
-        })
-    }
-
-    pub fn count(&self) -> NonZeroUsize {
-        NonZeroUsize::MIN.saturating_add(self.rest.len())
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        std::iter::once(&self.first).chain(&self.rest)
-    }
-
-    pub fn into_vec(self) -> Vec<T> {
-        let mut all = Vec::with_capacity(self.rest.len() + 1);
-        all.push(self.first);
-        all.extend(self.rest);
-        all
     }
 }
 

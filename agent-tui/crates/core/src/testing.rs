@@ -7,19 +7,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::activity::{Activity, Going, Input, MainEvent, Reported, Stopped, TranscriptRef};
+use crate::activity::{
+    Activity, Going, Input, MainEvent, Reported, Stopped, TaskId, TranscriptRef,
+};
 use crate::model::{Head, HostedWorktree, Running, Startable, Worktree};
-use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{AgentName, BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
-    AgentRecord, Attachment, BranchLog, BranchPullRequest, BranchState, Branches, Change, Checkout,
-    ClientControl, Compared, DiffBase, Extent, Fetch, FileDiff, Forge, Harness, HarnessError,
-    HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError, Listing, Liveness, LocalBranch,
-    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
-    RemoteRef, Rendering, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop,
-    Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs,
-    WorktreeFacts, WorktreeStart,
+    AgentRecord, Attachment, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
+    Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase, Extent, Fetch, FileDiff,
+    Forge, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError,
+    Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe,
+    PullRequestHead, RemoteBranch, RemoteRef, Rendering, RepoWorktrees, Seen, SessionHost,
+    SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
+    Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -57,6 +59,10 @@ pub struct FakeVcs {
     pub dirty: Mutex<HashMap<PathBuf, usize>>,
     pub detached_commits: Mutex<HashMap<PathBuf, usize>>,
     pub deleted: Mutex<Vec<BranchName>>,
+    /// The branches each worktree created, as its reflogs would show.
+    pub created: Mutex<HashMap<PathBuf, Vec<BranchName>>>,
+    /// The branches each worktree's reflogs prove existed before it.
+    pub older: Mutex<HashMap<PathBuf, Vec<BranchName>>>,
     /// Paths that aren't inside any repo.
     pub not_repos: Mutex<Vec<PathBuf>>,
     /// Paths inside some other repo than `root`.
@@ -84,6 +90,8 @@ impl FakeVcs {
             dirty: Mutex::default(),
             detached_commits: Mutex::default(),
             deleted: Mutex::default(),
+            created: Mutex::default(),
+            older: Mutex::default(),
             not_repos: Mutex::default(),
             other_repos: Mutex::default(),
             on_origin: Mutex::default(),
@@ -101,6 +109,20 @@ impl FakeVcs {
             .lock()
             .expect("lock")
             .insert(path.to_path_buf(), head);
+    }
+
+    pub fn set_created(&self, worktree: &Path, branches: &[BranchName]) {
+        self.created
+            .lock()
+            .expect("lock")
+            .insert(worktree.to_path_buf(), branches.to_vec());
+    }
+
+    pub fn set_older(&self, worktree: &Path, branches: &[BranchName]) {
+        self.older
+            .lock()
+            .expect("lock")
+            .insert(worktree.to_path_buf(), branches.to_vec());
     }
 
     pub fn set_state(&self, branch: &BranchName, state: BranchState) {
@@ -296,6 +318,35 @@ impl Vcs for FakeVcs {
             .expect("lock")
             .push(branch.name().clone());
         Ok(())
+    }
+
+    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError> {
+        let deleted = self.deleted.lock().expect("lock");
+        Ok(self
+            .created
+            .lock()
+            .expect("lock")
+            .get(worktree)
+            .into_iter()
+            .flatten()
+            .filter(|b| !deleted.contains(b))
+            .cloned()
+            .map(LocalBranch::found)
+            .collect())
+    }
+
+    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError> {
+        let older = self
+            .older
+            .lock()
+            .expect("lock")
+            .get(worktree)
+            .is_some_and(|older| older.contains(branch));
+        Ok(if older {
+            BranchAge::PredatesWorktree
+        } else {
+            BranchAge::Unproven
+        })
     }
 }
 
@@ -612,7 +663,16 @@ pub struct MemStore {
     /// Applying a report fails, as when the state directory can't be written.
     pub report_fails: Mutex<bool>,
     pub notes: Mutex<Vec<String>>,
+    /// The sessions with a scratch directory.
+    pub scratches: Mutex<Vec<SessionName>>,
     pub journal: Journal,
+}
+
+impl MemStore {
+    /// Where [`Store::scratch`] says `name`'s scratch directory is.
+    pub fn scratch_path(name: &SessionName) -> std::path::PathBuf {
+        std::path::Path::new("/state/scratch").join(name.as_str())
+    }
 }
 
 impl MemStore {
@@ -675,6 +735,34 @@ impl Store for MemStore {
         self.unpin(name)?;
         self.records.lock().expect("lock").remove(name);
         self.activities.lock().expect("lock").remove(name);
+        Ok(())
+    }
+
+    fn scratch(&self, name: &SessionName) -> Result<std::path::PathBuf, StoreError> {
+        let mut scratches = self.scratches.lock().expect("lock");
+        if !scratches.contains(name) {
+            scratches.push(name.clone());
+        }
+        Ok(Self::scratch_path(name))
+    }
+
+    fn existing_scratch(
+        &self,
+        name: &SessionName,
+    ) -> Result<Option<std::path::PathBuf>, StoreError> {
+        Ok(self
+            .scratches
+            .lock()
+            .expect("lock")
+            .contains(name)
+            .then(|| Self::scratch_path(name)))
+    }
+
+    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError> {
+        self.scratches
+            .lock()
+            .expect("lock")
+            .retain(|s| s.as_str() != name.as_str());
         Ok(())
     }
 
@@ -796,6 +884,8 @@ pub struct FakeHarness {
     pub lookup_fails: AtomicBool,
     /// The harness has no key for pasting an image.
     pub no_image_paste: AtomicBool,
+    /// The scratch directory each read of a command's output was given.
+    pub outputs_read_in: Mutex<Vec<Option<PathBuf>>>,
     pub journal: Journal,
 }
 
@@ -815,6 +905,7 @@ impl FakeHarness {
             stop: Arc::new(Mutex::new(Stopping::Works)),
             lookup_fails: AtomicBool::new(false),
             no_image_paste: AtomicBool::new(false),
+            outputs_read_in: Mutex::new(Vec::new()),
             journal,
         }
     }
@@ -878,6 +969,20 @@ impl Harness for FakeHarness {
 
     fn paste_image(&self) -> Option<Vec<u8>> {
         (!self.no_image_paste.load(Ordering::SeqCst)).then(|| b"<image>".to_vec())
+    }
+
+    fn command_output(
+        &self,
+        _: &Path,
+        scratch: Option<&Path>,
+        _: Option<&TranscriptRef>,
+        _: &TaskId,
+    ) -> Result<CommandOutput, HarnessError> {
+        self.outputs_read_in
+            .lock()
+            .expect("lock")
+            .push(scratch.map(Path::to_path_buf));
+        Ok(CommandOutput::Unlocated)
     }
 
     fn survivor(&self, workdir: &Path, _: Option<&TranscriptRef>) -> Result<Lookup, HarnessError> {
