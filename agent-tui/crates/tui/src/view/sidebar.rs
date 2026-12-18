@@ -358,15 +358,19 @@ enum Title {
     /// By its label, with its repo on the right, as in the Pinned tab,
     /// where every card is pinned.
     Pinned(String),
-    /// By its repo, standing in for a repo with no other entry.
+    /// By its repo, standing in for a repo with no other entry, or a
+    /// repo's main checkout outside its repo's group.
     Repo(String),
+    /// A repo's main checkout by its repo, indented under its open repo, so
+    /// it can't be read as an agent named after its branch.
+    MainChild(String),
 }
 
 impl Title {
     fn indent(&self) -> &'static str {
         match self {
             Self::Label | Self::Repo(_) | Self::Pinned(_) | Self::Inbox(_) => "",
-            Self::Child => "  ",
+            Self::Child | Self::MainChild(_) => "  ",
         }
     }
 }
@@ -479,7 +483,7 @@ impl<'m> Deck<'m> {
         let shows_pin = entry.pin().is_some() && !matches!(title, Title::Pinned(_));
         let mut repo = None;
         match title {
-            Title::Repo(name) => {
+            Title::Repo(name) | Title::MainChild(name) => {
                 left.push(Span::styled(name, style));
                 if let Some(Head::Branch(branch)) = entry.head() {
                     left.push(Span::styled(format!(" {branch}"), dim()));
@@ -1216,10 +1220,9 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                 let repo_name = repo.name().into_owned();
                 let beside = repo_name != entry.label();
                 let title = match place {
+                    Placement::Nested if entry.is_main() => Title::MainChild(repo_name),
+                    _ if entry.is_main() => Title::Repo(repo_name),
                     Placement::Solo => Title::Repo(repo_name),
-                    Placement::Pinned | Placement::Inbox if entry.is_main() => {
-                        Title::Repo(repo_name)
-                    }
                     Placement::Pinned if beside => Title::Pinned(repo_name),
                     Placement::Inbox if beside => Title::Inbox(repo_name),
                     Placement::Nested => Title::Child,
@@ -3278,6 +3281,19 @@ mod tests {
         };
         assert!(card("payroll-fix-3").ends_with('+'), "{rows:#?}");
         assert!(!card("auth-refresh-2").ends_with('+'), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_main_checkout_on_a_branch_is_named_by_its_repo_under_its_repo() {
+        let mut m = crate::fixtures::main_checkout_on_a_feature_branch();
+        m.show_view(Tab::Overview);
+        let lines = texts(&laid(&mut m, (120, 30)).list.lines);
+        let main = lines
+            .iter()
+            .find(|l| l.contains("chore/enums"))
+            .unwrap_or_else(|| panic!("listed\n{}", lines.join("\n")));
+        assert!(main.contains("api chore/enums"), "{}", lines.join("\n"));
+        assert!(after_gutter(main).starts_with("  "), "{}", lines.join("\n"));
     }
 
     #[test]

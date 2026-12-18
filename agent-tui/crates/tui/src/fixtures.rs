@@ -639,6 +639,31 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
     .0
 }
 
+/// `api`'s main checkout live on `chore/enums`, beside an agent `auth`.
+pub fn main_checkout_on_a_feature_branch() -> Model {
+    let observation = Observation {
+        sessions: vec![live("api", "/src/api"), live("auth", "/w/api/auth")],
+        repos: vec![(
+            RepoRoot::new("/src/api".into()).expect("absolute"),
+            RepoWorktrees {
+                main: on_branch("/src/api", "chore/enums"),
+                linked: vec![on_branch("/w/api/auth", "fix-login")],
+            },
+        )],
+        warnings: Vec::new(),
+    };
+    let snapshot = assemble(
+        &observation,
+        &Layout::new("/w".into()).expect("absolute"),
+        &[],
+        agent_core::testing::NAME_LIMIT,
+    )
+    .0;
+    let mut m = model("/elsewhere");
+    update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    m
+}
+
 /// `api` and `web` with their main checkouts live on `main`, both pinned.
 pub fn pinned_main_checkouts() -> Model {
     let observation = Observation {
