@@ -101,42 +101,11 @@
     "deny": [],
     "defaultMode": "auto"
   },
-  "model": "opus",
   "enabledPlugins": {
     "developer-tooling@tanda-plugins": true
   },
   "feedbackDrafts": "off",
   "effortLevel": "medium",
-  "tui": "fullscreen",
-  "claudeMdExcludes": [
-    "CLAUDE.md",
-    ".claude/CLAUDE.md",
-    ".claude/rules/**",
-    "AGENTS.md"
-  ],
-  "theme": "dark",
-  "idleCompaction": false,
-  "skipAutoPermissionPrompt": true,
-  "defaultMode": "acceptEdits",
-  "additionalDirectories": [
-    "~/repos",
-    "~/.local/share/mise/installs",
-    "~/worktrees"
-  ],
-  "mcpServers": {
-    "circleci": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@circleci/mcp-server-circleci@latest"
-      ]
-    },
-    "sentry-server": {
-      "type": "http",
-      "url": "https://mcp.sentry.dev/mcp"
-    }
-  },
-  "skipWorkflowUsageWarning": true,
   "modelSettings": {
     "claude-opus-5-5": {
       "autoCompactWindow": 1000000
@@ -167,6 +136,36 @@
     },
     "claude-opus-4-7": {
       "autoCompactWindow": 1000000
+    }
+  },
+  "tui": "fullscreen",
+  "skipWorkflowUsageWarning": true,
+  "claudeMdExcludes": [
+    "CLAUDE.md",
+    ".claude/CLAUDE.md",
+    ".claude/rules/**",
+    "AGENTS.md"
+  ],
+  "theme": "dark",
+  "idleCompaction": false,
+  "skipAutoPermissionPrompt": true,
+  "defaultMode": "acceptEdits",
+  "additionalDirectories": [
+    "~/repos",
+    "~/.local/share/mise/installs",
+    "~/worktrees"
+  ],
+  "mcpServers": {
+    "circleci": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@circleci/mcp-server-circleci@latest"
+      ]
+    },
+    "sentry-server": {
+      "type": "http",
+      "url": "https://mcp.sentry.dev/mcp"
     }
   }
 }
