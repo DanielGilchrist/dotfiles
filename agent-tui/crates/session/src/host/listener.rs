@@ -117,11 +117,27 @@ impl Listener {
     }
 }
 
+/// Binds a socket that is complete by the time it can be reached: it gets
+/// its mode and has its inode read under a staging name, no longer than its
+/// own so it fits wherever that does, and is then renamed into place. So
+/// losing the file at any moment after that is a missing socket, never a
+/// failed bind. The lock beside the socket keeps other hosts off both names.
 fn bind_free(path: &SocketPath) -> io::Result<(UnixListener, Inode)> {
-    let socket = UnixListener::bind(path.as_path())?;
-    std::fs::set_permissions(path.as_path(), std::fs::Permissions::from_mode(0o600))?;
+    let path = path.as_path();
+    let staged = path.with_extension("new");
+    match std::fs::remove_file(&staged) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Ok(()) | Err(_) => {}
+    }
+    let socket = UnixListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
     socket.set_nonblocking(true)?;
-    let meta = std::fs::symlink_metadata(path.as_path())?;
+    let meta = std::fs::symlink_metadata(&staged)?;
+    if path.symlink_metadata().is_ok() {
+        std::fs::remove_file(&staged)?;
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    std::fs::rename(&staged, path)?;
     let bound = Inode {
         device: meta.dev(),
         number: meta.ino(),
@@ -225,6 +241,35 @@ fn accept_pending(listener: &Listener, shared: &Arc<Shared>, inbox: &SyncSender<
             shared
                 .log
                 .warn(format_args!("starting a connection thread: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::{Sandbox, session};
+
+    use super::*;
+
+    #[test]
+    fn a_socket_deleted_the_moment_it_appears_does_not_fail_the_bind() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.socket(&session("raced"));
+        for _ in 0..20 {
+            let bound = thread::scope(|scope| {
+                let deleter = scope.spawn(|| {
+                    while std::fs::remove_file(path.as_path()).is_err() {
+                        std::hint::spin_loop();
+                    }
+                });
+                let bound = Listener::bind(path.clone());
+                if bound.is_err() {
+                    let _ = File::create(path.as_path());
+                }
+                deleter.join().expect("the deleter ends");
+                bound
+            });
+            assert!(bound.is_ok(), "{:?}", bound.err());
         }
     }
 }
