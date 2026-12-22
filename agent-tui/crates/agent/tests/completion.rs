@@ -113,6 +113,8 @@ fn live_agents_are_listed_first_then_exited_then_those_without_a_session() {
     assert_eq!(
         listed,
         "fix\tlive · api\n\
+         stray\tlive\n\
+         gone\texited\n\
          old\texited · api\n\
          idle\tno session · api\n\
          odd\tno session · ta b\n\
@@ -127,7 +129,7 @@ fn without_notes_each_line_is_the_bare_name_and_none_holds_a_tab() {
     let listed = scratch.complete(&["agents"]);
     assert_eq!(
         listed.lines().collect::<Vec<_>>(),
-        ["fix", "old", "idle", "odd", "solo", "zed"]
+        ["fix", "stray", "gone", "old", "idle", "odd", "solo", "zed"]
     );
     assert!(!listed.contains('\t'));
 }
@@ -142,14 +144,9 @@ fn an_unreachable_host_leaves_every_agent_unknown_and_listed_anyway() {
 }
 
 #[test]
-fn host_sessions_and_pins_that_match_no_known_agent_are_not_offered() {
+fn a_pin_that_matches_no_agent_or_session_is_not_offered() {
     let listed = Scratch::new().complete(&["agents"]);
-    for foreign in ["stray", "gone", "pinned-one"] {
-        assert!(
-            !listed.lines().any(|l| l == foreign),
-            "{foreign} in {listed}"
-        );
-    }
+    assert!(!listed.lines().any(|l| l == "pinned-one"), "{listed}");
 }
 
 #[test]
@@ -378,7 +375,10 @@ fn fish_offers_names_live_first_where_a_name_is_next_and_not_after_it() {
         .into_iter()
         .map(|line| line.split('\t').next().unwrap_or_default().to_string())
         .collect();
-    assert_eq!(names, ["fix", "old", "idle", "odd", "solo", "zed"]);
+    assert_eq!(
+        names,
+        ["fix", "stray", "gone", "old", "idle", "odd", "solo", "zed"]
+    );
     assert!(fish_offers(&scratch, "agent attach -e hi f")[0].starts_with("fix\tlive · api"));
     let after_name = fish_offers(&scratch, "agent attach fix ");
     assert!(
@@ -441,7 +441,7 @@ fn bash_completes_the_name_after_attach_and_the_value_after_repo() {
     };
     assert_eq!(
         offered("agent attach ''", 2),
-        ["fix", "old", "idle", "odd", "solo", "zed"]
+        ["fix", "stray", "gone", "old", "idle", "odd", "solo", "zed"]
     );
     assert_eq!(offered("agent attach f", 2), ["fix"]);
     assert!(!offered("agent attach fix ''", 3).iter().any(|l| l == "old"));
@@ -475,7 +475,9 @@ fn zsh_describes_the_name_after_attach_with_its_note_and_falls_back_after_it() {
     };
     let names = run("agent attach ''", 3);
     assert_eq!(names[0], "fix:live · api");
-    assert_eq!(names[1], "old:exited · api");
+    assert_eq!(names[1], "stray:live");
+    assert_eq!(names[2], "gone:exited");
+    assert_eq!(names[3], "old:exited · api");
     assert_eq!(run("agent attach fix ''", 4), ["FALLBACK"]);
     assert_eq!(run("agent --harness ''", 3), ["claude"]);
     assert_eq!(run("agent attach -", 3), ["FALLBACK"]);

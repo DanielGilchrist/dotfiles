@@ -145,11 +145,10 @@ pub fn bounded<T: Send + 'static>(
     heard.recv_timeout(limit).map_err(|_| Slow { what, limit })
 }
 
-/// The agents this tool knows, as `agent attach` can reach them: worktrees
-/// under the worktrees root, the main-checkout sessions of listed repos and
-/// every stored record. The host's sessions only say whether those are
-/// live. A session that matches none of them isn't an agent of ours and is
-/// left out. Live agents come first.
+/// The agents a command can name: worktrees under the worktrees root, the
+/// main-checkout sessions of listed repos, every stored record and every
+/// session the host lists, so whatever `agent ls` shows is offered, such as
+/// a session whose repo is gone. Live agents come first.
 pub fn agents(svc: Services<'_>) -> Completion {
     agents_within(svc, SOURCE_BUDGET)
 }
@@ -187,6 +186,9 @@ fn agents_within(svc: Services<'_>, budget: Duration) -> Completion {
             None
         }
     };
+    for name in liveness.iter().flat_map(HashMap::keys) {
+        known.entry(name.clone()).or_insert(None);
+    }
 
     let mut ranked: Vec<_> = known
         .into_iter()
@@ -372,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn only_agents_the_tool_knows_are_offered_and_the_host_only_sets_their_state() {
+    fn every_session_agent_ls_shows_is_offered_even_one_matching_no_repo() {
         let w = World::new();
         w.store.pin(&session("pinned")).expect("pins");
         w.store
@@ -390,6 +392,7 @@ mod tests {
             lines(&done, Notes::Shown),
             [
                 "recorded\tlive".to_string(),
+                "stray\texited".to_string(),
                 format!("{repo}\tno session · {repo}"),
             ]
         );
