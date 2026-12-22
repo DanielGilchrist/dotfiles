@@ -72,6 +72,17 @@ pub fn normalise(path: &Path) -> PathBuf {
     out
 }
 
+/// `path` with the links in the part of it that exists followed.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let real = existing.canonicalize().ok()?;
+            let rest = path.strip_prefix(existing).ok()?;
+            Some(real.components().chain(rest.components()).collect())
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn home() -> Result<PathBuf, PathError> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -212,10 +223,17 @@ impl Layout {
 
     /// `$AGENT_WORKTREES`, defaulting to `~/worktrees`.
     pub fn from_env() -> Result<Self, PathError> {
-        match std::env::var_os("AGENT_WORKTREES") {
-            Some(root) => Self::new(PathBuf::from(root)),
-            None => Self::new(home()?.join("worktrees")),
-        }
+        let root = match std::env::var_os("AGENT_WORKTREES") {
+            Some(root) => PathBuf::from(root),
+            None => home()?.join("worktrees"),
+        };
+        Self::linked(root)
+    }
+
+    /// A root that may be reached through links. Git and the kernel name
+    /// what is under it by its real path, so that is the one kept.
+    fn linked(root: PathBuf) -> Result<Self, PathError> {
+        Self::new(resolved(&absolute(root)?))
     }
 
     pub fn root(&self) -> &Path {
@@ -364,6 +382,20 @@ mod tests {
             .expect("succeeds");
         assert_eq!(wt.path(), Path::new("/w/api/fix"));
         assert_eq!(wt.name().as_str(), "fix");
+    }
+
+    #[test]
+    fn a_root_behind_a_link_is_known_by_its_real_path_before_and_after_it_exists() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let real = tmp.path().canonicalize().expect("exists").join("real");
+        std::fs::create_dir(&real).expect("creates");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("links");
+        let root = || Layout::linked(link.join("w")).expect("absolute").root;
+        assert_eq!(root(), real.join("w"));
+        std::fs::create_dir(real.join("w")).expect("creates");
+        assert_eq!(root(), real.join("w"));
+        assert!(Layout::linked("w".into()).is_err());
     }
 
     #[test]
