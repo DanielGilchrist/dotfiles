@@ -530,7 +530,6 @@ impl SessionHost for FakeHost {
         pane: &PaneCommand,
         _: Attachment,
     ) -> Result<LaunchSpec, HostError> {
-        name.within(NAME_LIMIT)?;
         if *self.create_fails.lock().expect("lock") {
             return Err(HostError::Io {
                 context: "creating a session".into(),

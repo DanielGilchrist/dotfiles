@@ -2,8 +2,8 @@
 //!
 //! The claims on readline, the terminal driver and zellij are from memory of
 //! those programs' defaults and have not been checked against their
-//! documentation. Zellij's Alt claims are `Rare`: it is being replaced, and the
-//! chords are the user's own choice. The claims on agents are checked against Claude Code's
+//! documentation. Zellij's Alt claims are `Rare`: they matter only to someone
+//! running `agent` inside it, and the chords are the user's own choice. The claims on agents are checked against Claude Code's
 //! interactive mode documentation (<https://code.claude.com/docs/en/interactive-mode>),
 //! which lists Esc, Ctrl+C D G L O R B T S Z J V, Shift+Tab, Alt+P T O,
 //! Alt+B F D Y (Option as Meta on macOS) and Ctrl+X chords, and doesn't list

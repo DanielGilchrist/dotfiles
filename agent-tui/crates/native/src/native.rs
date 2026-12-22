@@ -323,7 +323,6 @@ impl SessionHost for Native {
         pane: &PaneCommand,
         how: Attachment,
     ) -> Result<LaunchSpec, HostError> {
-        name.within(self.name_limit())?;
         let name = name.session();
         self.spawn(name, Some(pane))?;
         Ok(self.attach(name, how).cwd(&pane.cwd))

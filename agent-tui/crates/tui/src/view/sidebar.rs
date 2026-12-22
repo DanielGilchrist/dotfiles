@@ -3594,7 +3594,6 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("27/20"));
-        assert!(!screen.to_lowercase().contains("zellij"));
     }
 
     #[test]

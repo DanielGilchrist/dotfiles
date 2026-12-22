@@ -1,6 +1,7 @@
 //! `agent rm` against a real repo and worktree, in a scratch home, state,
 //! worktrees root and runtime directory.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -150,28 +151,56 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
     );
 }
 
+/// Removing or restarting its own session ends the process that asked, so
+/// both ask from inside the session they end.
 #[test]
 fn rm_from_inside_the_agents_own_session_removes_it_in_the_background() {
     let scratch = Scratch::new();
     let (_, worktree) = scratch.agent_with_branches();
+    let script = format!("'{AGENT}' rm --force fix; sleep 60");
     let started = scratch.agent(&[
-        "session", "host", "fix", "--spawn", "--", "sh", "-c", "sleep 60",
+        "session", "host", "fix", "--spawn", "--", "sh", "-c", &script,
     ]);
     assert!(started.status.success(), "{}", text(&started.stderr));
-
-    let handed_over = scratch
-        .command(&["rm", "--force", "fix"])
-        .env("AGENT_SESSION", "fix")
-        .output()
-        .expect("runs");
-    assert!(
-        handed_over.status.success(),
-        "{}",
-        text(&handed_over.stderr)
-    );
 
     assert!(
         eventually(WAIT, || !worktree.exists()),
         "the detached removal never removed the worktree"
     );
+}
+
+#[test]
+fn restart_from_inside_the_agents_own_session_starts_it_again() {
+    let scratch = Scratch::new();
+    scratch.agent_with_branches();
+    let starts = scratch.path("starts");
+    let claude = scratch.path("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\necho start >> '{starts}'\n\
+             [ $(wc -l < '{starts}') -eq 1 ] && '{AGENT}' restart --force\nsleep 60\n",
+            starts = starts.display()
+        ),
+    )
+    .expect("writes");
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmods");
+
+    let started = scratch
+        .command(&["attach", "fix", "--no-prompt"])
+        .env("AGENT_CLAUDE", &claude)
+        .current_dir(scratch.path("work"))
+        .output()
+        .expect("runs");
+    assert!(started.status.success(), "{}", text(&started.stderr));
+
+    let count = || std::fs::read_to_string(&starts).map_or(0, |s| s.lines().count());
+    assert!(
+        eventually(WAIT * 3, || count() > 0),
+        "it never started at all"
+    );
+    let again = eventually(WAIT, || count() == 2);
+    let removed = scratch.agent(&["rm", "--force", "fix"]);
+    assert!(again, "started {} times", count());
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
 }

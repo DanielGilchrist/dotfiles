@@ -808,8 +808,6 @@ impl fmt::Display for ClientId {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
-    #[error(transparent)]
-    Command(#[from] CommandError),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -818,8 +816,6 @@ pub enum HostError {
     },
     #[error("couldn't detach client {client}: {reason}")]
     Detach { client: ClientId, reason: String },
-    #[error(transparent)]
-    Name(#[from] NameError),
 }
 
 /// A terminal application, by the short name it goes by (`wezterm`, `iTerm`).

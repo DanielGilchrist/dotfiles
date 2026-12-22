@@ -103,27 +103,15 @@ pub struct NameLimit(NonZeroUsize);
 /// A session name within the host's limit, which `SessionHost::create` needs.
 /// Only [`NameLimit::admit`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostName {
-    name: SessionName,
-    limit: NameLimit,
-}
+pub struct HostName(SessionName);
 
 impl HostName {
     pub fn session(&self) -> &SessionName {
-        &self.name
+        &self.0
     }
 
     pub fn into_session(self) -> SessionName {
-        self.name
-    }
-
-    /// Whether a host with `limit` takes it, which a host checks because
-    /// the name may have been admitted under another host's limit.
-    pub fn within(&self, limit: NameLimit) -> Result<(), NameError> {
-        if self.limit.bytes() <= limit.bytes() {
-            return Ok(());
-        }
-        limit.admit(self.name.clone()).map(drop)
+        self.0
     }
 }
 
@@ -143,7 +131,7 @@ impl NameLimit {
                 over,
                 limit: self.bytes(),
             }),
-            None => Ok(HostName { name, limit: self }),
+            None => Ok(HostName(name)),
         }
     }
 

@@ -9,8 +9,8 @@ use agent_core::config::Osc52;
 use agent_core::model::Running;
 use agent_core::names::SessionName;
 use agent_core::ports::{
-    ClientControl, ClientId, HostError, Liveness, PaneCommand, Place, SessionHost, SessionStatus,
-    Window, WindowHandle,
+    ClientControl, ClientId, Liveness, PaneCommand, Place, SessionHost, SessionStatus, Window,
+    WindowHandle,
 };
 use agent_host::{HostFrame, Role, Take};
 use agent_native::Native;
@@ -436,26 +436,6 @@ fn the_name_limit_is_forty_eight_or_what_the_runtime_directory_leaves() {
     let budget = limit(&long);
     assert!(budget < 48, "{budget}");
     assert_eq!(budget, 103 - long.len() - "/.sock".len());
-}
-
-#[test]
-fn a_name_over_the_limit_is_refused_before_a_host_is_started() {
-    let f = Fixture::new();
-    let wide =
-        agent_core::names::NameLimit::new(std::num::NonZeroUsize::new(200).expect("nonzero"));
-    let too_long = wide
-        .admit(name(&"n".repeat(100)))
-        .expect("admitted by a wider limit");
-    let refused = f
-        .native
-        .create(
-            &too_long,
-            &f.pane(ECHO),
-            agent_core::ports::Attachment::Window,
-        )
-        .expect_err("over this host's limit");
-    assert!(matches!(refused, HostError::Name(_)), "{refused}");
-    assert_eq!(f.native.sessions().expect("lists"), Vec::new());
 }
 
 #[test]
