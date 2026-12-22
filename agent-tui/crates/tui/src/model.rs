@@ -709,7 +709,7 @@ impl Selection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
-    /// A repo with more than one entry. Its entries follow when it's open.
+    /// A repo listed by its own name. Its entries follow when it's open.
     Repo {
         key: RepoKey,
         fold: Fold,
@@ -733,7 +733,7 @@ pub enum Placement {
     Alone,
     /// Under its open repo row.
     Nested,
-    /// Its repo's only entry, standing in for the repo row.
+    /// Its repo's only listed entry, standing in for the repo row.
     Solo,
     /// In the Pinned tab, with its repo on the right.
     Pinned,
@@ -748,15 +748,6 @@ impl Row {
             Self::Repo { key, .. } => Cursor::Repo(key.clone()),
             Self::Entry { name, .. } => Cursor::Entry(name.clone()),
         }
-    }
-}
-
-/// A repo's only entry: such a repo is listed as that entry, with no repo
-/// row.
-fn sole(repo: &Repo) -> Option<&Entry> {
-    match repo.entries() {
-        [only] => Some(only),
-        _ => None,
     }
 }
 
@@ -4016,6 +4007,20 @@ impl Model {
         self.active(entry) || self.subject().and_then(Cursor::entry_name) == Some(entry.name())
     }
 
+    /// The entry a repo is listed as, with no repo row: the only one [1]
+    /// shows of it, when that is the main checkout, which goes by the repo's
+    /// name. An agent alone in view keeps the repo row, which says whose it
+    /// is, and so does a repo whose row the cursor is on.
+    fn sole<'a>(&self, repo: &'a Repo) -> Option<&'a Entry> {
+        if matches!(self.cursor(), Some(Cursor::Repo(key)) if key == repo.key()) {
+            return None;
+        }
+        let mut shown = repo.entries().iter().filter(|e| self.shown(e));
+        let only = shown.next()?;
+        let alone = shown.next().is_none();
+        (alone && (only.is_main() || repo.entries().len() == 1)).then_some(only)
+    }
+
     /// How many entries the filter leaves out of the current tab: what `.`
     /// would add to it.
     pub fn hidden(&self) -> usize {
@@ -4073,7 +4078,7 @@ impl Model {
         // agents changing state never open or close a repo.
         let sizes: Vec<usize> = repos
             .iter()
-            .map(|r| match sole(r) {
+            .map(|r| match self.sole(r) {
                 Some(_) => 0,
                 None => r.entries().iter().filter(|e| self.shown(e)).count(),
             })
@@ -4090,13 +4095,11 @@ impl Model {
             folds(&sizes, origin, room.saturating_sub(shut))
         };
         for (repo, fold) in repos.iter().zip(folds) {
-            if let Some(only) = sole(repo) {
-                if listed(&only) {
-                    rows.push(Row::Entry {
-                        name: only.name().clone(),
-                        place: Placement::Solo,
-                    });
-                }
+            if let Some(only) = self.sole(repo) {
+                rows.push(Row::Entry {
+                    name: only.name().clone(),
+                    place: Placement::Solo,
+                });
                 continue;
             }
             let selected = self.cursor() == Some(&Cursor::Repo(repo.key().clone()));
@@ -4149,7 +4152,7 @@ impl Model {
                 let repos = snapshot
                     .repos()
                     .iter()
-                    .filter(|r| sole(r).is_none())
+                    .filter(|r| self.sole(r).is_none())
                     .filter(|r| r.entries().iter().any(|e| self.active(e)));
                 (
                     repos.count(),
@@ -4469,7 +4472,7 @@ impl Model {
         let Some(repo) = self.snapshot().and_then(|s| s.repo(key)) else {
             return;
         };
-        let cursor = match (&self.view, sole(repo)) {
+        let cursor = match (&self.view, self.sole(repo)) {
             (View::Overview, None) => Cursor::Repo(key.clone()),
             (View::Overview, Some(_)) | (View::Focus | View::Pinned | View::NeedsYou(_), _) => {
                 Cursor::Entry(lead(self.visibility, repo).name().clone())

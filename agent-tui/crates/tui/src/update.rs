@@ -7717,6 +7717,80 @@ mod tests {
         assert_eq!(m.hidden(), 0, "the filter doesn't apply here");
     }
 
+    /// Agents with `web`'s main checkout live beside an idle `demo`, and
+    /// `api`'s idle beside a live `fix`.
+    fn beside_hidden_checkouts() -> Model {
+        let observation = Observation {
+            sessions: vec![
+                crate::fixtures::live("web", "/src/web"),
+                crate::fixtures::live("fix", "/w/api/fix"),
+            ],
+            repos: [("/src/web", "/w/web/demo"), ("/src/api", "/w/api/fix")]
+                .map(|(main, linked)| {
+                    (
+                        RepoRoot::new(main.into()).expect("absolute"),
+                        RepoWorktrees {
+                            main: wt(main),
+                            linked: vec![wt(linked)],
+                        },
+                    )
+                })
+                .into(),
+            warnings: Vec::new(),
+        };
+        let snapshot = assemble(
+            &observation,
+            &Layout::new("/w".into()).expect("absolute"),
+            &[],
+            agent_core::testing::NAME_LIMIT,
+        )
+        .0;
+        let mut m = crate::fixtures::model("/elsewhere");
+        m.view = View::Overview;
+        m.visibility = Visibility::Active;
+        crate::update::resized(&mut m, ratatui::layout::Rect::new(0, 0, 120, 40));
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        m.set_cursor(Cursor::Entry(name("web")));
+        m
+    }
+
+    #[test]
+    fn a_main_checkout_listed_alone_has_no_repo_row_until_dot_lists_the_rest() {
+        let mut m = beside_hidden_checkouts();
+        let folded = ["repo /src/api", "fix", "web"];
+        assert_eq!(listed(&m), folded, "an agent alone keeps its repo row");
+        assert_eq!(m.extent().rows, folded.len());
+        update(&mut m, key(KeyCode::Char('.')));
+        assert_eq!(
+            listed(&m),
+            [
+                "repo /src/api",
+                "api",
+                "fix",
+                "repo /src/web",
+                "web",
+                "demo"
+            ]
+        );
+        update(&mut m, key(KeyCode::Char('.')));
+        assert_eq!(listed(&m), folded);
+    }
+
+    #[test]
+    fn a_repo_row_stays_while_the_cursor_is_on_it() {
+        let mut m = beside_hidden_checkouts();
+        update(&mut m, key(KeyCode::Char('.')));
+        update(&mut m, key(KeyCode::Char('k')));
+        let on = m.cursor().cloned();
+        assert!(matches!(on, Some(Cursor::Repo(_))), "{on:?}");
+        update(&mut m, key(KeyCode::Char('.')));
+        assert_eq!(m.cursor(), on.as_ref());
+        assert_eq!(listed(&m), ["repo /src/api", "fix", "repo /src/web", "web"]);
+        update(&mut m, key(KeyCode::Char('j')));
+        assert_eq!(selected(&m).as_deref(), Some("web"));
+        assert_eq!(listed(&m), ["repo /src/api", "fix", "web"]);
+    }
+
     #[test]
     fn repo_jumps_skip_repos_with_nothing_running() {
         let mut m = filtered(&[]);

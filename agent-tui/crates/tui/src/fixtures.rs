@@ -579,7 +579,7 @@ fn on_branch(path: &str, branch: &str) -> Worktree {
     }
 }
 
-fn live(agent: &str, cwd: &str) -> SessionInfo {
+pub fn live(agent: &str, cwd: &str) -> SessionInfo {
     SessionInfo {
         name: name(agent),
         status: SessionStatus::Live {
