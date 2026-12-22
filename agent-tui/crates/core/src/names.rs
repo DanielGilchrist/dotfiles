@@ -4,15 +4,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// The name of the old meta-session. Never a valid agent or session name.
-pub const RESERVED: &str = "agents";
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
     #[error("name is empty")]
     Empty,
-    #[error("'{0}' is reserved")]
-    Reserved(String),
     #[error("'{name}' is {} over the session host's limit of {limit}", bytes(*.over))]
     TooLong {
         name: String,
@@ -95,9 +90,6 @@ macro_rules! string_newtype {
 fn check_session_rules(s: &str) -> Result<(), NameError> {
     if s.is_empty() {
         return Err(NameError::Empty);
-    }
-    if s == RESERVED {
-        return Err(NameError::Reserved(s.into()));
     }
     Ok(())
 }
@@ -427,7 +419,7 @@ mod tests {
             assert!(ok.parse::<AgentName>().is_ok(), "{ok}");
         }
         for bad in [
-            "", ".", "..", "../x", "/tmp/x", "-rf", ".config", "a b", "a/b", "agents",
+            "", ".", "..", "../x", "/tmp/x", "-rf", ".config", "a b", "a/b",
         ] {
             assert!(bad.parse::<AgentName>().is_err(), "{bad}");
         }
@@ -461,7 +453,7 @@ mod tests {
         for ok in [".config", "tanda_cli", "heucristic"] {
             assert!(ok.parse::<SessionName>().is_ok(), "{ok}");
         }
-        for bad in ["", "-x", "a b", "a/b", "agents", "tab\there"] {
+        for bad in ["", "-x", "a b", "a/b", "tab\there"] {
             assert!(bad.parse::<SessionName>().is_err(), "{bad}");
         }
     }

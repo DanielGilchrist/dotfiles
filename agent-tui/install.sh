@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Builds `agent` and installs it to ~/.local/bin, replacing any previous
-# build. Sessions record this path in their zellij layouts (`agent exec`),
+# build. Sessions record this path in their records (`agent exec`),
 # so it must stay stable: never point them at a target/ build.
 set -eu
 

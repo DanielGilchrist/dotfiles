@@ -1,7 +1,8 @@
 //! `agent complete` and the scripts `agent completions` prints, run against
-//! a scratch home, state, worktrees root and a fake `zellij`. Nothing here
+//! a scratch home, state, runtime directory and worktrees root. Nothing here
 //! reads the user's state or session host.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -9,12 +10,17 @@ const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
     dir: tempfile::TempDir,
+    /// The locks a running host would hold on its records.
+    live: Vec<File>,
 }
 
 impl Scratch {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let scratch = Self { dir };
+        let mut scratch = Self {
+            dir,
+            live: Vec::new(),
+        };
         for agent in ["api/fix", "api/old", "api/idle", "web/zed", "ta\tb/odd"] {
             std::fs::create_dir_all(scratch.path("wt").join(agent).join(".git")).expect("creates");
         }
@@ -25,19 +31,14 @@ impl Scratch {
         )
         .expect("writes");
         std::fs::write(scratch.path("state/agent/pinned"), "pinned-one\n").expect("writes");
-        std::fs::create_dir_all(scratch.path("bin")).expect("creates");
-        let zellij = scratch.path("bin/zellij");
-        std::fs::write(
-            &zellij,
-            "#!/bin/sh\nprintf 'fix [Created 1h ago]\\nold [Created 1h ago] (EXITED - attach to resurrect)\\nstray [Created 1h ago]\\ngone [Created 1h ago] (EXITED - attach to resurrect)\\n'\n",
-        )
-        .expect("writes");
-        Command::new("chmod")
-            .arg("+x")
-            .arg(&zellij)
-            .status()
-            .expect("chmods");
-        std::fs::create_dir_all(scratch.path("zj")).expect("creates");
+        std::fs::create_dir_all(scratch.hosts()).expect("creates");
+        for session in ["fix", "old", "stray", "gone"] {
+            let record = File::create(scratch.record(session)).expect("creates");
+            if ["fix", "stray"].contains(&session) {
+                record.lock().expect("locks");
+                scratch.live.push(record);
+            }
+        }
         std::fs::create_dir_all(scratch.path("home")).expect("creates");
         scratch
     }
@@ -46,11 +47,18 @@ impl Scratch {
         self.dir.path().join(rest)
     }
 
+    fn hosts(&self) -> PathBuf {
+        self.path("state/agent/hosts")
+    }
+
+    fn record(&self, session: &str) -> PathBuf {
+        self.hosts().join(format!("{session}.json"))
+    }
+
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let agent_dir = Path::new(AGENT).parent().expect("a directory");
         let path = format!(
-            "{}:{}:{}",
-            self.path("bin").display(),
+            "{}:{}",
             agent_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
@@ -59,8 +67,8 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("AGENT_WORKTREES", self.path("wt"))
-            .env("ZELLIJ_SOCKET_DIR", self.path("zj"))
-            .env_remove("ZELLIJ_SESSION_NAME")
+            .env("AGENT_RUNTIME_DIR", self.path("run"))
+            .env_remove("AGENT_SESSION")
             .env("PATH", path)
             .current_dir(self.dir.path());
         cmd
@@ -137,7 +145,8 @@ fn without_notes_each_line_is_the_bare_name_and_none_holds_a_tab() {
 #[test]
 fn an_unreachable_host_leaves_every_agent_unknown_and_listed_anyway() {
     let scratch = Scratch::new();
-    std::fs::write(scratch.path("bin/zellij"), "#!/bin/sh\nexit 3\n").expect("writes");
+    std::fs::remove_dir_all(scratch.hosts()).expect("removes");
+    std::fs::write(scratch.hosts(), "").expect("writes");
     let listed = scratch.complete(&["agents", "--notes"]);
     assert!(listed.contains("fix\tunknown · api\n"), "{listed}");
     assert!(!listed.contains("live"));
@@ -152,7 +161,8 @@ fn a_pin_that_matches_no_agent_or_session_is_not_offered() {
 #[test]
 fn a_hung_session_host_costs_the_states_and_not_the_prompt() {
     let scratch = Scratch::new();
-    std::fs::write(scratch.path("bin/zellij"), "#!/bin/sh\nexec sleep 30\n").expect("writes");
+    std::fs::remove_file(scratch.record("old")).expect("removes");
+    nix::unistd::mkfifo(&scratch.record("old"), nix::sys::stat::Mode::S_IRWXU).expect("a fifo");
     let started = std::time::Instant::now();
     let out = scratch
         .command(AGENT)
@@ -623,7 +633,7 @@ fn zsh_with_nothing_to_list_falls_back_instead_of_offering_an_empty_name() {
     let scratch = Scratch::new();
     std::fs::remove_dir_all(scratch.path("wt")).expect("removes");
     std::fs::remove_dir_all(scratch.path("state/agent/records")).expect("removes");
-    std::fs::write(scratch.path("bin/zellij"), "#!/bin/sh\nexit 0\n").expect("writes");
+    std::fs::remove_dir_all(scratch.hosts()).expect("removes");
     let file = scratch.path("agent.zsh");
     std::fs::write(&file, scratch.script("zsh")).expect("writes");
     let out = scratch

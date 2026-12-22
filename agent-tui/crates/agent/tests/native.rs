@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agent_core::config::{HostKind, Osc52};
+use agent_core::config::Osc52;
 use agent_core::model::Running;
 use agent_core::names::SessionName;
 use agent_core::ports::{
@@ -159,7 +159,7 @@ fn typing_into_a_session_reaches_its_program() {
 }
 
 #[test]
-fn a_name_over_zellijs_twenty_bytes_creates_lists_and_runs() {
+fn a_thirty_byte_name_creates_lists_and_runs() {
     let f = Fixture::new();
     let long = "a-native-session-name-of-thirty";
     f.create(long, ECHO);
@@ -228,23 +228,19 @@ fn only_windows_are_listed_and_closing_one_tells_it_and_leaves_a_preview_of_its_
 }
 
 #[test]
-fn detaching_a_window_of_a_host_that_has_gone_is_not_an_error_and_of_another_host_is() {
+fn detaching_a_window_of_a_host_that_has_gone_is_not_an_error() {
     let f = Fixture::new();
     f.create("quiet", ECHO);
     let quiet = name("quiet");
-    let window = |host| Window {
+    let window = Window {
         client: ClientId::new(1),
         session: quiet.clone(),
         place: Place::Detached,
-        handle: WindowHandle::new(host, 1),
+        handle: WindowHandle::new(1),
     };
-    assert!(matches!(
-        f.native.detach(&[window(HostKind::Zellij)]),
-        Err(HostError::Detach { .. })
-    ));
     f.kill(&quiet);
     f.native
-        .detach(&[window(HostKind::Native)])
+        .detach(&[window])
         .expect("the window went with its host");
 }
 

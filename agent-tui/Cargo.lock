@@ -15,7 +15,6 @@ dependencies = [
  "agent-store",
  "agent-term",
  "agent-tui",
- "agent-zellij",
  "anyhow",
  "clap",
  "clap_complete",
@@ -145,17 +144,6 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
-]
-
-[[package]]
-name = "agent-zellij"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-places",
- "nix 0.31.3",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

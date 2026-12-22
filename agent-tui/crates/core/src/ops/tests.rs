@@ -381,7 +381,7 @@ fn exited_agents_restart_through_agent_with_the_prompt_passed_at_launch() {
     assert_eq!(
         w.host.created.lock().expect("lock").len(),
         1,
-        "a fresh session, not zellij's cached command"
+        "a fresh session, not the recorded command"
     );
     assert!(w.host.written.lock().expect("lock").is_empty());
 }

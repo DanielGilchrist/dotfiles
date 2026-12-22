@@ -167,12 +167,12 @@ pub fn watch(m: &mut Model, agent: &str) {
     };
     m.peek = Some(crate::model::Peek::Watch(crate::model::Watch {
         name: name(agent),
-        view: crate::model::WatchView::Watched(crate::model::Watcher {
+        view: crate::model::WatchView::Watched(Box::new(crate::model::Watcher {
             term: cat(),
             opened: std::time::Instant::now(),
             seen,
             measure: crate::model::Measure::Idle,
-        }),
+        })),
     }));
 }
 

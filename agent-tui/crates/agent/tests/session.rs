@@ -74,7 +74,6 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.path("s"))
             .env("AGENT_RUNTIME_DIR", self.path("r"))
             .env("AGENT_WORKTREES", self.path("w"))
-            .env("ZELLIJ_SOCKET_DIR", self.path("z"))
             .env("TERM", "xterm-256color");
         command
     }

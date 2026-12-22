@@ -1549,10 +1549,7 @@ mod tests {
             client: ClientId::new(client),
             session: session.parse().expect("a name"),
             place,
-            handle: agent_core::ports::WindowHandle::new(
-                agent_core::config::HostKind::Zellij,
-                client,
-            ),
+            handle: agent_core::ports::WindowHandle::new(client),
         };
         let found = companies(vec![
             window(3, "fix", Place::Ssh),

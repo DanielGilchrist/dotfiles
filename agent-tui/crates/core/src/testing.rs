@@ -1,4 +1,4 @@
-//! In-memory ports for exercising use cases without git, zellij or a disk store.
+//! In-memory ports for exercising use cases without git, a session host or a disk store.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -402,8 +402,6 @@ impl Forge for FakeForge {
 #[derive(Default)]
 pub struct FakeHost {
     pub sessions: Mutex<Vec<SessionInfo>>,
-    /// Names the listing reports as run by two hosts.
-    pub doubled: Mutex<Vec<SessionName>>,
     /// The panes sessions were created with. The journal says when.
     pub created: Mutex<Vec<(SessionName, PaneCommand)>>,
     pub deleted: Mutex<Vec<SessionName>>,
@@ -641,14 +639,6 @@ impl SessionHost for FakeHost {
 
     fn nesting_env(&self) -> Vec<&'static str> {
         Vec::new()
-    }
-
-    fn listing(&self) -> Result<crate::ports::HostListing, HostError> {
-        Ok(crate::ports::HostListing {
-            sessions: self.sessions()?,
-            doubled: self.doubled.lock().expect("lock").clone(),
-            skipped: Vec::new(),
-        })
     }
 }
 

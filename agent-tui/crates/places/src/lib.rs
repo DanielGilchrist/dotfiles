@@ -88,7 +88,7 @@ impl Processes {
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
-                let keeps = program_is(&argv, "zellij") || program_is(&argv, "agent");
+                let keeps = program_is(&argv, "agent");
                 let comm = program_name(&p.name().to_string_lossy()).to_string();
                 let process = Process {
                     parent: p.parent().map(sysinfo::Pid::as_u32),
@@ -181,8 +181,8 @@ const TERMINALS: &[(&str, Matching, &str)] = &[
     ("foot", Matching::Exactly, "foot"),
 ];
 
-/// The place a program of this name is, if it is one. Shells, `agent` and
-/// `zellij` name none, so the walk goes on past them.
+/// The place a program of this name is, if it is one. Shells and
+/// `agent` name none, so the walk goes on past them.
 pub fn place_named(program: &str) -> Option<Place> {
     match program {
         "nvim" | "vim" => Some(Place::Nvim),
@@ -295,9 +295,9 @@ mod tests {
         let procs = Processes::from_lines(&[
             (1, 0, "launchd"),
             (10, 1, "/bin/agent tui"),
-            (11, 10, "zellij attach fix"),
+            (11, 10, "agent attach fix"),
             (20, 1, "/bin/agent attach fix"),
-            (21, 20, "zellij attach fix"),
+            (21, 20, "agent attach fix"),
         ]);
         let is_tui = |args: &[String]| args.first().is_some_and(|a| a == "tui");
         assert!(procs.under_tui(&procs.lineage(11), is_tui));

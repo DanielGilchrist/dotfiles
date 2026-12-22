@@ -16,7 +16,6 @@
 //! accent = "#89b4fa"
 //!
 //! [host]
-//! kind = "native"
 //! osc52 = "off"
 //! ```
 
@@ -219,44 +218,6 @@ impl std::str::FromStr for Osc52 {
     }
 }
 
-/// Which session host new sessions are made under. Sessions that already
-/// exist stay with the host that runs them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub enum HostKind {
-    Zellij,
-    #[default]
-    Native,
-}
-
-impl HostKind {
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Zellij => "zellij",
-            Self::Native => "native",
-        }
-    }
-}
-
-impl TryFrom<String> for HostKind {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        text.parse()
-    }
-}
-
-impl std::str::FromStr for HostKind {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        [Self::Zellij, Self::Native]
-            .into_iter()
-            .find(|kind| kind.word() == text)
-            .ok_or_else(|| format!("{text:?} isn't zellij or native"))
-    }
-}
-
 /// The key `agent attach` leaves a session with, `[keys] detach`. A person's
 /// terminal has it and the TUI's pane never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,20 +263,16 @@ impl fmt::Display for Detach {
     }
 }
 
-/// The `[host]` table: which host makes new sessions, and what the native
-/// session host lets a program's output do. The host never reads the config
+/// The `[host]` table: what the session host lets a program's output do. The host never reads the config
 /// itself, whoever starts it passes these on its command line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostSettings {
-    pub kind: HostKind,
     pub osc52: Osc52,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawHost {
-    #[serde(default)]
-    kind: HostKind,
     #[serde(default)]
     osc52: Osc52,
 }
@@ -536,7 +493,6 @@ impl std::str::FromStr for Config {
             sources: raw.repos.parse()?,
             theme: raw.theme.parse()?,
             host: HostSettings {
-                kind: raw.host.kind,
                 osc52: raw.host.osc52,
             },
         })
@@ -560,22 +516,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn new_sessions_go_to_zellij_unless_the_config_says_native() {
-        let kind = |text: &str| text.parse::<Config>().expect("parses").host.kind;
-        assert_eq!(kind(""), HostKind::Native);
-        assert_eq!(kind("[host]\nkind = 'zellij'"), HostKind::Zellij);
-        assert_eq!(kind("[host]\nkind = 'native'"), HostKind::Native);
-        assert_eq!(kind("[host]\nosc52 = 'owner'"), HostKind::Native);
-        for bad in [
-            "[host]\nkind = 'tmux'",
-            "[host]\nkind = 1",
-            "[host]\nkind = ''",
-        ] {
-            assert!(bad.parse::<Config>().is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn the_hosts_clipboard_writes_go_to_the_owner_unless_the_config_says_off() {

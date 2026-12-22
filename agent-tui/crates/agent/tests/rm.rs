@@ -1,8 +1,10 @@
 //! `agent rm` against a real repo and worktree, in a scratch home, state,
-//! worktrees root and runtime directory, with a `zellij` that lists nothing.
+//! worktrees root and runtime directory.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use agent_session::testing::{WAIT, eventually};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
@@ -39,16 +41,9 @@ impl Scratch {
             .tempdir_in("/tmp")
             .expect("a runtime dir");
         let scratch = Self { dir, runtime };
-        for sub in ["home", "zj", "bin", "config"] {
+        for sub in ["home", "config"] {
             std::fs::create_dir_all(scratch.path(sub)).expect("creates");
         }
-        let zellij = scratch.path("bin/zellij");
-        std::fs::write(&zellij, "#!/bin/sh\nexit 0\n").expect("writes");
-        Command::new("chmod")
-            .arg("+x")
-            .arg(&zellij)
-            .status()
-            .expect("chmods");
         scratch
     }
 
@@ -57,26 +52,21 @@ impl Scratch {
     }
 
     fn agent(&self, args: &[&str]) -> Output {
-        let path = format!(
-            "{}:{}",
-            self.path("bin").display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        Command::new(AGENT)
+        self.command(args).output().expect("runs")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(AGENT);
+        command
             .args(args)
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("AGENT_WORKTREES", self.path("wt"))
             .env("AGENT_RUNTIME_DIR", self.runtime.path())
-            .env("ZELLIJ_SOCKET_DIR", self.path("zj"))
-            .env_remove("ZELLIJ")
-            .env_remove("ZELLIJ_SESSION_NAME")
-            .env_remove("ZELLIJ_PANE_ID")
-            .env("PATH", path)
-            .current_dir(self.dir.path())
-            .output()
-            .expect("runs")
+            .env_remove("AGENT_SESSION")
+            .current_dir(self.dir.path());
+        command
     }
 
     /// A clone `work`, and the agent `fix` that made `first-try` with a
@@ -157,5 +147,31 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"]
         ),
         "main"
+    );
+}
+
+#[test]
+fn rm_from_inside_the_agents_own_session_removes_it_in_the_background() {
+    let scratch = Scratch::new();
+    let (_, worktree) = scratch.agent_with_branches();
+    let started = scratch.agent(&[
+        "session", "host", "fix", "--spawn", "--", "sh", "-c", "sleep 60",
+    ]);
+    assert!(started.status.success(), "{}", text(&started.stderr));
+
+    let handed_over = scratch
+        .command(&["rm", "--force", "fix"])
+        .env("AGENT_SESSION", "fix")
+        .output()
+        .expect("runs");
+    assert!(
+        handed_over.status.success(),
+        "{}",
+        text(&handed_over.stderr)
+    );
+
+    assert!(
+        eventually(WAIT, || !worktree.exists()),
+        "the detached removal never removed the worktree"
     );
 }

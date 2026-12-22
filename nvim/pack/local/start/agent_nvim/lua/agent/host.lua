@@ -43,8 +43,6 @@ local function agent(args, timeout_ms)
   return res.stdout or ""
 end
 
---- `agents` is the zellij host's multi-pane viewport, not something to attach
---- to from inside nvim, so it is left out.
 ---@async
 ---@return agent.Sessions?
 ---@return string? why
@@ -55,7 +53,7 @@ function M.sessions()
   local sessions = {}
   for _, line in ipairs(vim.split(out, "\n", { trimempty = true })) do
     local name, live_cwd = line:match("^([^\t]+)\t?(.*)$")
-    if name and name ~= "agents" then
+    if name then
       ---@cast live_cwd string
       sessions[name] = {
         name = name,

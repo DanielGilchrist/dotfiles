@@ -992,7 +992,7 @@ pub struct Watch {
 pub enum WatchView {
     /// Waiting for the size to start the watcher at.
     Watching(Ticket),
-    Watched(Watcher),
+    Watched(Box<Watcher>),
 }
 
 /// A read-only view of a session another window shows: no client, so the
@@ -1068,12 +1068,12 @@ impl Watch {
     pub fn install(&mut self, term: Terminal<Box<dyn Emulator>>, seen: TermSize, now: Instant) {
         match &mut self.view {
             WatchView::Watching(_) => {
-                self.view = WatchView::Watched(Watcher {
+                self.view = WatchView::Watched(Box::new(Watcher {
                     term,
                     opened: now,
                     seen,
                     measure: Measure::Idle,
-                });
+                }));
             }
             WatchView::Watched(w) => {
                 w.term = term;
@@ -2675,7 +2675,7 @@ impl Model {
             Some(Peek::Watch(Watch {
                 name,
                 view: WatchView::Watched(watcher),
-            })) => Some((name, watcher)),
+            })) => Some((name, *watcher)),
             other => {
                 self.peek = other;
                 None
@@ -4764,16 +4764,12 @@ impl NameCheck {
         if text.is_empty() {
             return Self::Empty;
         }
-        let name = match text.parse::<AgentName>() {
-            Ok(name) => name,
-            Err(NameError::Reserved(_)) => return Self::Invalid(format!("'{text}' is reserved")),
-            Err(_) => {
-                let bad = invalid_chars(text)
-                    .into_iter()
-                    .next()
-                    .map_or(' ', |(_, c)| c);
-                return Self::Invalid(format!("'{bad}' not allowed: letters, digits, . - _"));
-            }
+        let Ok(name) = text.parse::<AgentName>() else {
+            let bad = invalid_chars(text)
+                .into_iter()
+                .next()
+                .map_or(' ', |(_, c)| c);
+            return Self::Invalid(format!("'{bad}' not allowed: letters, digits, . - _"));
         };
         let host = match limit.admit(name.session()) {
             Ok(host) => host,

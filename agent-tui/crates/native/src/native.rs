@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agent_core::config::{Detach, HostKind, Osc52};
+use agent_core::complete::bounded;
+use agent_core::config::{Detach, Osc52};
 use agent_core::model::Running;
 use agent_core::names::{HostName, NameLimit, SessionName};
 use agent_core::ports::{
@@ -85,35 +86,8 @@ impl Native {
         Control::connect(&self.socket(name)?).map_err(failed(format!("reaching {name}")))
     }
 
-    fn recorded(&self) -> Result<Vec<(SessionName, Liveness)>, HostError> {
-        let dir = self.files.dir();
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(failed(format!("listing {}", dir.display()))(e)),
-        };
-        let mut found = Vec::new();
-        for entry in entries {
-            let path = entry
-                .map_err(failed(format!("listing {}", dir.display())))?
-                .path();
-            let Some(name) = record_name(&path) else {
-                continue;
-            };
-            let liveness = match probe(&path).map_err(failed(format!("probing {name}")))? {
-                agent_session::Liveness::Live => Liveness::Live,
-                agent_session::Liveness::Dead => Liveness::Exited,
-                agent_session::Liveness::Unrecorded => continue,
-            };
-            found.push((name, liveness));
-        }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(found)
-    }
-
     fn live(&self) -> Result<Vec<SessionName>, HostError> {
-        Ok(self
-            .recorded()?
+        Ok(recorded(self.files.dir())?
             .into_iter()
             .filter_map(|(name, liveness)| (liveness == Liveness::Live).then_some(name))
             .collect())
@@ -238,11 +212,37 @@ impl Native {
                     client: ClientId::new(pid),
                     session: name.clone(),
                     place: processes.place_of(pid),
-                    handle: WindowHandle::new(HostKind::Native, client.client.get()),
+                    handle: WindowHandle::new(client.client.get()),
                 })
             })
             .collect())
     }
+}
+
+/// Every session with a record in `dir`, by whether a host holds its lock.
+fn recorded(dir: &Path) -> Result<Vec<(SessionName, Liveness)>, HostError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(format!("listing {}", dir.display()))(e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(failed(format!("listing {}", dir.display())))?
+            .path();
+        let Some(name) = record_name(&path) else {
+            continue;
+        };
+        let liveness = match probe(&path).map_err(failed(format!("probing {name}")))? {
+            agent_session::Liveness::Live => Liveness::Live,
+            agent_session::Liveness::Dead => Liveness::Exited,
+            agent_session::Liveness::Unrecorded => continue,
+        };
+        found.push((name, liveness));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
 }
 
 fn failed<E: std::fmt::Display>(context: impl Into<String>) -> impl FnOnce(E) -> HostError {
@@ -267,7 +267,7 @@ impl SessionHost for Native {
     }
 
     fn sessions(&self) -> Result<Vec<SessionInfo>, HostError> {
-        self.recorded()?
+        recorded(self.files.dir())?
             .into_iter()
             .map(|(name, liveness)| {
                 let record = self.files.record(&name);
@@ -284,8 +284,14 @@ impl SessionHost for Native {
             .collect()
     }
 
-    fn liveness(&self, _: Duration) -> Result<Vec<(SessionName, Liveness)>, HostError> {
-        self.recorded()
+    /// The records can be on a mount that hangs, so they are read on a
+    /// thread that is left behind when it doesn't answer.
+    fn liveness(&self, within: Duration) -> Result<Vec<(SessionName, Liveness)>, HostError> {
+        let dir = self.files.dir().to_path_buf();
+        bounded("reading the session records", within, move || {
+            recorded(&dir)
+        })
+        .map_err(failed("asking which sessions are live"))?
     }
 
     fn attach(&self, name: &SessionName, how: Attachment) -> LaunchSpec {
@@ -409,12 +415,6 @@ impl ClientControl for Native {
     fn detach(&self, windows: &[Window]) -> Result<(), HostError> {
         let mut by_session: BTreeMap<&SessionName, Vec<(ClientId, ClientRef)>> = BTreeMap::new();
         for window in windows {
-            if window.handle.host() != HostKind::Native {
-                return Err(HostError::Detach {
-                    client: window.client,
-                    reason: "it isn't a window of the native host".to_owned(),
-                });
-            }
             by_session
                 .entry(&window.session)
                 .or_default()

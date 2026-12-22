@@ -17,7 +17,6 @@ agent-session.workspace = true
 agent-store.workspace = true
 agent-term.workspace = true
 agent-tui.workspace = true
-agent-zellij.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -27,7 +26,7 @@ tempfile.workspace = true
 [dev-dependencies]
 agent-core = { workspace = true, features = ["testing"] }
 agent-session = { workspace = true, features = ["testing"] }
-nix = { workspace = true, features = ["process", "signal"] }
+nix = { workspace = true, features = ["fs", "process", "signal"] }
 portable-pty.workspace = true
 vt100.workspace = true
 

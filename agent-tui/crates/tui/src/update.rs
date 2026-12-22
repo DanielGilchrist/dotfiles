@@ -5606,7 +5606,7 @@ mod tests {
         let effects = update(&mut m, key(KeyCode::Enter));
         assert!(
             matches!(effects.as_slice(), [Effect::Job(Job::Start { at, .. })] if at.name().as_str() == "api"),
-            "an exited main checkout restarts through agent, not zellij's cached command"
+            "an exited main checkout restarts through agent, not the recorded command"
         );
     }
 
@@ -6078,7 +6078,7 @@ mod tests {
                 ticket,
                 result: Ok(Launch {
                     session: name("idle"),
-                    spec: agent_core::process::LaunchSpec::new("zellij"),
+                    spec: agent_core::process::LaunchSpec::new("agent"),
                     delivery: agent_core::ops::Delivery::None,
                 }),
             },

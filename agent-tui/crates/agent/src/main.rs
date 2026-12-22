@@ -21,10 +21,9 @@ use agent_core::ports::{
 use agent_core::several::Several;
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
-use agent_native::{Hosts, Native};
+use agent_native::Native;
 use agent_session::RuntimeDir;
 use agent_store::FsStore;
-use agent_zellij::Zellij;
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand};
 
@@ -37,7 +36,7 @@ mod session;
 #[command(
     name = "agent",
     version,
-    about = "Coding agents in git worktrees, persisted in zellij sessions"
+    about = "Coding agents in git worktrees, each in a session that outlives its terminal"
 )]
 struct Cli {
     /// Harness for new agents (e.g. claude)
@@ -105,9 +104,6 @@ enum Cmd {
         /// Print `headless_session:`/`headless_cwd:`/`headless_cmd:` instead of attaching
         #[arg(long)]
         headless: bool,
-        /// Accepted from older callers. There's no pane to focus any more
-        #[arg(long, hide = true)]
-        no_focus: bool,
     },
     /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch
     #[command(visible_alias = "co")]
@@ -120,8 +116,6 @@ enum Cmd {
         repo: Option<PathBuf>,
         #[arg(long)]
         headless: bool,
-        #[arg(long, hide = true)]
-        no_focus: bool,
     },
     /// Remove an agent's session, worktree, the branches it created and its scratch directory (inferred from the cwd)
     Rm {
@@ -178,10 +172,10 @@ enum Cmd {
     Pin { name: Option<SessionName> },
     /// Unpin an agent
     Unpin { name: Option<SessionName> },
-    /// Run the harness for a session's pane (used in session layouts)
+    /// Run the harness for a session's pane (used in session records)
     #[command(hide = true)]
     Exec { name: SessionName },
-    /// The native session host and its client, not used by anything yet
+    /// The session host and its client
     #[command(hide = true)]
     Session {
         #[command(subcommand)]
@@ -334,19 +328,13 @@ fn backend(attachment: Attachment) -> Result<Backend> {
     let exe = std::env::current_exe().context("locating the agent binary")?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let config = config()?;
-    let settings = config.host;
-    let detach = config.detach;
-    let host = Hosts::new(
-        Box::new(Zellij::new(store.dir().join("layouts"), runs_tui)),
-        Box::new(Native::new(
-            store.dir().to_path_buf(),
-            RuntimeDir::from_env()?,
-            exe.clone(),
-            settings.osc52,
-            detach,
-            runs_tui,
-        )),
-        settings.kind,
+    let host = Native::new(
+        store.dir().to_path_buf(),
+        RuntimeDir::from_env()?,
+        exe.clone(),
+        config.host.osc52,
+        config.detach,
+        runs_tui,
     );
     let own = host.own_session(&|name| std::env::var(name).ok());
     Ok(Backend {
@@ -697,7 +685,7 @@ fn remove(svc: Services<'_>, name: &SessionName, consent: Consent) -> Result<Str
 fn detached_self(args: &[&str]) -> Result<()> {
     Command::new(std::env::current_exe().context("finding the agent binary")?)
         .args(args)
-        .env_remove("ZELLIJ_SESSION_NAME")
+        .env_remove(agent_session::SESSION_VAR)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1064,7 +1052,6 @@ fn main() -> Result<()> {
             no_prompt,
             repo,
             headless,
-            no_focus: _,
         } => {
             let repo = repo_arg(svc, repo)?;
             attach(
@@ -1081,7 +1068,6 @@ fn main() -> Result<()> {
             name,
             repo,
             headless,
-            no_focus: _,
         } => checkout_command(
             svc,
             &branch,

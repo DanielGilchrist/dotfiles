@@ -10,7 +10,6 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{Activity, AgentId, Going, Reported, Stopped, TaskId, ToolId, TranscriptRef};
-use crate::config::HostKind;
 use crate::model::{Head, Presence, Running, Worktree};
 use crate::names::{
     AgentName, BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -821,8 +820,6 @@ pub enum HostError {
     Detach { client: ClientId, reason: String },
     #[error(transparent)]
     Name(#[from] NameError),
-    #[error("{name} is already running under {}, stop it there first", .under.word())]
-    RunningElsewhere { name: SessionName, under: HostKind },
 }
 
 /// A terminal application, by the short name it goes by (`wezterm`, `iTerm`).
@@ -865,25 +862,18 @@ pub struct Window {
 }
 
 /// Names a window to the host that listed it, so closing it goes to that
-/// host and that client and never to whoever has the same pid. Only the
-/// adapter that builds one reads its key.
+/// client and never to whoever has the same pid. Only the adapter that
+/// builds one reads its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WindowHandle {
-    host: HostKind,
-    key: u32,
-}
+pub struct WindowHandle(u32);
 
 impl WindowHandle {
-    pub fn new(host: HostKind, key: u32) -> Self {
-        Self { host, key }
-    }
-
-    pub fn host(self) -> HostKind {
-        self.host
+    pub fn new(key: u32) -> Self {
+        Self(key)
     }
 
     pub fn key(self) -> u32 {
-        self.key
+        self.0
     }
 }
 
@@ -893,7 +883,7 @@ pub trait ClientControl: Send + Sync {
     /// spawned are not windows, nor are the previews of any TUI. Closing
     /// them (`detach`) is what moving the session here does.
     fn windows(&self, own: Option<ClientId>) -> Result<Vec<Window>, HostError>;
-    /// Closes the windows through the hosts that listed them.
+    /// Closes the windows.
     fn detach(&self, windows: &[Window]) -> Result<(), HostError>;
 }
 
@@ -915,29 +905,10 @@ pub struct Observation {
     pub size: TermSize,
 }
 
-/// What a host lists: its sessions, the names it lists once but finds run
-/// by more than one host behind it, and the hosts behind it that couldn't
-/// answer, whose sessions are missing from `sessions`.
-#[derive(Debug, Default)]
-pub struct HostListing {
-    pub sessions: Vec<SessionInfo>,
-    pub doubled: Vec<SessionName>,
-    pub skipped: Vec<HostError>,
-}
-
 pub trait SessionHost: Send + Sync {
     /// What the host accepts as a session name.
     fn name_limit(&self) -> NameLimit;
     fn sessions(&self) -> Result<Vec<SessionInfo>, HostError>;
-    /// `sessions`, with the names that more than one host runs. Only a host
-    /// made of several has any.
-    fn listing(&self) -> Result<HostListing, HostError> {
-        Ok(HostListing {
-            sessions: self.sessions()?,
-            doubled: Vec::new(),
-            skipped: Vec::new(),
-        })
-    }
     /// Which sessions are alive, from the host's own listing alone: no
     /// session is asked where its terminal is. A host that doesn't answer
     /// within `within` is an error, so a prompt never waits on it.
