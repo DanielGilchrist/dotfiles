@@ -1,17 +1,18 @@
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EditorError {
-    #[error("parsing $EDITOR ({editor}): {reason}")]
+    #[error("parsing the editor command ({editor}): {reason}")]
     Unparsable {
         editor: String,
         reason: shell_words::ParseError,
     },
-    #[error("$EDITOR is empty")]
+    #[error("the editor command is empty")]
     Empty,
-    #[error("$EDITOR isn't valid UTF-8")]
+    #[error("the editor command isn't valid UTF-8")]
     NotUnicode,
 }
 
@@ -28,13 +29,21 @@ pub enum Target<'a> {
 }
 
 impl Editor {
-    /// `$EDITOR`, or `nvim` when it isn't set.
     pub fn from_env() -> Result<Self, EditorError> {
-        match std::env::var("EDITOR") {
-            Ok(editor) => editor.parse(),
-            Err(std::env::VarError::NotPresent) => "nvim".parse(),
-            Err(std::env::VarError::NotUnicode(_)) => Err(EditorError::NotUnicode),
-        }
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// `$VISUAL`, else `$EDITOR`, else `vi`. One set to nothing counts as
+    /// not set.
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, EditorError> {
+        ["VISUAL", "EDITOR"]
+            .into_iter()
+            .filter_map(var)
+            .find(|editor| !editor.is_empty())
+            .unwrap_or_else(|| "vi".into())
+            .into_string()
+            .map_err(|_| EditorError::NotUnicode)?
+            .parse()
     }
 
     pub fn program(&self) -> &str {
@@ -103,6 +112,22 @@ mod tests {
             argv(&editor.open(cwd, &Target::Line(file, line))),
             ["nvim", "-u", "NONE", "+12", "src/main.rs"]
         );
+    }
+
+    #[test]
+    fn visual_beats_editor_and_vi_stands_in_for_neither() {
+        let program = |visual: Option<&str>, editor: Option<&str>| {
+            Editor::from_vars(|name| match name {
+                "VISUAL" => visual.map(Into::into),
+                _ => editor.map(Into::into),
+            })
+            .expect("parses")
+            .program
+        };
+        assert_eq!(program(Some("hx"), Some("nano")), "hx");
+        assert_eq!(program(None, Some("nano")), "nano");
+        assert_eq!(program(Some(""), Some("nano")), "nano");
+        assert_eq!(program(None, None), "vi");
     }
 
     #[test]

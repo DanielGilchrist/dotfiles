@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn session_names_accept_repo_basenames_but_not_flags() {
-        for ok in [".config", "tanda_cli", "heucristic"] {
+        for ok in [".config", "tools_cli", "helpcentre"] {
             assert!(ok.parse::<SessionName>().is_ok(), "{ok}");
         }
         for bad in ["", "-x", "a b", "a/b", "tab\there"] {

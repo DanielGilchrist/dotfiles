@@ -93,7 +93,7 @@ fn a_repo_row_cant_be_marked() {
         .expect("loaded")
         .repos()
         .iter()
-        .find(|r| r.name() == "heucristic0")
+        .find(|r| r.name() == "helpcentre0")
         .expect("a repo")
         .key()
         .clone();
@@ -170,7 +170,7 @@ fn broadcast() -> (Model, Vec<Effect>) {
     mark(
         &mut m,
         &[
-            "heucristic0",
+            "helpcentre0",
             "rate-limit-1",
             "auth-refresh-2",
             "payroll-fix-3",
@@ -195,7 +195,7 @@ fn a_bulk_send_types_into_every_agent_nothing_holds_and_keeps_the_refused_marked
     assert_eq!(
         sent.iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(),
         ["auth-refresh-2", "payroll-fix-3", "rate-limit-1"],
-        "heucristic0 is asking, so nothing is typed into it"
+        "helpcentre0 is asking, so nothing is typed into it"
     );
     assert!(matches!(m.overlay, Overlay::None));
     for (to, ticket) in [&sent[0], &sent[2]] {
@@ -212,7 +212,7 @@ fn a_bulk_send_types_into_every_agent_nothing_holds_and_keeps_the_refused_marked
         marked(&m),
         [
             "auth-refresh-2",
-            "heucristic0",
+            "helpcentre0",
             "payroll-fix-3",
             "rate-limit-1"
         ],
@@ -227,11 +227,11 @@ fn a_bulk_send_types_into_every_agent_nothing_holds_and_keeps_the_refused_marked
             result: Err(SendError::Held(Hold::Booting)),
         },
     );
-    assert_eq!(marked(&m), ["heucristic0", "payroll-fix-3"]);
+    assert_eq!(marked(&m), ["helpcentre0", "payroll-fix-3"]);
     assert_eq!(
         m.shown_status(),
         Some((
-            "sent 2 · heucristic0 is asking (not sent) · payroll-fix-3 is still booting (not sent)"
+            "sent 2 · helpcentre0 is asking (not sent) · payroll-fix-3 is still booting (not sent)"
                 .to_string(),
             StatusKind::Warning
         ))

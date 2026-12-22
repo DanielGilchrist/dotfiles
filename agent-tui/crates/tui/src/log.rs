@@ -1130,7 +1130,7 @@ pub(crate) mod fixtures {
             now,
             "e2",
             "Edit",
-            path("nvim/lua/heucristic/status.lua"),
+            path("nvim/lua/helpcentre/status.lua"),
             diff(9, 14),
             55,
         ));
@@ -1155,7 +1155,7 @@ pub(crate) mod fixtures {
             now,
             "e3",
             "Edit",
-            path("nvim/lua/heucristic/status.lua"),
+            path("nvim/lua/helpcentre/status.lua"),
             diff(3, 0),
             40,
         ));

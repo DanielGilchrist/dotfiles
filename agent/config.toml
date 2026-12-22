@@ -50,6 +50,11 @@ cwd = "{path}"
 [repos]
 dirs = ["~/repos/TandaHQ", "~/repos/DanielGilchrist"]
 
+# How Claude Code is launched. Without these it uses its own settings.
+[harness.claude]
+permission_mode = "auto"
+add_dirs = ["/tmp"]
+
 # evergarden, from nvim's MatchParen, Comment and Diagnostic* groups.
 [theme]
 accent = "#f7a182"

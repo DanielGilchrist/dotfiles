@@ -8,6 +8,7 @@ use agent_core::activity::{
     About, AgentId, Background, CommandLine, CommandListing, Common, Input, ListedCommand,
     MainEvent, Reported, SubagentEvent, TaskId, ToolId, TranscriptRef,
 };
+use agent_core::config::HarnessTables;
 use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx, Log,
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use crate::background::{Found, JobId, ProcStart, Survivor};
 use crate::conversation::{Chains, Conversation, SessionId};
 use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
+use crate::settings::{ClaudeSettings, SettingsError};
 use crate::stopping::{Patience, Processes};
 
 mod activity;
@@ -27,6 +29,7 @@ mod conversation;
 #[cfg(test)]
 mod fixtures;
 mod output;
+mod settings;
 mod stopping;
 mod transcript;
 
@@ -87,8 +90,6 @@ pub struct Claude {
     id: HarnessId,
     /// The `claude` executable: `$AGENT_CLAUDE`, or `claude` on the PATH.
     program: Arc<OsString>,
-    /// The model for one-off questions.
-    quick_model: String,
     projects: PathBuf,
     /// Where Claude Code registers its live sessions, one JSON per process.
     sessions: PathBuf,
@@ -101,33 +102,33 @@ pub struct Claude {
     tasks: PathBuf,
     outputs: Locations,
     task_files: TaskFiles,
-    permission_mode: String,
-    add_dirs: Vec<PathBuf>,
+    settings: ClaudeSettings,
     chains: Chains,
     processes: Arc<dyn Processes>,
 }
 
 impl Claude {
-    pub fn new(home: &Path) -> Self {
-        Self::with_program(
-            home,
-            std::env::var_os("AGENT_CLAUDE").unwrap_or_else(|| "claude".into()),
-        )
+    pub fn new(home: &Path, settings: ClaudeSettings) -> Self {
+        Self {
+            settings,
+            ..Self::with_program(
+                home,
+                std::env::var_os("AGENT_CLAUDE").unwrap_or_else(|| "claude".into()),
+            )
+        }
     }
 
     fn with_program(home: &Path, program: OsString) -> Self {
         let program = Arc::new(program);
         Self {
-            id: "claude".parse().expect("valid id"),
+            id: claude_id(),
             program: Arc::clone(&program),
-            quick_model: "haiku".into(),
             projects: home.join(".claude/projects"),
             sessions: home.join(".claude/sessions"),
             tasks: PathBuf::from("/tmp"),
             outputs: Locations::default(),
             task_files: TaskFiles::default(),
-            permission_mode: "auto".into(),
-            add_dirs: vec![PathBuf::from("/tmp")],
+            settings: ClaudeSettings::default(),
             chains: Chains::default(),
             processes: Arc::new(Machine { program }),
         }
@@ -539,8 +540,11 @@ impl Harness for Claude {
         if let Some(scratch) = ctx.scratch {
             spec = spec.env(TEMP_ROOT_ENV, scratch);
         }
-        spec = spec.args(["--permission-mode", self.permission_mode.as_str()]);
+        if let Some(mode) = &self.settings.permission_mode {
+            spec = spec.args(["--permission-mode", mode.as_str()]);
+        }
         let dirs: Vec<PathBuf> = self
+            .settings
             .add_dirs
             .iter()
             .cloned()
@@ -634,7 +638,7 @@ impl Harness for Claude {
     /// `claude -p` with the quick model: print one answer and exit.
     fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
         let mut cmd = self.command();
-        cmd.args(["-p", "--model", self.quick_model.as_str()])
+        cmd.args(["-p", "--model", self.settings.quick_model.as_str()])
             .arg(question.as_str());
         let out = agent_core::process::output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| {
             HarnessError {
@@ -781,15 +785,33 @@ impl Harness for Claude {
     }
 }
 
+fn claude_id() -> HarnessId {
+    "claude".parse().expect("valid id")
+}
+
+/// Why the config's `[harness]` tables can't be used.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error(transparent)]
+    Claude(#[from] SettingsError),
+    #[error("harness.{0} isn't a harness")]
+    Unknown(HarnessId),
+}
+
 pub struct Registry {
     claude: Claude,
 }
 
 impl Registry {
-    pub fn new(home: &Path) -> Self {
-        Self {
-            claude: Claude::new(home),
+    pub fn new(home: &Path, mut tables: HarnessTables) -> Result<Self, RegistryError> {
+        let id = claude_id();
+        let settings = ClaudeSettings::parse(tables.take(&id), home)?;
+        if let Some(unknown) = tables.unclaimed() {
+            return Err(RegistryError::Unknown(unknown.clone()));
         }
+        Ok(Self {
+            claude: Claude::new(home, settings),
+        })
     }
 }
 
@@ -1566,21 +1588,63 @@ mod tests {
 
     #[test]
     fn claude_pastes_an_image_with_ctrl_v_alone() {
-        let claude = Claude::new(Path::new("/h"));
+        let claude = Claude::new(Path::new("/h"), ClaudeSettings::default());
         assert_eq!(claude.paste_image(), Some(vec![0x16]));
     }
 
     #[test]
     fn project_dir_matches_claude_codes_slugs() {
-        let claude = Claude::new(Path::new("/h"));
+        let claude = Claude::new(Path::new("/h"), ClaudeSettings::default());
         assert_eq!(
             claude.project_dir(Path::new("/Users/d/.config")),
             Path::new("/h/.claude/projects/-Users-d--config")
         );
         assert_eq!(
-            claude.project_dir(Path::new("/Users/d/repos/tanda_cli")),
-            Path::new("/h/.claude/projects/-Users-d-repos-tanda-cli")
+            claude.project_dir(Path::new("/Users/d/repos/tools_cli")),
+            Path::new("/h/.claude/projects/-Users-d-repos-tools-cli")
         );
+    }
+
+    #[test]
+    fn a_harness_table_nothing_reads_is_an_error_that_names_it() {
+        let tables = |text: &str| {
+            text.parse::<agent_core::config::Config>()
+                .expect("parses")
+                .harnesses
+        };
+        let registry = |text: &str| Registry::new(Path::new("/h"), tables(text));
+        assert!(registry("").is_ok());
+        assert!(registry("[harness.claude]\npermission_mode = 'plan'").is_ok());
+        let unknown = registry("[harness.cladue]\npermission_mode = 'plan'")
+            .err()
+            .expect("refused");
+        assert_eq!(unknown.to_string(), "harness.cladue isn't a harness");
+    }
+
+    #[test]
+    fn a_permission_mode_is_passed_only_when_one_is_chosen() {
+        let home = tempfile::tempdir().expect("a temp dir");
+        let launched = |mode: Option<&str>| {
+            let mut claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+            claude.settings.permission_mode =
+                mode.map(|mode| mode.to_owned().try_into().expect("a word"));
+            let spec = claude
+                .launch(&LaunchCtx {
+                    session: &"fix".parse().expect("parses"),
+                    workdir: home.path(),
+                    bootstrap: None,
+                    report: Path::new("/bin/agent"),
+                    scratch: None,
+                })
+                .expect("succeeds");
+            spec.arguments()
+                .iter()
+                .skip_while(|arg| *arg != "--permission-mode")
+                .nth(1)
+                .map(|mode| mode.to_string_lossy().into_owned())
+        };
+        assert_eq!(launched(None), None);
+        assert_eq!(launched(Some("plan")).as_deref(), Some("plan"));
     }
 
     #[test]
@@ -1608,7 +1672,7 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(settings).expect("json");
         assert_eq!(
             settings.pointer("/permissions/additionalDirectories"),
-            Some(&serde_json::json!(["/tmp", "/state/scratch/fix"]))
+            Some(&serde_json::json!(["/state/scratch/fix"]))
         );
     }
 

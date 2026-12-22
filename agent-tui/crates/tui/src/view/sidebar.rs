@@ -2716,21 +2716,21 @@ mod tests {
     #[test]
     fn the_title_strip_follows_the_width_not_the_selection() {
         let mut m = fleet(8);
-        m.set_cursor(Cursor::Entry(name("heucristic0")));
+        m.set_cursor(Cursor::Entry(name("helpcentre0")));
         let text =
             |spans: &[Span<'_>]| spans.iter().map(|s| s.content.as_ref()).collect::<String>();
         assert_eq!(m.needs_you().len(), 3);
         assert_eq!(
             text(&super::super::sidebar_title(&m, 40)),
-            "[1] heucristic0"
+            "[1] helpcentre0"
         );
         assert_eq!(
             text(&super::super::sidebar_title(&m, 41)),
-            "[1] Inbox 3 · Agents · heucrist… · Pinned"
+            "[1] Inbox 3 · Agents · helpcent… · Pinned"
         );
         assert_eq!(
             text(&super::super::sidebar_title(&m, 43)),
-            "[1] Inbox 3 · Agents · heucristic0 · Pinned"
+            "[1] Inbox 3 · Agents · helpcentre0 · Pinned"
         );
         m.show_view(Tab::Overview);
         assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Agents");
@@ -2769,12 +2769,12 @@ mod tests {
             after_gutter(&lines[repo + 2]).starts_with("    "),
             "line 2 sits under the name"
         );
-        let heucristic = lines
+        let helpcentre = lines
             .iter()
-            .position(|l| l.contains("▾ heucristic0"))
+            .position(|l| l.contains("▾ helpcentre0"))
             .expect("listed under its repo, waiting or not");
         assert!(
-            after_gutter(&lines[heucristic + 1]).starts_with("  ◆ heucristic0"),
+            after_gutter(&lines[helpcentre + 1]).starts_with("  ◆ helpcentre0"),
             "{}",
             lines.join("\n")
         );
@@ -3087,7 +3087,7 @@ mod tests {
             crate::marks::Bulk {
                 go: crate::marks::Several::of([busy, idle]).expect("two"),
                 skipped: vec![crate::marks::Skipped {
-                    name: name("heucristic0"),
+                    name: name("helpcentre0"),
                     why: "this TUI runs in it".to_string(),
                 }],
             },
@@ -3173,7 +3173,7 @@ mod tests {
                 "payroll-fix  working",
                 "its window disconnects",
                 "docs-sweep  idle",
-                "  heucristic0  skipped · this TUI runs in it",
+                "  helpcentre0  skipped · this TUI runs in it",
                 "y/⏎ restart 2",
                 "n/Esc cancel",
                 "2 marked",
@@ -3215,9 +3215,9 @@ mod tests {
                 .expect("listed")
         };
         assert!(rows[0].contains("Inbox 3"), "{rows:#?}");
-        assert!(card("heucristic0").ends_with(PINNED), "{rows:#?}");
+        assert!(card("helpcentre0").ends_with(PINNED), "{rows:#?}");
         assert!(card("rate-limit-1").ends_with('+'), "{rows:#?}");
-        assert!(card("auth-refresh-2").contains("heucristic0"), "{rows:#?}");
+        assert!(card("auth-refresh-2").contains("helpcentre0"), "{rows:#?}");
     }
 
     #[test]
@@ -4914,13 +4914,13 @@ mod tests {
             .expect("loaded")
             .repos()
             .iter()
-            .find(|r| r.name() == "heucristic0")
+            .find(|r| r.name() == "helpcentre0")
             .expect("a repo")
             .key()
             .clone();
         m.set_cursor(Cursor::Repo(key));
         let text = screen(&render(&mut m, (100, 30))).join("\n");
-        assert!(text.contains("[0] heucristic0"), "{text}");
+        assert!(text.contains("[0] helpcentre0"), "{text}");
         assert!(text.contains("obs-layout-4"), "{text}");
         assert!(text.contains("files +"), "what each has changed\n{text}");
     }
@@ -7652,7 +7652,7 @@ mod tests {
                     "b2",
                     "Bash",
                     Target::Command(
-                        "nvim --headless -c 'lua require(\"heucristic.status\")' -c q".into(),
+                        "nvim --headless -c 'lua require(\"helpcentre.status\")' -c q".into(),
                     ),
                     CallState::Running,
                     12,
@@ -8120,7 +8120,7 @@ mod tests {
             m.set_activity(&who, Ok(Some(detail)));
             let pending = vec![
                 Change::untracked(
-                    "nvim/lua/heucristic/status.lua",
+                    "nvim/lua/helpcentre/status.lua",
                     agent_core::ports::Added::Unread,
                 ),
                 Change::tracked(
@@ -8169,7 +8169,7 @@ mod tests {
                 assert!(rows[lsp].contains("+1 −1"), "{}", rows[lsp]);
                 assert!(rows[status].contains("?? "), "{}", rows[status]);
                 assert!(
-                    size.0 < 100 || rows[status].contains("nvim/lua/heucristic/status.lua"),
+                    size.0 < 100 || rows[status].contains("nvim/lua/helpcentre/status.lua"),
                     "{}",
                     rows[status]
                 );
@@ -8201,12 +8201,12 @@ mod tests {
             m.focus_document();
             render(&mut m, (140, 40));
             m.track(&who).activity_view.watch.nav.cursor = Some(crate::log::EntryKey::Touched(
-                "nvim/lua/heucristic/status.lua".into(),
+                "nvim/lua/helpcentre/status.lua".into(),
             ));
             let rows = page(&mut m, (140, 40));
             let row = rows
                 .iter()
-                .find(|r| r.contains("nvim/lua/heucristic/status.lua"))
+                .find(|r| r.contains("nvim/lua/helpcentre/status.lua"))
                 .expect("listed");
             assert!(row.contains("no difference"), "{row}");
             assert!(row.starts_with('▌'), "the cursor's gutter\n{row}");

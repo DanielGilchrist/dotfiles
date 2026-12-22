@@ -17,8 +17,12 @@
 //!
 //! [host]
 //! osc52 = "off"
+//!
+//! [harness.claude]
+//! permission_mode = "auto"
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,7 @@ use serde::Deserialize;
 use crate::actions::{Actions, RawAction};
 use crate::keyspec::{Binding, Control, Detachable, FunctionKey, InvalidKeySpec, KeySpec};
 use crate::paths::{self, Typed};
+use crate::ports::HarnessId;
 use crate::theme::{RawTheme, Theme, ThemeError};
 
 /// A key of the `[keys]` table. A new field is added to `ALL`, to
@@ -286,7 +291,25 @@ pub enum KeysTable {
     Present,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The `[harness.<id>]` tables, unread: what a harness can be told is its
+/// adapter's to say, which takes its own and parses it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct HarnessTables(HashMap<HarnessId, toml::Table>);
+
+impl HarnessTables {
+    /// The table of `id`, empty when the config has none.
+    pub fn take(&mut self, id: &HarnessId) -> toml::Table {
+        self.0.remove(id).unwrap_or_default()
+    }
+
+    /// A harness still here, which nothing took the table of.
+    pub fn unclaimed(&self) -> Option<&HarnessId> {
+        self.0.keys().min_by_key(ToString::to_string)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub actions: Actions,
     pub keys: Keys,
@@ -295,6 +318,7 @@ pub struct Config {
     pub theme: Theme,
     pub host: HostSettings,
     pub detach: Detach,
+    pub harnesses: HarnessTables,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -353,6 +377,8 @@ struct RawConfig {
     theme: RawTheme,
     #[serde(default)]
     host: RawHost,
+    #[serde(default)]
+    harness: HarnessTables,
 }
 
 #[derive(Deserialize, Default)]
@@ -492,6 +518,7 @@ impl std::str::FromStr for Config {
             keys_table,
             sources: raw.repos.parse()?,
             theme: raw.theme.parse()?,
+            harnesses: raw.harness,
             host: HostSettings {
                 osc52: raw.host.osc52,
             },

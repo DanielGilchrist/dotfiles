@@ -7787,7 +7787,7 @@ mod tests {
         update(&mut m, key(KeyCode::Char('j')));
         assert_eq!(
             reads(tick(&mut m)),
-            ["AgentId(\"s2\") /w/heucristic0/obs-layout-4"],
+            ["AgentId(\"s2\") /w/helpcentre0/obs-layout-4"],
             "the oldest first, as the tree lists them"
         );
         assert!(reads(tick(&mut m)).is_empty(), "once");
@@ -8126,7 +8126,7 @@ mod tests {
         std::thread::sleep(crate::document::REST + Duration::from_millis(20));
         assert_eq!(
             diff_reads(tick(&mut m)),
-            ["src/triage/flow.ts /w/heucristic0/obs-layout-4"]
+            ["src/triage/flow.ts /w/helpcentre0/obs-layout-4"]
         );
         assert_eq!(diff_reads(tick(&mut m)), [""; 0], "asked once");
 
@@ -9630,7 +9630,7 @@ mod tests {
         assert_eq!(
             activity_reads(tick(&mut m)),
             [(
-                "payroll-fix-3 /w/heucristic0/payroll-fix-3".to_string(),
+                "payroll-fix-3 /w/helpcentre0/payroll-fix-3".to_string(),
                 Some("/p/s.jsonl".to_string())
             )],
             "the checkout and the transcript the hooks named, for the worker"
@@ -10305,7 +10305,7 @@ mod tests {
         use agent_core::ports::{CallState, LogEntry, Progress};
 
         const WHO: &str = "obs-layout-4";
-        const ROOT: &str = "/w/heucristic0/obs-layout-4";
+        const ROOT: &str = "/w/helpcentre0/obs-layout-4";
 
         fn ok() -> CallState {
             done(agent_core::ports::Summary::NoOutput)
@@ -10484,7 +10484,7 @@ mod tests {
             m.set_cursor(Cursor::Entry(agent.clone()));
             let mut detail = activity_of(vec![
                 said("go"),
-                edit("/w/heucristic0/auth-refresh-2/src/b.rs"),
+                edit("/w/helpcentre0/auth-refresh-2/src/b.rs"),
                 bash("ls", ok()),
             ]);
             detail.progress = Progress::Finished { took: None };

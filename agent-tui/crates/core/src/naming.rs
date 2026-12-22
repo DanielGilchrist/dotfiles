@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn linear_links_give_the_issue_and_its_title() {
-        let prompt = "Can you figure out wtf is going on here https://linear.app/tanda/issue/ENG-1234/payroll-export-breaks-on-dst";
+        let prompt = "Can you figure out wtf is going on here https://linear.app/acme/issue/ENG-1234/payroll-export-breaks-on-dst";
         assert_eq!(
             name(prompt),
             Some(("eng-1234-payroll".into(), Source::Link))

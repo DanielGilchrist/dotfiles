@@ -124,14 +124,14 @@ function M.prepare(sub, args, repo)
   if not out then return nil, why end
   local name = out:match("headless_session:([^\n]+)")
   local cwd = out:match("headless_cwd:([^\n]+)")
-  local start = out:match("headless_cmd:([^\n]+)")
-  if not (name and cwd and start) then
+  local argv = vim.iter(out:gmatch("headless_arg:([^\n]*)")):totable()
+  if not (name and cwd and #argv > 0) then
     return nil, ("agent %s --headless printed no command:\n%s"):format(sub, out)
   end
   return {
     name = name,
     cwd = cwd,
-    cmd = { "fish", "-c", "cd " .. vim.fn.shellescape(cwd) .. "; and " .. start }
+    cmd = argv
   }
 end
 

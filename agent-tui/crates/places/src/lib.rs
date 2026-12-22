@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_retitled_daemon_is_named_by_its_program_and_a_cut_name_by_its_comm() {
-        assert_eq!(program_name("sshd: daniel@pts/0"), "sshd");
+        assert_eq!(program_name("sshd: tester@pts/0"), "sshd");
         assert_eq!(program_name("-fish"), "fish");
         let mut procs =
             Processes::from_lines(&[(1, 0, "launchd"), (10, 1, "x"), (11, 10, "agent a")]);

@@ -57,7 +57,8 @@ enum Cmd {
         /// The repo (defaults to the one containing the cwd)
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Print `headless_session:`/`headless_cwd:`/`headless_cmd:` instead of attaching
+        /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
+        /// the command to run, instead of attaching
         #[arg(long)]
         headless: bool,
     },
@@ -101,7 +102,8 @@ enum Cmd {
         /// Repo for a new worktree (defaults to the one containing the cwd)
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Print `headless_session:`/`headless_cwd:`/`headless_cmd:` instead of attaching
+        /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
+        /// the command to run, instead of attaching
         #[arg(long)]
         headless: bool,
     },
@@ -341,7 +343,7 @@ fn backend(attachment: Attachment) -> Result<Backend> {
         vcs: Box::new(Git),
         forge: Box::new(GitHub),
         host: Box::new(host),
-        harnesses: Box::new(Registry::new(&paths::home()?)),
+        harnesses: Box::new(Registry::new(&paths::home()?, config.harnesses)?),
         store: Box::new(store),
         layout,
         exe,
@@ -459,15 +461,6 @@ fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionNam
         .context("not inside an agent's checkout (pass a name)")
 }
 
-fn fish_quote(s: &OsStr) -> String {
-    format!(
-        "'{}'",
-        s.to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-    )
-}
-
 fn read_prompt(file: &Path) -> Result<Prompt> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
@@ -542,11 +535,33 @@ fn headless(launch: &Launch) -> Result<()> {
         Some(dir) => dir.to_path_buf(),
         None => cwd()?,
     };
-    let argv: Vec<String> = launch.spec.argv().map(fish_quote).collect();
-    println!("headless_session:{}", launch.session);
-    println!("headless_cwd:{}", cwd.display());
-    println!("headless_cmd:{}", argv.join(" "));
+    print!(
+        "{}",
+        headless_lines(&launch.session, &cwd, launch.spec.argv())?
+    );
     Ok(())
+}
+
+/// A `key:value` line for the session, its directory and each argument of
+/// the command that starts it, which is for no shell in particular. A value
+/// with a line break in it would read as two, so it is refused.
+fn headless_lines<'a>(
+    session: &SessionName,
+    cwd: &'a Path,
+    argv: impl Iterator<Item = &'a OsStr>,
+) -> Result<String> {
+    let mut lines = vec![format!("headless_session:{session}\n")];
+    let fields = std::iter::once(("cwd", cwd.as_os_str())).chain(argv.map(|arg| ("arg", arg)));
+    for (key, value) in fields {
+        let value = value
+            .to_str()
+            .with_context(|| format!("{} isn't UTF-8", value.display()))?;
+        if value.contains(['\n', '\r']) {
+            bail!("{value:?} has a line break, which --headless can't print");
+        }
+        lines.push(format!("headless_{key}:{value}\n"));
+    }
+    Ok(lines.concat())
 }
 
 /// What `agent attach` is given: an agent, or a session that isn't one (a
@@ -1220,6 +1235,24 @@ mod tests {
         ));
         assert!(matches!(target("feature/x"), Some(Checkout::Branch(_))));
         assert_eq!(target("https://github.com/acme/api/issues/5"), None);
+    }
+
+    #[test]
+    fn headless_prints_a_line_per_argument_and_refuses_one_with_a_line_break() {
+        let session = "fix".parse().expect("parses");
+        let lines = |args: &[&'static str]| {
+            headless_lines(
+                &session,
+                Path::new("/w/it's here"),
+                args.iter().map(OsStr::new),
+            )
+        };
+        assert_eq!(
+            lines(&["/bin/agent", "a b", "$x'"]).expect("prints"),
+            "headless_session:fix\nheadless_cwd:/w/it's here\n\
+             headless_arg:/bin/agent\nheadless_arg:a b\nheadless_arg:$x'\n"
+        );
+        assert!(lines(&["two\nlines"]).is_err());
     }
 
     #[test]

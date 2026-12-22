@@ -288,7 +288,7 @@ pub fn ask(m: &mut Model, agent: &str) {
         .insert(name(agent), asking("rm?", 1));
 }
 
-const REPOS: [&str; 5] = ["heucristic", "agent-tui", "tanda_cli", "lanjam", "payroll"];
+const REPOS: [&str; 5] = ["helpcentre", "agent-tui", "tools_cli", "ledger", "payroll"];
 const AGENTS: [&str; 8] = [
     "triage-flow",
     "rate-limit",
