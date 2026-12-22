@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::complete::{SOURCE_BUDGET, bounded};
 use crate::names::AgentName;
 
 const TRASH_DIR: &str = ".trash";
@@ -233,7 +234,22 @@ impl Layout {
     /// A root that may be reached through links. Git and the kernel name
     /// what is under it by its real path, so that is the one kept.
     fn linked(root: PathBuf) -> Result<Self, PathError> {
-        Self::new(resolved(&absolute(root)?))
+        Self::followed(root, SOURCE_BUDGET, resolved)
+    }
+
+    /// The root as `follow` finds it, or as it was given when that takes
+    /// longer than `limit`: every command starts here, and a root on a hung
+    /// mount must not hang them all.
+    fn followed(
+        root: PathBuf,
+        limit: Duration,
+        follow: impl FnOnce(&Path) -> PathBuf + Send + 'static,
+    ) -> Result<Self, PathError> {
+        let given = absolute(root)?;
+        let path = given.clone();
+        let root =
+            bounded("resolving the worktrees root", limit, move || follow(&path)).unwrap_or(given);
+        Ok(Self { root })
     }
 
     pub fn root(&self) -> &Path {
@@ -396,6 +412,18 @@ mod tests {
         std::fs::create_dir(real.join("w")).expect("creates");
         assert_eq!(root(), real.join("w"));
         assert!(Layout::linked("w".into()).is_err());
+    }
+
+    #[test]
+    fn a_root_that_never_resolves_is_kept_as_given() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let layout = Layout::followed("/w".into(), Duration::from_millis(20), move |path| {
+            let _ = held.recv();
+            path.join("late")
+        })
+        .expect("absolute");
+        assert_eq!(layout.root(), Path::new("/w"));
+        drop(release);
     }
 
     #[test]
