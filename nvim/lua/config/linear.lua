@@ -1,9 +1,9 @@
--- Launch linear-tui themed from the active colorscheme, snacks.lazygit-style:
+-- Launch linatui themed from the active colorscheme, snacks.lazygit-style:
 -- highlight groups are resolved to hex, written as a theme file, and passed
--- via LINEAR_TUI_THEME.
+-- via LINATUI_THEME.
 local M = {}
 
-local theme_path = vim.fs.normalize(vim.fn.stdpath("cache") .. "/linear-tui-theme.json")
+local theme_path = vim.fs.normalize(vim.fn.stdpath("cache") .. "/linatui-theme.json")
 local dirty = true
 
 vim.api.nvim_create_autocmd("ColorScheme", {
@@ -69,7 +69,7 @@ function M.toggle()
     M.refresh()
   end
 
-  Snacks.terminal.toggle("linear", { env = { LINEAR_TUI_THEME = theme_path } })
+  Snacks.terminal.toggle("linear", { env = { LINATUI_THEME = theme_path } })
 end
 
 return M
