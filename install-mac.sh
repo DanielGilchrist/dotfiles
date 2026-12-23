@@ -178,8 +178,13 @@ else
   echo "youtube-tui is already installed."
 fi
 
-echo "Installing agent..."
-"$CONFIG_DIR/agent-tui/install.sh"
+AGENT_DIR="${AGENT_DIR:-$HOME/repos/DanielGilchrist/agent}"
+if [ -x "$AGENT_DIR/install.sh" ]; then
+  echo "Installing agent..."
+  "$AGENT_DIR/install.sh"
+else
+  echo "Skipping agent: no checkout at $AGENT_DIR"
+fi
 
 if ! grep -q fish /etc/shells; then
   echo "Adding fish to /etc/shells..."

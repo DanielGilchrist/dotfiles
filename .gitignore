@@ -86,9 +86,6 @@ bk.yaml
 spotatui/qobuz_credentials.yml
 spotatui/mcp.json
 
-# agent-tui
-agent-tui/target/
-
 # cursor
 cursor/
 

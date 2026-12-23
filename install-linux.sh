@@ -149,8 +149,13 @@ else
   echo "youtube-tui is already installed."
 fi
 
-echo "Installing agent..."
-"$CONFIG_DIR/agent-tui/install.sh"
+AGENT_DIR="${AGENT_DIR:-$HOME/repos/DanielGilchrist/agent}"
+if [ -x "$AGENT_DIR/install.sh" ]; then
+  echo "Installing agent..."
+  "$AGENT_DIR/install.sh"
+else
+  echo "Skipping agent: no checkout at $AGENT_DIR"
+fi
 
 if command_exists kwriteconfig6; then
   echo "Applying KDE settings..."
