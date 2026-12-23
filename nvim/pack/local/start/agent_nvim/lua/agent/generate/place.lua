@@ -16,8 +16,9 @@ local M = {}
 
 --- What a buffer held when this reply first touched it. `absent`: no file
 --- on disk and an empty buffer, so a block written there creates the file.
---- `made`: absent, in a buffer this reply made for it.
----@alias agent.gen.Before "made" | "absent" | "present"
+--- `made`: absent, in a buffer this reply made for it. `modified`: another
+--- file with unsaved changes, so its lines aren't those Claude read on disk.
+---@alias agent.gen.Before "made" | "absent" | "present" | "modified"
 
 --- What took a line: a `replace lines` block of its own, or the selection,
 --- which holds whatever the blocks written there left.
@@ -249,7 +250,7 @@ end
 ---@return boolean
 local function created_here(job, st)
   for _, r in ipairs(job.regions) do
-    if r.buf == st.buf and (r.dest.kind == "new" or st.before ~= "present") then return true end
+    if r.buf == st.buf and (r.dest.kind == "new" or st.before == "made" or st.before == "absent") then return true end
   end
   return false
 end
@@ -259,8 +260,8 @@ end
 ---@param newest integer the highest buffer number before `buf` was loaded
 ---@return agent.gen.Before
 local function loaded_as(buf, newest)
-  local found = found_as(buf)
-  return buf > newest and found == "absent" and "made" or found
+  if found_as(buf) == "absent" then return buf > newest and "made" or "absent" end
+  return vim.bo[buf].modified and "modified" or "present"
 end
 
 ---@param job agent.gen.Job
@@ -281,6 +282,9 @@ local function resolve_dest(job, dest)
   local abs, err = resolve(job, path)
   if not abs then return nil, nil, err end
   local st = file_state(job, abs)
+  if st.before == "modified" and (dest.kind == "after_in" or dest.kind == "replace_in") then
+    return nil, nil, path .. " has unsaved changes, so its lines aren't the ones claude read. Save it and ask again"
+  end
   if dest.kind ~= "new" then return st, dest end
   if created_here(job, st) then return nil, nil, path .. " was already created by this reply" end
   if not util.is_empty(st.buf) then return st, { kind = "append", path = path } end

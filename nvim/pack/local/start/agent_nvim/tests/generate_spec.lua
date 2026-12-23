@@ -418,7 +418,7 @@ t.test("a clean run shows no notification while running or after", function ()
   local a = h.open("a.lua", A)
   h.run("generate", "x", {
     text = "@@ replace lines 2-2 # one\nlocal y = 1\n@@ replace lines 4-4 # two\nlocal e = 4\n",
-    pause = 8,
+    pause = 10,
     tools = { { name = "Grep", input = { pattern = "x" } } }
   })
   vim.wait(350)
@@ -451,4 +451,280 @@ t.test("a stopped run with nothing refused says nothing", function ()
   h.flush()
   t.eq(generate.statusline(), "±1", "the run didn't stop")
   t.eq(h.notified, {})
+end)
+
+t.test("a block after a tool call lands", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "@@ after line 1 # one\nlocal b = 2",
+    after = { { name = "Read", input = { file_path = "b.lua" } }, "@@ after line 4 # two\nlocal e = 5\n" }
+  })
+  t.eq(h.lines(a), { "local a = 1", "local b = 2", "local x = 1", "local c = 3", "local d = 4", "local e = 5", "return a" })
+  t.eq(#hunks.pending(a), 2)
+  t.eq(h.notified, {})
+  t.eq(logged_steps(), { "- ✓ after line 1", "- ✓ read b.lua", "- ✓ after line 4" })
+end)
+
+t.test("code after a tool call with no header is a failed step", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "@@ replace lines 2-2 # one\nlocal y = 1\n",
+    after = { { name = "Glob", input = { pattern = vim.NIL } }, "local z = 2\n" }
+  })
+  t.eq(h.lines(a), { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "return a" })
+  t.eq(h.notified, { { level = "warn", msg = "✗ no header after a tool call: local z = 2" } })
+end)
+
+t.test("an error result says what went wrong and keeps what was written", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "@@ replace lines 2-2 # one\nlocal y = 1\n",
+    result = { type = "result", subtype = "error_during_execution", is_error = true, errors = { "boom" } }
+  })
+  t.eq(h.lines(a)[2], "local y = 1")
+  t.eq(#hunks.pending(a), 1)
+  t.eq(h.notified, { { level = "error", msg = "✗ boom" } })
+end)
+
+t.test("a reply cut at the token limit doesn't act on its last header", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "@@ replace lines 2-2 # one\nlocal y = 1\n@@ replace lines 4-4",
+    result = { type = "result", subtype = "success", is_error = false, result = "", stop_reason = "max_tokens" }
+  })
+  t.eq(h.lines(a), { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "return a" })
+  t.eq(h.notified, { { level = "error", msg = "✗ the reply was cut off at the output token limit" } })
+end)
+
+local CUT_OFF = { level = "error", msg = "✗ the reply was cut off before its end" }
+
+t.test("a cut reply that succeeds without streaming the rest is a failed run", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", { text = "@@ replace lines 2-4 # table\nlocal x = {\n  1,\n", after = { {} } })
+  t.eq(h.lines(a), { "local a = 1", "local x = {", "  1,", "return a" })
+  t.eq(h.notified, { CUT_OFF })
+  t.eq(#hunks.pending(a), 1)
+  hunks.decline_all()
+  t.eq(h.lines(a), A)
+end)
+
+t.test("a cut reply with no header writes nothing", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", { text = "local function f()\n  return ", after = { {} } })
+  t.eq(h.lines(a), A)
+  t.eq(h.notified, { CUT_OFF })
+end)
+
+t.test("claude exiting 0 with no result finishes a whole reply", function ()
+  local a = h.open("a.lua", { "" })
+  h.run("generate", "x", { text = "local b = 2", result = false })
+  t.eq(h.lines(a), { "local b = 2" })
+  t.eq(h.notified, {})
+  t.eq(#hunks.pending(a), 1)
+end)
+
+t.test("claude exiting 0 with no result mid-message is a failed run", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", { text = "@@ replace lines 2-2 # one\nlocal y = 1\n", after = { {} }, result = false })
+  t.eq(h.lines(a)[2], "local y = 1")
+  t.eq(h.notified, { CUT_OFF })
+  t.eq(#hunks.pending(a), 1)
+end)
+
+t.test("an aside between tool calls after a block is dropped", function ()
+  local a = h.open("a.lua", A)
+  local read = { name = "Read", input = { file_path = "b.lua" } }
+  h.run("generate", "x", {
+    text = "@@ after line 1 # one\nlocal b = 2\n",
+    after = { read, "Now let me check the callers.\n", read, "@@ after line 4 # two\nlocal e = 5\n" }
+  })
+  t.eq(h.lines(a), { "local a = 1", "local b = 2", "local x = 1", "local c = 3", "local d = 4", "local e = 5", "return a" })
+  t.eq(h.notified, {})
+end)
+
+t.test("a message cut at the token limit ends the run before another can write", function ()
+  local a = h.open("a.lua", A)
+  local cut = "@@ replace lines 2-2 # one\nlocal y = 1\n@@ after line 4 # two\nlocal e = "
+  h.queue({
+    text = cut,
+    pause = math.ceil(#cut / 5) + 2,
+    after = { { stop_reason = "max_tokens" }, "Going on:\n\n```lua\n5\n```\n" .. cut .. "5\n" }
+  })
+  h.start("generate")
+  h.answer("x")
+  h.await()
+  local written = { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "local e = ", "return a" }
+  t.eq(h.lines(a), written)
+  t.ok(h.killed(), "claude is still running")
+  h.resume()
+  t.eq(h.lines(a), written)
+  t.eq(h.notified, { { level = "error", msg = "✗ the reply was cut off at the output token limit" } })
+  t.eq(#hunks.pending(a), 2)
+  t.eq(vim.tbl_map(function (i) return i.text end, vim.fn.getqflist()), {
+    "claude: lines 2-2 · one · pending", "claude: after line 4 · two · pending"
+  })
+  hunks.decline_all()
+  t.eq(h.lines(a), A)
+end)
+
+t.test("a message started again after a dropped connection ends the run", function ()
+  local first = "@@ replace lines 2-2 # one\nlocal y = 1\n@@ after line 4 # two\nlocal e = "
+  for _, dropped in ipairs({ {}, { unfinished = "Read" } }) do
+    h.notified = {}
+    local a = h.open("a.lua", A)
+    h.queue({
+      text = first,
+      pause = math.ceil(#first / 5) + (dropped.unfinished and 4 or 3),
+      after = { dropped, first .. "5\n" }
+    })
+    h.start("generate")
+    h.answer("x")
+    h.await()
+    local written = { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "local e = ", "return a" }
+    t.eq(h.lines(a), written)
+    t.ok(h.killed(), "claude is still running")
+    h.resume()
+    t.eq(h.lines(a), written)
+    t.eq(h.notified, { { level = "error", msg = "✗ claude broke off its reply and started again" } })
+    t.eq(#hunks.pending(a), 2)
+    hunks.decline_all()
+    t.eq(h.lines(a), A)
+  end
+end)
+
+t.test("a message after a whole one that ended in a block goes on with the reply", function ()
+  h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "@@ replace lines 2-2 # one\nlocal y = 1\n",
+    after = { { stop_reason = "tool_use" }, "Now the return.\n@@ replace lines 5-5 # two\nreturn y\n" }
+  })
+  t.eq(h.notified, {})
+  t.eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "return y" })
+end)
+
+t.test("a message started again after prose alone writes its blocks once", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", {
+    text = "Let me look",
+    after = { { unfinished = "Read" }, "Let me look\n@@ replace lines 2-2 # one\nlocal y = 1\n" }
+  })
+  t.eq(h.lines(a), { "local a = 1", "local y = 1", "local c = 3", "local d = 4", "return a" })
+  t.eq(h.notified, {})
+  t.eq(logged_steps(), { "- ✓ lines 2-2" })
+end)
+
+---@param lines string[] what the user put above b.lua's lines without saving
+---@return integer a, integer b
+local function with_unsaved_b(lines)
+  h.file("b.lua", B)
+  local b = h.open("b.lua", B)
+  vim.api.nvim_buf_set_lines(b, 0, 0, false, lines)
+  return h.open("a.lua", A), b
+end
+
+t.test("line numbers in another file with unsaved changes are refused", function ()
+  local _, b = with_unsaved_b({ "-- unsaved" })
+  h.run("generate", "x", table.concat({
+    "@@ replace lines 2-2 of b.lua # one",
+    "return 3",
+    "@@ after line 1 of b.lua # two",
+    "print('more')",
+    "@@ end of b.lua # three",
+    "-- end",
+    "@@ after line 1 of b.lua # four",
+    "print('again')",
+    "@@ new file b.lua # five",
+    "-- more",
+    ""
+  }, "\n"))
+  t.eq(h.lines(b), { "-- unsaved", "print('hi')", "return 2", "-- end", "-- more" })
+  local why = ": b.lua has unsaved changes, so its lines aren't the ones claude read. Save it and ask again"
+  t.eq(h.message(1), table.concat({
+    "✗ b.lua lines 2-2" .. why, "✗ b.lua after line 1" .. why, "✗ b.lua after line 1" .. why
+  }, "\n"))
+end)
+
+t.test("our own writes to another file don't count as unsaved changes", function ()
+  h.file("b.lua", B)
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 1-1 of b.lua # one\nprint('yo')\n@@ after line 2 of b.lua # two\n-- end\n")
+  t.eq(h.lines(vim.fn.bufnr("b.lua")), { "print('yo')", "return 2", "-- end" })
+  t.eq(h.notified, {})
+end)
+
+t.test("the prompt's own buffer keeps its line numbers when it has unsaved changes", function ()
+  local a = h.open("a.lua", A)
+  vim.api.nvim_buf_set_lines(a, 0, 0, false, { "-- unsaved" })
+  h.run("generate", "x", "@@ replace lines 3-3 of a.lua # one\nlocal y = 1\n")
+  t.eq(h.lines(a), { "-- unsaved", "local a = 1", "local y = 1", "local c = 3", "local d = 4", "return a" })
+end)
+
+t.test("a run that throws while finishing leaves no spinner, stop maps or marks", function ()
+  local log = require("agent.generate.log")
+  h.replace(log, "record", function () error("no log", 0) end)
+  local a = h.open("a.lua", A)
+  h.queue({ text = "@@ replace lines 2-2 # one\nlocal y = 1\nlocal z = 1\n", pause = 8 })
+  h.start("generate")
+  h.answer("x")
+  h.await()
+  local stop = vim.fn.maparg("<Esc>", "n", false, true)
+  t.eq(stop.desc, "agent: stop generating")
+  stop.callback()
+  t.eq(h.notified, { { level = "error", msg = "couldn't finish the generation: no log" } })
+  t.eq(vim.fn.maparg("<Esc>", "n"), "")
+  vim.wait(150)
+  for name, ns in pairs(vim.api.nvim_get_namespaces()) do
+    if name:match("^agent_generate_%d+$") then t.eq(h.extmarks(a, ns), {}, "the run's marks are left") end
+    for _, m in ipairs(h.extmarks(a, ns)) do
+      local chunk = (m[4].virt_text or {})[1]
+      t.ok(not (chunk and chunk[2] == "AgentGenerateStatus"), "the spinner is still up")
+    end
+  end
+end)
+
+---@param pid integer
+---@return boolean
+local function alive(pid)
+  return vim.uv.kill(pid, 0) == 0
+end
+
+t.test("a signal that ends Neovim stops claude", function ()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local pid_file = dir .. "/pid"
+  vim.fn.writefile({ "#!/bin/sh", 'echo $$ > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"', "exec sleep 60" }, dir .. "/claude")
+  vim.uv.fs_chmod(dir .. "/claude", 493)
+  vim.fn.writefile({
+    ("vim.opt.runtimepath:prepend(%q)"):format(vim.o.runtimepath:match("^[^,]+")),
+    ("package.path = %q"):format(package.path),
+    'vim.schedule(function () require("agent.generate").generate() end)',
+    'vim.fn.timer_start(500, function () if vim.uv.os_getppid() == 1 then vim.cmd("qall!") end end, { ["repeat"] = -1 })'
+  }, dir .. "/init.lua")
+  local child = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n", "-S", dir .. "/init.lua" }, {
+    env = { PATH = dir .. ":" .. vim.env.PATH, PID_FILE = pid_file }
+  })
+  local started = vim.wait(60000, function () return vim.uv.fs_stat(pid_file) ~= nil end, 10)
+  if not started then child:kill("sigkill") end
+  t.ok(started, "claude never started")
+  local pid = vim.fn.str2nr(h.must(vim.fn.readfile(pid_file)[1], "no pid"))
+  child:kill("sigterm")
+  child:wait(30000)
+  local stopped = vim.wait(15000, function () return not alive(pid) end, 10)
+  if not stopped then vim.uv.kill(pid, "sigkill") end
+  t.ok(stopped, "claude outlived Neovim")
+end)
+
+t.test("a block whose window can't be shown is still closed", function ()
+  local view = require("agent.generate.view")
+  local new = view.new
+  h.replace(view, "new", function (o)
+    local v = new(o)
+    v.track = function () error("no window", 0) end
+    return v
+  end)
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nlocal y = 1\n")
+  t.eq(h.notified, { { level = "error", msg = "✗ no window" } })
+  hunks.decline_all()
+  t.eq(h.lines(a), A)
 end)

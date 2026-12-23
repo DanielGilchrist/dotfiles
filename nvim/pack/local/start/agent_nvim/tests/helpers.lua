@@ -54,28 +54,42 @@ end
 ---@field name  string
 ---@field input table
 
----@param tools tests.Tool[]
+---@param tool tests.Tool
 ---@return string[]
-local function tool_lines(tools)
+local function tool_lines(tool)
+  return {
+    event({ type = "content_block_start", index = 1, content_block = { type = "tool_use", name = tool.name } }),
+    event({ type = "content_block_delta", index = 1, delta = { type = "input_json_delta", partial_json = vim.json.encode(tool.input) } }),
+    event({ type = "content_block_stop", index = 1 })
+  }
+end
+
+--- A message ending some other way than the reply's parts imply. A dropped
+--- connection gives no `stop_reason`, and may leave a tool call `unfinished`.
+---@class tests.MessageEnd
+---@field stop_reason? string
+---@field unfinished?  string the tool's name
+
+---@param ending tests.MessageEnd
+---@return string[]
+local function end_lines(ending)
   local out = {}
-  for i, tool in ipairs(tools) do
-    vim.list_extend(out, {
-      event({ type = "content_block_start", index = i, content_block = { type = "tool_use", name = tool.name } }),
-      event({ type = "content_block_delta", index = i, delta = { type = "input_json_delta", partial_json = vim.json.encode(tool.input) } }),
-      event({ type = "content_block_stop", index = i })
-    })
+  if ending.unfinished then
+    local call = { type = "tool_use", name = ending.unfinished }
+    table.insert(out, event({ type = "content_block_start", index = 0, content_block = call }))
   end
+  if ending.stop_reason then
+    table.insert(out, event({ type = "message_delta", delta = { stop_reason = ending.stop_reason } }))
+  end
+  table.insert(out, event({ type = "message_stop" }))
   return out
 end
 
---- The reply as stream-json lines, its text cut into small deltas so
---- headers and notes arrive split. Tool calls come first.
----@param text  string
----@param tools tests.Tool[]
----@return string[] deltas, string result
-local function stream_lines(text, tools)
-  local out = { event({ type = "message_start" }) }
-  vim.list_extend(out, tool_lines(tools))
+--- Cut into small deltas so headers and notes arrive split.
+---@param text string
+---@return string[]
+local function text_lines(text)
+  local out = {}
   for i = 1, #text, CHUNK do
     table.insert(out, event({
       type = "content_block_delta",
@@ -83,14 +97,55 @@ local function stream_lines(text, tools)
       delta = { type = "text_delta", text = text:sub(i, i + CHUNK - 1) }
     }))
   end
-  return out, vim.json.encode({ type = "result", is_error = false, result = "" })
+  table.insert(out, event({ type = "content_block_stop", index = 0 }))
+  return out
 end
 
+--- The reply as stream-json lines, each message with the stop reason claude
+--- would give it. Text after a tool call or a message's end is a new message.
+---@param parts (string | tests.Tool | tests.MessageEnd)[]
+---@return string[]
+local function stream_lines(parts)
+  local out = {}
+  ---@type "ended" | "text" | "called"
+  local message = "ended"
+  local function start()
+    if message == "ended" then table.insert(out, event({ type = "message_start" })) end
+  end
+  ---@param ending tests.MessageEnd
+  local function stop(ending)
+    vim.list_extend(out, end_lines(ending))
+    message = "ended"
+  end
+  local function complete()
+    if message ~= "ended" then stop({ stop_reason = message == "called" and "tool_use" or "end_turn" }) end
+  end
+  for _, part in ipairs(parts) do
+    if type(part) == "string" then
+      if message == "called" then complete() end
+      start()
+      vim.list_extend(out, text_lines(part))
+      message = "text"
+    elseif part.name then
+      start()
+      vim.list_extend(out, tool_lines(part))
+      message = "called"
+    else
+      stop(part)
+    end
+  end
+  complete()
+  return out
+end
+
+local SUCCESS = { type = "result", subtype = "success", is_error = false, result = "", stop_reason = "end_turn" }
+
 ---@class tests.FakeProc
----@field state "running" | "paused" | "exited"
----@field write fun(self: tests.FakeProc, data: string?)
----@field kill  fun()
----@field exit  fun(code: integer, err: string)
+---@field state  "running" | "paused" | "exited"
+---@field killed boolean
+---@field write  fun(self: tests.FakeProc, data: string?)
+---@field kill   fun()
+---@field exit   fun(code: integer, err: string)
 
 ---@type tests.FakeProc?
 local asked
@@ -101,13 +156,15 @@ local resume_fn
 ---@field text   string
 ---@field pause? integer deltas sent before the reply waits for `resume`
 ---@field tools? tests.Tool[] calls made before the text
+---@field after? (string | tests.Tool | tests.MessageEnd)[] calls and text that follow it
+---@field result? table | false the result message instead of a successful one, false for none
 
 ---@param opts    vim.SystemOpts
 ---@param on_exit fun(out: vim.SystemCompleted)
 ---@return tests.FakeProc
 local function fake(opts, on_exit)
   local input = {}
-  local proc = { state = "running" }
+  local proc = { state = "running", killed = false }
   local stdout, stderr = opts.stdout, opts.stderr
   assert(type(stdout) == "function", "claude was started without a stdout reader")
   assert(type(stderr) == "function", "claude was started without a stderr reader")
@@ -115,8 +172,8 @@ local function fake(opts, on_exit)
   local function send(lines)
     for _, line in ipairs(lines) do stdout(nil, line .. "\n") end
   end
-  ---@param lines  string[]
-  ---@param result string
+  ---@param lines   string[]
+  ---@param result? string
   local function finish(lines, result)
     send(lines)
     send({ result })
@@ -132,7 +189,12 @@ local function fake(opts, on_exit)
     end
     table.insert(M.sent, vim.json.decode(table.concat(input)).message.content)
     local reply = M.must(table.remove(replies, 1), "claude was asked with no reply queued")
-    local lines, result = stream_lines(reply.text, reply.tools or {})
+    local parts = {}
+    vim.list_extend(parts, reply.tools or {})
+    table.insert(parts, reply.text)
+    vim.list_extend(parts, reply.after or {})
+    local lines = stream_lines(parts)
+    local result = reply.result ~= false and vim.json.encode(reply.result or SUCCESS) or nil
     if not reply.pause then
       finish(lines, result)
       return
@@ -142,7 +204,7 @@ local function fake(opts, on_exit)
     proc.state = "paused"
     resume_fn = function () finish(vim.list_slice(lines, split + 1), result) end
   end
-  function proc.kill() end
+  function proc.kill() proc.killed = true end
   ---@param code integer
   ---@param err  string
   function proc.exit(code, err)
@@ -260,6 +322,11 @@ end
 function M.exit(code, err)
   assert(asked, "claude never started").exit(code, err)
   M.flush()
+end
+
+---@return boolean whether the last claude was told to stop
+function M.killed()
+  return assert(asked, "claude never started").killed
 end
 
 --- Sends the rest of a paused reply and waits for the run to finish.

@@ -23,6 +23,8 @@ for _, lhs in ipairs(STOP_KEYS) do STOP_TYPED[vim.keycode(lhs)] = true end
 ---@type agent.gen.Looking
 local THINKING = { kind = "looking", label = "thinking" }
 local NO_HISTORY = "no earlier generation in this buffer"
+local STARTED_AGAIN = "claude broke off its reply and started again"
+local CUT_OFF = "the reply was cut off before its end"
 local SPAN_GONE = "the last generation's code is gone (deleted)"
 
 ---@class agent.gen.AskRequest
@@ -77,7 +79,6 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@class agent.gen.Writing
 ---@field kind   "writing"
 ---@field region agent.gen.Region
----@field hunk   agent.gen.WritingHunk
 
 ---@class agent.gen.Waiting
 ---@field kind "waiting"
@@ -92,9 +93,11 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@class agent.gen.Running
 ---@field kind       "running"
 ---@field sent       agent.gen.Waiting | agent.gen.SentAsk
+---@field parser     agent.gen.Parser
+---@field message    "open" | "whole" the last message, "open" until its stop reason
 ---@field view       agent.gen.View
 ---@field saved_maps table<string, table>
----@field tools      table<integer, { name: string, json: string }> tool calls being streamed, by content index
+---@field tools      table<number, { name: string, json: string }?> tool calls being streamed, by content index
 ---@field now        agent.gen.Looking | agent.gen.Writing
 ---@field typed      boolean whether the user pressed a key since it started
 ---@field pending?   integer extmark highlighting the lines a rewrite replaces, until its first block lands
@@ -121,7 +124,6 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@field request  agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
 ---@field phase    agent.gen.Starting | agent.gen.Asking | agent.gen.Running | agent.gen.Done
 ---@field proc?    vim.SystemObj
----@field parser   agent.gen.Parser
 ---@field bufs     table<integer, agent.gen.BufState>
 ---@field regions  agent.gen.Block[]
 ---@field autocmd? integer
@@ -235,11 +237,7 @@ end
 ---@param running agent.gen.Running
 ---@param pending table<integer, agent.gen.Placed[]>
 local function settle(job, running, pending)
-  vim.on_key(nil, running.key_ns)
-  if vim.api.nvim_buf_is_loaded(job.buf) then
-    pcall(util.restore_keys, job.buf, running.saved_maps)
-    pcall(land, job, running)
-  end
+  if vim.api.nvim_buf_is_loaded(job.buf) then pcall(land, job, running) end
   local items = quickfix_items(job, pending)
   if #items > 0 then vim.fn.setqflist({}, " ", { title = "claude generate", items = items }) end
 end
@@ -265,16 +263,6 @@ local function record(job, running, result)
   history.record(job.buf, { ask = running.sent.ask, reply = reply_text(job) }, landed_span(job))
 end
 
----@param job     agent.gen.Job
----@param running agent.gen.Running
-local function leave_writing(job, running)
-  local now = running.now
-  if now.kind ~= "writing" then return end
-  running.now = THINKING
-  local ok, err = pcall(place.close, job, now.region, now.hunk)
-  if not ok then notify.error("couldn't finish the last block: " .. tostring(err)) end
-end
-
 ---@param result agent.gen.Result
 ---@return string
 local function stop_reason(result)
@@ -292,6 +280,23 @@ local function abandon_ask(box, result)
   local msg = "claude stopped before the prompt was sent: " .. stop_reason(result)
   if text then msg = msg .. ". ↑ in the next prompt brings back what you typed" end
   notify.error(msg)
+end
+
+---@param job     agent.gen.Job
+---@param running agent.gen.Running
+local function release_keys(job, running)
+  vim.on_key(nil, running.key_ns)
+  if vim.api.nvim_buf_is_loaded(job.buf) then pcall(util.restore_keys, job.buf, running.saved_maps) end
+end
+
+---@param job     agent.gen.Job
+---@param running agent.gen.Running
+---@param result  agent.gen.Result
+local function wrap_up(job, running, result)
+  running.view:close(result)
+  log.record(job.buf, { transcript = running.transcript, sent = running.sent, steps = running.view.steps, result = result })
+  settle(job, running, pending_by_buf(job, result.kind == "cancelled" and job.buf or nil))
+  record(job, running, result)
 end
 
 ---@param job    agent.gen.Job
@@ -313,14 +318,11 @@ local function finish(job, result)
     if result.err then notify.error(result.err) end
     return
   end
-  leave_writing(job, prev)
-  log.record(job.buf, { transcript = prev.transcript, sent = prev.sent, steps = prev.view.steps, result = result })
-  local pending = pending_by_buf(job, result.kind == "cancelled" and job.buf or nil)
-  prev.view:close(result)
-  settle(job, prev, pending)
-  local ok, err = pcall(record, job, prev, result)
-  if not ok then notify.error("couldn't remember this generation: " .. tostring(err)) end
+  release_keys(job, prev)
+  prev.parser.abandon()
+  local ok, err = pcall(wrap_up, job, prev, result)
   clear_marks(job)
+  if not ok then notify.error("couldn't finish the generation: " .. tostring(err)) end
 end
 
 ---@param job     agent.gen.Job
@@ -340,95 +342,117 @@ local function landed_label(job, dest, landed)
   return ("%s → %s"):format(stream.describe(dest, here), stream.describe(landed, here))
 end
 
----@param job   agent.gen.Job
----@param dest  agent.gen.Dest
----@param note? string
----@return agent.gen.Dest? landed
-local function open_block(job, dest, note)
-  local running = job.phase
-  if running.kind ~= "running" then return nil end
-  leave_writing(job, running)
+---@param job     agent.gen.Job
+---@param running agent.gen.Running
+---@param dest    agent.gen.Dest
+---@param note?   string
+---@return agent.gen.OpenBlock?
+local function open_block(job, running, dest, note)
   local region, hunk, err = place.open_block(job, dest, note)
   if not (region and hunk) then
-    running.now = THINKING
     running.view:push("failed", stream.describe(dest, here_label(job)) .. ": " .. tostring(err))
     return nil
   end
   if region.dest.kind == "here" then clear_pending(job, running) end
-  running.now = { kind = "writing", region = region, hunk = hunk }
+  running.now = { kind = "writing", region = region }
   running.view:push("ok", landed_label(job, dest, region.dest))
-  running.view:track(region.buf, (util.pos(region.buf, job.ns, region.start)))
-  return region.dest
+  ---@type agent.gen.OpenBlock
+  local block = {
+    landed = region.dest,
+    write = function (text) running.view:track(region.buf, place.insert(job, region, hunk, text)) end,
+    close = function ()
+      running.now = THINKING
+      local ok, close_err = pcall(place.close, job, region, hunk)
+      if not ok then notify.error("couldn't finish the last block: " .. tostring(close_err)) end
+    end
+  }
+  local shown, show_err = pcall(running.view.track, running.view, region.buf, (util.pos(region.buf, job.ns, region.start)))
+  if not shown then
+    block.close()
+    error(show_err, 0)
+  end
+  return block
 end
 
---- Its text is dropped until the next header, as it isn't known where it goes.
----@param job  agent.gen.Job
----@param line string
-local function unreadable(job, line)
-  local running = job.phase
-  if running.kind ~= "running" then return end
-  leave_writing(job, running)
-  running.view:push("failed", "unreadable header: " .. line)
-end
-
----@param job  agent.gen.Job
----@param text string
-local function insert(job, text)
-  local running = job.phase
-  if running.kind ~= "running" or running.now.kind ~= "writing" then return end
-  local now = running.now
-  running.view:track(now.region.buf, place.insert(job, now.region, now.hunk, text))
-end
-
----@param name  string
----@param input table
+---@param name string
+---@param json string
 ---@return string
-local function tool_label(name, input)
-  if name == "Read" and input.file_path then return "read " .. vim.fn.fnamemodify(input.file_path, ":~:.") end
-  if name == "Grep" and input.pattern then return ("grep %q"):format(input.pattern) end
-  if name == "Glob" and input.pattern then return "glob " .. input.pattern end
+local function tool_label(name, json)
+  local ok, input = pcall(vim.json.decode, json)
+  if not ok or type(input) ~= "table" then return name:lower() end
+  local path, pattern = input.file_path, input.pattern
+  if name == "Read" and type(path) == "string" then return "read " .. vim.fn.fnamemodify(path, ":~:.") end
+  if name == "Grep" and type(pattern) == "string" then return ("grep %q"):format(pattern) end
+  if name == "Glob" and type(pattern) == "string" then return "glob " .. pattern end
   return name:lower()
 end
 
----@param job agent.gen.Job
----@param ev  table
-local function on_stream_event(job, ev)
-  local running = job.phase
-  if running.kind ~= "running" then return end
-  if ev.type == "message_start" then
-    job.parser.new_message()
-  elseif ev.type == "content_block_start" and ev.content_block and ev.content_block.type == "tool_use" then
-    running.tools[ev.index] = { name = ev.content_block.name, json = "" }
-    leave_writing(job, running)
-    running.now = { kind = "looking", label = "looking" }
-  elseif ev.type == "content_block_delta" and ev.delta then
-    if ev.delta.type == "text_delta" then
-      log.text(running.transcript, ev.delta.text)
-      job.parser.feed(ev.delta.text)
-    elseif ev.delta.type == "input_json_delta" and running.tools[ev.index] then
-      running.tools[ev.index].json = running.tools[ev.index].json .. ev.delta.partial_json
+--- A tool call interrupts the reply once it is whole: one cut short by a
+--- dropped connection never ran, and its message starts again.
+---@param job     agent.gen.Job
+---@param running agent.gen.Running
+---@param ev      agent.gen.MessageEvent | agent.gen.TextEvent | agent.gen.ToolEvent | agent.gen.ToolInputEvent | agent.gen.BlockStopEvent | agent.gen.WholeEvent
+local function on_stream_event(job, running, ev)
+  if ev.kind == "message" then
+    local whole = running.message == "whole"
+    running.message = "open"
+    running.tools = {}
+    if whole then
+      running.parser.interrupt()
+    elseif not running.parser.new_message() then
+      finish(job, { kind = "failed", err = STARTED_AGAIN })
     end
-  elseif ev.type == "content_block_stop" and running.tools[ev.index] then
+  elseif ev.kind == "whole" then
+    running.message = "whole"
+  elseif ev.kind == "text" then
+    log.text(running.transcript, ev.text)
+    running.parser.feed(ev.text)
+  elseif ev.kind == "tool" then
+    running.tools[ev.index] = { name = ev.name, json = "" }
+    running.now = { kind = "looking", label = "looking" }
+  elseif ev.kind == "tool_input" then
     local tool = running.tools[ev.index]
+    if tool then tool.json = tool.json .. ev.json end
+  else
+    local tool = running.tools[ev.index]
+    if not tool then return end
     running.tools[ev.index] = nil
-    local ok, input = pcall(vim.json.decode, tool.json)
-    local label = tool_label(tool.name, ok and type(input) == "table" and input or {})
+    running.parser.interrupt()
+    local label = tool_label(tool.name, tool.json)
     running.now = { kind = "looking", label = label }
     log.tool(running.transcript, label)
     running.view:push("ok", label)
   end
 end
 
+--- Claude says it succeeded, by its result or its exit code.
+---@param job agent.gen.Job
+local function succeed(job)
+  local phase = job.phase
+  if phase.kind == "running" then
+    if phase.message == "open" then
+      finish(job, { kind = "failed", err = CUT_OFF })
+      return
+    end
+    phase.parser.finish(true)
+  end
+  finish(job, { kind = "ok" })
+end
+
 ---@param job  agent.gen.Job
 ---@param line string
-local function on_event(job, line)
-  local ok, e = pcall(vim.json.decode, line)
-  if not ok or type(e) ~= "table" then return end
-  if e.type == "stream_event" and type(e.event) == "table" then
-    on_stream_event(job, e.event)
-  elseif e.type == "result" then
-    if not e.is_error then job.parser.finish(true) end
-    finish(job, e.is_error and { kind = "failed", err = tostring(e.result) } or { kind = "ok" })
+local function on_line(job, line)
+  local ev = stream.event(line)
+  if not ev then return end
+  local phase = job.phase
+  if ev.kind == "result" then
+    if ev.result.kind == "ok" then
+      succeed(job)
+    else
+      finish(job, ev.result)
+    end
+  elseif phase.kind == "running" then
+    on_stream_event(job, phase, ev)
   end
 end
 
@@ -437,7 +461,7 @@ end
 local function on_lines(job, lines)
   for _, l in ipairs(lines) do
     if job.phase.kind == "done" then return end
-    local ok, err = pcall(on_event, job, l)
+    local ok, err = pcall(on_line, job, l)
     if not ok then finish(job, { kind = "failed", err = tostring(err) }) end
   end
 end
@@ -446,18 +470,12 @@ end
 ---@param code integer
 ---@param msg  string
 local function on_exit(job, code, msg)
-  if code == 0 and job.phase.kind == "running" then
-    local ok, err = pcall(job.parser.finish, true)
-    if not ok then
-      finish(job, { kind = "failed", err = tostring(err) })
-      return
-    end
-  end
   if code ~= 0 then
     finish(job, { kind = "failed", err = ("claude exited %d%s"):format(code, msg ~= "" and (": " .. msg) or "") })
     return
   end
-  finish(job, { kind = "ok" })
+  local ok, err = pcall(succeed, job)
+  if not ok then finish(job, { kind = "failed", err = tostring(err) }) end
 end
 
 ---@param job agent.gen.Job
@@ -501,8 +519,9 @@ end
 --- isn't written: it is Claude thinking aloud, not code.
 ---@param job agent.gen.Job
 local function stop(job)
-  if job.phase.kind ~= "running" then return end
-  local ok, err = pcall(job.parser.finish, false)
+  local phase = job.phase
+  if phase.kind ~= "running" then return end
+  local ok, err = pcall(phase.parser.finish, false)
   finish(job, ok and { kind = "stopped" } or { kind = "failed", err = tostring(err) })
 end
 
@@ -562,9 +581,18 @@ end
 ---@return agent.gen.Running
 local function begin(job)
   ---@type agent.gen.Running
-  local running = {
+  local running
+  running = {
     kind = "running",
     sent = { kind = "waiting" },
+    message = "whole",
+    parser = stream.parser({
+      strip_fences = vim.bo[job.buf].filetype ~= "markdown",
+      default = { kind = "here" },
+      on_block = function (dest, note) return open_block(job, running, dest, note) end,
+      on_unreadable = function (line) running.view:push("failed", "unreadable header: " .. line) end,
+      on_stray = function (line) running.view:push("failed", "no header after a tool call: " .. line) end
+    }),
     view = start_view(job),
     saved_maps = map_stop(job),
     tools = {},
@@ -671,13 +699,6 @@ local function start(request)
     target = target.for_request(buf, ns, request),
     request = request,
     phase = { kind = "starting" },
-    parser = stream.parser({
-      strip_fences = vim.bo[buf].filetype ~= "markdown",
-      default = { kind = "here" },
-      on_block = function (dest, note) return open_block(job, dest, note) end,
-      on_unreadable = function (line) unreadable(job, line) end,
-      on_text = function (text) insert(job, text) end
-    }),
     bufs = {},
     regions = {}
   }
@@ -697,6 +718,14 @@ local function start(request)
     if err ~= nil then finish(job, { kind = "failed", err = task:traceback(err) }) end
   end)
 end
+
+--- Neovim ending on a signal unloads no buffers, so `BufUnload` isn't enough.
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = vim.api.nvim_create_augroup("agent_generate_leave", { clear = true }),
+  callback = function ()
+    for _, job in pairs(jobs) do pcall(finish, job, { kind = "cancelled" }) end
+  end
+})
 
 function M.generate()
   start({ kind = "ask" })
