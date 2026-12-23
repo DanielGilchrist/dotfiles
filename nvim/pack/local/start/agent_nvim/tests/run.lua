@@ -2,7 +2,7 @@ local root = vim.fn.getcwd()
 vim.opt.runtimepath:prepend(root)
 package.path = table.concat({
   root .. "/tests/?.lua",
-  vim.fn.expand("~/.config/nvim/lua") .. "/?.lua",
+  vim.fs.normalize(root .. "/../../../../lua") .. "/?.lua",
   package.path
 }, ";")
 
