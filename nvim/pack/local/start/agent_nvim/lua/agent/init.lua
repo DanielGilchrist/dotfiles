@@ -1,4 +1,3 @@
-local session = require("agent.session")
 local host = require("agent.host")
 local ui = require("agent.ui")
 local composer = require("agent.composer")
@@ -72,7 +71,7 @@ function M.send_text(text)
   local target = require_target()
   if not target then return false end
   local ok, why = host.send(target, text)
-  if not ok then notify.error("couldn't send to " .. target .. ": " .. (why or "")) end
+  if not ok then notify.error("couldn't send to " .. target .. ": " .. why) end
   return ok
 end
 
@@ -98,7 +97,7 @@ function M.send_choice(n)
   if not target then return end
   vim.async.run(function ()
     local ok, why = host.choose(target, n)
-    if not ok then notify.error("couldn't answer " .. target .. ": " .. (why or "")) end
+    if not ok then notify.error("couldn't answer " .. target .. ": " .. why) end
   end):raise_on_error()
 end
 
@@ -271,7 +270,7 @@ local function attach_from(name, cwd, origin)
   if focus_tab_of(name) then return end
   local argv, why = host.attach_cmd(name)
   if not argv then
-    notify.error(("can't attach %s: %s"):format(name, why or ""))
+    notify.error(("can't attach %s: %s"):format(name, why))
     return
   end
   if focus_tab_of(name) then return end
@@ -286,13 +285,14 @@ local function attach(name, cwd)
   vim.async.run(function () attach_from(name, cwd, origin) end):raise_on_error()
 end
 
----@param why string?
+---@param why string
 local function cant_list(why)
-  notify.error("can't list sessions: " .. (why or ""))
+  notify.error("can't list sessions: " .. why)
 end
 
---- Attaches the agent of the worktree cwd is in, unless it's the one already
---- shown here, where pressing <leader>ao again means switching.
+--- Attaches the session the cwd is inside of. Offers the picker when there is
+--- none, when it's the one already shown here, where pressing <leader>ao again
+--- means switching, and when the cwd is that session's own.
 ---@async
 ---@param sessions agent.Sessions
 ---@param origin   agent.Origin
@@ -302,8 +302,7 @@ local function open_or_pick_from(sessions, origin)
     return
   end
 
-  local branch = session.cwd_branch(origin.cwd)
-  local mine = branch and sessions[branch]
+  local mine = host.containing(sessions, origin.cwd)
   if mine and origin.shown ~= mine.name and origin.cwd ~= mine.cwd then
     attach_from(mine.name, mine.cwd, origin)
     return
@@ -355,12 +354,11 @@ end
 ---@param sub  "attach" | "checkout" | "repo"
 ---@param args string[]
 local function spawn_headless(sub, args)
-  local repo = session.main_repo_root()
   local origin = here()
   vim.async.run(function ()
-    local prepared, why = host.prepare(sub, args, repo)
+    local prepared, why = host.prepare(sub, args, origin.cwd)
     if not prepared then
-      notify.error("agent spawn failed: " .. (why or ""))
+      notify.error("agent spawn failed: " .. why)
       return
     end
     notify.info("spawned " .. prepared.name .. " (also in the `agent` TUI)")
@@ -405,10 +403,6 @@ end
 --- The session in the repo's main checkout, named after the repo by `agent
 --- repo`, so asking again attaches the same one.
 function M.new_repo_session()
-  if not session.repo_root() then
-    notify.warn("not in a git repo")
-    return
-  end
   spawn_headless("repo", {})
 end
 
@@ -418,7 +412,7 @@ function M.edit_scrollback()
   vim.async.run(function ()
     local lines, why = host.scrollback(name)
     if not lines then
-      notify.error(("couldn't read the scrollback of %s: %s"):format(name, why or ""))
+      notify.error(("couldn't read the scrollback of %s: %s"):format(name, why))
       return
     end
     local title = ("agent-scrollback://%s"):format(name)
@@ -434,21 +428,31 @@ function M.edit_scrollback()
   end):raise_on_error()
 end
 
----@param name string
-local function tear_down(name)
-  vim.async.run(function ()
-    local summary, why = host.remove(name)
-    if not summary then
-      notify.error("kill failed: " .. (why or ""))
-      return
-    end
-    notify.info(summary)
+local DISCARD = "Discard &!"
+
+--- Only `!` in answer to what the CLI says would be lost discards it. Every
+--- other key keeps the agent or is ignored.
+---@async
+---@param name    string
+---@param consent agent.Consent
+local function tear_down(name, consent)
+  local removal = host.remove(name, consent)
+  if removal.kind == "removed" then
+    notify.info(removal.summary)
+    if removal.warnings ~= "" then notify.warn(removal.warnings) end
     release(name, true)
-  end):raise_on_error()
+  elseif removal.kind == "failed" then
+    notify.error("kill failed: " .. removal.why)
+  else
+    ui_utils.choice({ "&Cancel", DISCARD }, { prompt = removal.why, default = 1, type = "Warning" }, function (choice)
+      if choice ~= DISCARD then return end
+      vim.async.run(tear_down, name, "discard"):raise_on_error()
+    end)
+  end
 end
 
 function M.kill_agent()
-  local current = current_agent() or session.cwd_branch(vim.fn.getcwd())
+  local origin = here()
   vim.async.run(function ()
     local sessions, why = host.sessions()
     if not sessions then return cant_list(why) end
@@ -456,10 +460,11 @@ function M.kill_agent()
       notify.warn("no agent sessions to kill")
       return
     end
-    ui.pick_kill(sessions, current, function (live)
-      ui_utils.confirm("kill " .. live.name .. " (worktree + session + branch)?", function (choice)
+    local mine = host.containing(sessions, origin.cwd)
+    ui.pick_kill(sessions, origin.shown or (mine and mine.name), function (live)
+      ui_utils.confirm("kill " .. live.name .. " (session, and an agent's worktree and branches)?", function (choice)
         if choice ~= "Ok" then return end
-        tear_down(live.name)
+        vim.async.run(tear_down, live.name, "clean"):raise_on_error()
       end)
     end)
   end):raise_on_error()

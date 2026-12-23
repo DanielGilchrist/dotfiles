@@ -1,4 +1,4 @@
-local session = require("agent.session")
+local proc = require("agent.proc")
 local is = require("utils.is")
 
 --- Whatever runs the sessions, asked through the `agent` command, which
@@ -8,7 +8,7 @@ local M = {}
 
 ---@class agent.Session
 ---@field name string
----@field cwd  string? The session's worktree, else the directory of its pane, nil when neither exists
+---@field cwd  string? The agent's worktree or the repo session's checkout, nil when unknown or gone
 
 ---@alias agent.Sessions table<string, agent.Session>
 
@@ -17,51 +17,125 @@ local M = {}
 ---@field cwd  string
 ---@field cmd  string[] Starts the session in a terminal
 
+---@alias agent.Consent
+---| "clean"   Remove only what loses no work
+---| "discard" Remove it with its uncommitted files and unmerged commits
+
+---@class agent.Removed
+---@field kind     "removed"
+---@field summary  string
+---@field warnings string What couldn't be cleaned up, empty when all of it was
+
+--- The agent is still there because removing it would lose work.
+---@class agent.RemovalRefused
+---@field kind "refused"
+---@field why  string Names what would be lost
+
+---@class agent.RemovalFailed
+---@field kind "failed"
+---@field why  string
+
 local QUICK_MS = 5000
 local PROMPT_MS = 15000
 local DUMP_MS = 10000
 local PREPARE_MS = 120000
 local REMOVE_MS = 60000
 
+--- How `agent rm` starts the error that `--force` overrides: when it looks
+--- before removing, and when it looks again with the agent stopped.
+local REFUSALS = { "Error: refusing to remove ", "Error: would lose work: " }
+
 ---@async
 ---@param args       string[]
 ---@param timeout_ms integer
----@return string? stdout
----@return string? why
-local function agent(args, timeout_ms)
-  local cmd = vim.list_extend({ "agent" }, args)
-  local ok, res = vim.async.pawait(3, vim.system, cmd, { text = true, timeout = timeout_ms })
-  vim.async.await(1, vim.schedule)
-  if not ok then return nil, ("couldn't run `agent`: %s"):format((tostring(res):gsub("^[^:]+:%d+: ", ""))) end
-  if res.stopped == "timeout" then
-    return nil, ("`agent %s` timed out after %ds"):format(args[1], timeout_ms / 1000)
+---@param cwd?       string
+---@return_overload string, string
+---@return_overload nil, string
+local function agent(args, timeout_ms, cwd)
+  return proc.run(vim.list_extend({ "agent" }, args), { timeout_ms = timeout_ms, cwd = cwd })
+end
+
+---@param out string
+---@return string[]
+local function lines_of(out)
+  return vim.split(out, "\n", { trimempty = true })
+end
+
+---@param path string
+---@return string
+local function normal(path)
+  return vim.fs.normalize(path, { expand_env = false })
+end
+
+--- Parses `name<Tab>cwd` lines, whose cwd is empty when the host has none.
+---@param out string
+---@return agent.Session[]
+local function parse_sessions(out)
+  local sessions = {}
+  for _, line in ipairs(lines_of(out)) do
+    local name, cwd = line:match("^([^\t]+)\t(.*)$")
+    if name and cwd then table.insert(sessions, { name = name, cwd = cwd ~= "" and normal(cwd) or nil }) end
   end
-  if res.code ~= 0 then
-    local stderr = vim.trim(res.stderr or "")
-    return nil, stderr ~= "" and stderr or ("`agent %s` exited with %d"):format(args[1], res.code)
+  return sessions
+end
+
+---@param out string
+---@return agent.Prepared?
+local function parse_prepared(out)
+  ---@type string?, string?, string[]
+  local name, cwd, cmd = nil, nil, {}
+  for _, line in ipairs(lines_of(out)) do
+    local key, value = line:match("^headless_(%a+):(.*)$")
+    if key == "session" then
+      name = value
+    elseif key == "cwd" then
+      cwd = value
+    elseif key == "arg" then
+      table.insert(cmd, value)
+    end
   end
-  return res.stdout or ""
+  if not (name and cwd and #cmd > 0) then return nil end
+  return { name = name, cwd = normal(cwd), cmd = cmd }
+end
+
+---@param why string
+---@return boolean
+local function is_refusal(why)
+  return vim.iter(lines_of(why)):any(function (line)
+    return vim.iter(REFUSALS):any(function (start) return vim.startswith(line, start) end)
+  end)
 end
 
 ---@async
----@return agent.Sessions?
----@return string? why
+---@return_overload agent.Sessions
+---@return_overload nil, string
 function M.sessions()
   local out, why = agent({ "plugin", "live", "--cwd" }, QUICK_MS)
   if not out then return nil, why end
   ---@type agent.Sessions
   local sessions = {}
-  for _, line in ipairs(vim.split(out, "\n", { trimempty = true })) do
-    local name, live_cwd = line:match("^([^\t]+)\t?(.*)$")
-    if name then
-      ---@cast live_cwd string
-      sessions[name] = {
-        name = name,
-        cwd = session.worktree_cwd(name) or (is.directory(live_cwd) and live_cwd or nil)
-      }
-    end
+  for _, live in ipairs(parse_sessions(out)) do
+    if live.cwd and not is.directory(live.cwd) then live.cwd = nil end
+    sessions[live.name] = live
   end
   return sessions
+end
+
+--- The session `dir` belongs to: the one whose cwd contains it, the deepest
+--- when a worktree is nested in another session's checkout.
+---@param sessions agent.Sessions
+---@param dir      string
+---@return agent.Session?
+function M.containing(sessions, dir)
+  ---@type agent.Session?
+  local deepest
+  local depth = -1
+  for _, live in pairs(sessions) do
+    if live.cwd and #live.cwd > depth and vim.fs.relpath(live.cwd, dir) then
+      deepest, depth = live, #live.cwd
+    end
+  end
+  return deepest
 end
 
 --- `agent prompt` refuses while the agent asks or boots, or when the session
@@ -69,39 +143,41 @@ end
 ---@async
 ---@param name string
 ---@param text string
----@return boolean ok
----@return string? why
+---@return_overload true
+---@return_overload false, string
 function M.send(name, text)
   local out, why = agent({ "prompt", name, "--", text }, PROMPT_MS)
-  return out ~= nil, why
+  if not out then return false, why end
+  return true
 end
 
 ---@async
 ---@param name   string
 ---@param number integer
----@return boolean ok
----@return string? why
+---@return_overload true
+---@return_overload false, string
 function M.choose(name, number)
   local out, why = agent({ "plugin", "choice", name, tostring(number) }, QUICK_MS)
-  return out ~= nil, why
+  if not out then return false, why end
+  return true
 end
 
 ---@async
 ---@param name string
----@return string[]? argv
----@return string? why
+---@return_overload string[]
+---@return_overload nil, string
 function M.attach_cmd(name)
   local out, why = agent({ "plugin", "argv", name }, QUICK_MS)
   if not out then return nil, why end
-  local argv = vim.split(out, "\n", { trimempty = true })
+  local argv = lines_of(out)
   if #argv == 0 then return nil, "agent plugin argv printed nothing" end
   return argv
 end
 
 ---@async
 ---@param name string
----@return string[]? lines
----@return string? why
+---@return_overload string[]
+---@return_overload nil, string
 function M.scrollback(name)
   local out, why = agent({ "dump", name, "--scrollback", "--plain" }, DUMP_MS)
   if not out then return nil, why end
@@ -109,42 +185,39 @@ function M.scrollback(name)
 end
 
 --- Prepares the agent (worktree, record, session layout) without starting
---- it, so the session runs in this nvim's own terminal.
+--- it, so the session runs in this nvim's own terminal. A new worktree is made
+--- from the repo containing `cwd`.
 ---@async
 ---@param sub  "attach" | "checkout" | "repo"
 ---@param args string[]
----@param repo string?
----@return agent.Prepared?
----@return string? why
-function M.prepare(sub, args, repo)
+---@param cwd  string
+---@return_overload agent.Prepared
+---@return_overload nil, string
+function M.prepare(sub, args, cwd)
   local cmd = vim.list_extend({ sub }, args)
   table.insert(cmd, "--headless")
-  if repo then vim.list_extend(cmd, { "--repo", repo }) end
-  local out, why = agent(cmd, PREPARE_MS)
+  local out, why = agent(cmd, PREPARE_MS, cwd)
   if not out then return nil, why end
-  local name = out:match("headless_session:([^\n]+)")
-  local cwd = out:match("headless_cwd:([^\n]+)")
-  local argv = vim.iter(out:gmatch("headless_arg:([^\n]*)")):totable()
-  if not (name and cwd and #argv > 0) then
+  local prepared = parse_prepared(out)
+  if not prepared then
     return nil, ("agent %s --headless printed no command:\n%s"):format(sub, out)
   end
-  return {
-    name = name,
-    cwd = cwd,
-    cmd = argv
-  }
+  return prepared
 end
 
---- Removes the session, worktree and branch, discarding unsaved work.
+--- Removes an agent's session, worktree and branches, or a repo session,
+--- which is only a session.
 ---@async
----@param name string
----@return string? summary
----@return string? why
-function M.remove(name)
-  local out, why = agent({ "rm", "--force", name }, REMOVE_MS)
-  if not out then return nil, why end
-  local summary = vim.trim(out)
-  return summary ~= "" and summary or ("removed " .. name)
+---@param name    string
+---@param consent agent.Consent
+---@return agent.Removed | agent.RemovalRefused | agent.RemovalFailed
+function M.remove(name, consent)
+  local cmd = { "rm", name }
+  if consent == "discard" then table.insert(cmd, "--force") end
+  local out, said = agent(cmd, REMOVE_MS)
+  if out then return { kind = "removed", summary = vim.trim(out), warnings = vim.trim(said) } end
+  if is_refusal(said) then return { kind = "refused", why = said } end
+  return { kind = "failed", why = said }
 end
 
 return M
