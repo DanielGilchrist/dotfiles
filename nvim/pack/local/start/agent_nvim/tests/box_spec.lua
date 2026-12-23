@@ -12,7 +12,7 @@ end
 
 ---@return agent.gen.Box
 local function opened()
-  return assert(box.current(), "no box open")
+  return h.must(box.current(), "no box open")
 end
 
 ---@param buf integer
@@ -20,7 +20,7 @@ end
 local function gaps(buf)
   return vim.tbl_map(function (m)
     return { row = m[2], lines = #(m[4].virt_lines or {}) }
-  end, vim.api.nvim_buf_get_extmarks(buf, box.GAP_NS, 0, -1, { details = true }))
+  end, h.extmarks(buf, box.GAP_NS))
 end
 
 ---@param n integer
@@ -61,7 +61,7 @@ end
 ---@param win integer
 ---@return integer
 local function textoff(win)
-  return vim.fn.getwininfo(win)[1].textoff
+  return h.must(vim.fn.getwininfo(win)[1], "no window " .. win).textoff
 end
 
 t.test("an insert target opens the box under the cursor row", function ()
@@ -410,7 +410,7 @@ end)
 t.test("the box follows its gap when lines are added above it from elsewhere", function ()
   local a = h.open("a.lua", A)
   ask(a, 3)
-  local before = float_config().row
+  local before = h.must(float_config().row, "the box has no row")
   vim.api.nvim_buf_set_lines(a, 0, 0, false, { "-- one", "-- two", "-- three" })
   vim.wait(100, function () return float_config().row ~= before end, 10)
   t.eq(float_config().row, before + 3)

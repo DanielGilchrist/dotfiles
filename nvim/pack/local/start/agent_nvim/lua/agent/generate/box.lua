@@ -69,7 +69,7 @@ local recent_asks = {}
 ---@field cursor [integer, integer]
 
 ---@class agent.gen.BoxSpan
----@field col   integer in the origin window
+---@field col   integer from the origin window's left
 ---@field width integer of the float's text, inside the border
 
 --- A box is open exactly while it is `open_box`.
@@ -168,7 +168,7 @@ end
 ---@param row integer
 ---@return agent.gen.BoxSpan
 local function span(win, row)
-  local info = vim.fn.getwininfo(win)[1]
+  local info = assert(vim.fn.getwininfo(win)[1])
   local text_width = info.width - info.textoff
   local indent = vim.api.nvim_win_call(win, function ()
     return vim.fn.indent(row + 1) - vim.fn.winsaveview().leftcol
@@ -187,6 +187,7 @@ end
 ---@param row integer
 ---@return integer?
 local function row_below(win, row)
+  ---@type vim.fn.winsaveview.ret
   local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
   local top = view.topline - 1
   if row < top then return nil end
@@ -215,6 +216,8 @@ end
 ---@param rows integer the box's, border included
 local function reveal(win, row, rows)
   local limit = vim.api.nvim_win_get_height(win)
+  ---@param top integer
+  ---@return boolean
   local function fits(top)
     return vim.api.nvim_win_text_height(win, { start_row = top, end_row = row }).all + rows <= limit
   end
@@ -368,12 +371,14 @@ end
 ---@param at    "first" | "last"
 local function recall(box, index, at)
   local draft = box.recall.kind == "recalled" and box.recall.draft or lines_of(box.buf)
-  if index == 0 then
+  local ask = recent_asks[index]
+  if ask then
+    box.recall = { kind = "recalled", index = index, draft = draft }
+    show(box, vim.split(ask, "\n", { plain = true }), at)
+  else
     box.recall = { kind = "draft" }
-    return show(box, draft, at)
+    show(box, draft, at)
   end
-  box.recall = { kind = "recalled", index = index, draft = draft }
-  show(box, vim.split(recent_asks[index], "\n", { plain = true }), at)
 end
 
 --- Whether the cursor has a screen row to move to, so a wrapped line is
@@ -395,7 +400,8 @@ end
 function Box:cycle(step)
   if open_box ~= self then return end
   if can_move(self, step) then
-    return vim.api.nvim_win_call(self.win, function () vim.cmd.normal({ step == 1 and "gk" or "gj", bang = true }) end)
+    vim.api.nvim_win_call(self.win, function () vim.cmd.normal({ step == 1 and "gk" or "gj", bang = true }) end)
+    return
   end
   local index = recall_index(self) + step
   if index < 0 or index > #recent_asks then return end
@@ -416,7 +422,7 @@ end
 --- <CR> picks the completion while blink.cmp's menu shows, as its `enter` preset does elsewhere.
 ---@return boolean
 local function completion_accepted()
-  local ok, blink = pcall(require, "blink.cmp")
+  local ok, blink = pcall(function () return require("blink.cmp") end)
   return ok and blink.is_visible() and blink.accept() or false
 end
 
@@ -449,6 +455,8 @@ local function watch(box)
   local group = box.group
   local function cancel() vim.schedule(function () box:cancel() end) end
   local function relayout() layout(box, false) end
+  ---@param events vim.api.keyset.events | vim.api.keyset.events[]
+  ---@param opts   vim.api.keyset.create_autocmd
   local function on(events, opts)
     vim.api.nvim_create_autocmd(events, vim.tbl_extend("error", { group = group }, opts))
   end

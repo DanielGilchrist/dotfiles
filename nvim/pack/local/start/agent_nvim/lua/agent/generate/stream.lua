@@ -3,14 +3,52 @@
 local M = {}
 
 --- `here` is the cursor or the selection: the target decides which.
+--- One without a `path` is in the current file.
 ---@alias agent.gen.Dest
----| { kind: "here" }
----| { kind: "after", line: integer }
----| { kind: "after_in", line: integer, path: string }
----| { kind: "append", path: string }
----| { kind: "new", path: string }
----| { kind: "replace", first: integer, last: integer }
----| { kind: "replace_in", first: integer, last: integer, path: string }
+---| agent.gen.HereDest
+---| agent.gen.AfterDest
+---| agent.gen.AfterInDest
+---| agent.gen.AppendDest
+---| agent.gen.NewDest
+---| agent.gen.ReplaceDest
+---| agent.gen.ReplaceInDest
+
+---@class agent.gen.HereDest
+---@field kind "here"
+
+---@class agent.gen.AfterDest
+---@field kind "after"
+---@field line integer
+
+---@class agent.gen.AfterInDest
+---@field kind "after_in"
+---@field line integer
+---@field path string
+
+---@class agent.gen.AppendDest
+---@field kind "append"
+---@field path string
+
+---@class agent.gen.NewDest
+---@field kind "new"
+---@field path string
+
+---@class agent.gen.ReplaceDest
+---@field kind  "replace"
+---@field first integer
+---@field last  integer
+
+---@class agent.gen.ReplaceInDest
+---@field kind  "replace_in"
+---@field first integer
+---@field last  integer
+---@field path  string
+
+---@param digits? string
+---@return integer?
+local function line_number(digits)
+  return digits and tonumber(digits)
+end
 
 ---@param body string a header without its `@@ `
 ---@return agent.gen.Dest?
@@ -20,10 +58,11 @@ local function replace_header(body)
     first, rest = body:match("^replace lines? (%d+)(.*)$")
     last = first
   end
-  if not first then return nil end
-  if rest == "" then return { kind = "replace", first = tonumber(first), last = tonumber(last) } end
+  local from, to = line_number(first), line_number(last)
+  if not (from and to and rest) then return nil end
+  if rest == "" then return { kind = "replace", first = from, last = to } end
   local path = rest:match("^ of (.+)$")
-  if path then return { kind = "replace_in", first = tonumber(first), last = tonumber(last), path = path } end
+  if path then return { kind = "replace_in", first = from, last = to, path = path } end
   return nil
 end
 
@@ -41,7 +80,7 @@ end
 ---@return string head, string? note
 local function split_spaced(body)
   local s, e = body:find("%s+#")
-  if not s then return body, nil end
+  if not (s and e) then return body, nil end
   return body:sub(1, s - 1), clean_note(body:sub(e + 1))
 end
 
@@ -58,10 +97,11 @@ end
 ---@return agent.gen.Dest?
 local function dest_of(body)
   if body == "cursor" or body == "selection" then return { kind = "here" } end
-  local n, path = body:match("^after line (%d+) of (.+)$")
-  if n then return { kind = "after_in", line = tonumber(n), path = path } end
-  n = body:match("^after line (%d+)$")
-  if n then return { kind = "after", line = tonumber(n) } end
+  local digits, path = body:match("^after line (%d+) of (.+)$")
+  local line = line_number(digits)
+  if line and path then return { kind = "after_in", line = line, path = path } end
+  line = line_number(body:match("^after line (%d+)$"))
+  if line then return { kind = "after", line = line } end
   path = body:match("^end of (.+)$")
   if path then return { kind = "append", path = path } end
   path = body:match("^new file (.+)$")
@@ -165,7 +205,7 @@ function M.filter(strip_fences, strip_leading)
       at_start = false
     end
     local body, rest = text:match(tail)
-    if not body then return text end
+    if not (body and rest) then return text end
     if delta then
       held = rest
       return body
@@ -200,11 +240,16 @@ end
 ---@field on_unreadable fun(line: string) a header line that names no place
 ---@field on_text       fun(text: string)
 
----@alias agent.gen.ParserMode
----| { kind: "prose", text: string }
----| { kind: "block", filter: fun(delta: string?): string }
----| { kind: "rejected" }
----| { kind: "finished" }
+---@class agent.gen.ProseMode
+---@field kind "prose"
+---@field text string
+
+---@class agent.gen.BlockMode
+---@field kind   "block"
+---@field filter fun(delta: string?): string
+
+---@class agent.gen.SkipMode
+---@field kind "rejected" | "finished"
 
 --- Header lines (`@@ ...`) start blocks. Text before the first header is
 --- held as prose, since Claude may think aloud before reading files. It is
@@ -219,7 +264,7 @@ end
 function M.parser(opts)
   local pending = ""
   local mid_line = false
-  ---@type agent.gen.ParserMode
+  ---@type agent.gen.ProseMode | agent.gen.BlockMode | agent.gen.SkipMode
   local mode = { kind = "prose", text = "" }
 
   local function flush_block()
@@ -250,8 +295,11 @@ function M.parser(opts)
   ---@param line string
   local function header_line(line)
     local dest, note = M.header(line)
-    if dest then return start(dest, note) end
-    reject(line)
+    if dest then
+      start(dest, note)
+    else
+      reject(line)
+    end
   end
 
   ---@param text string

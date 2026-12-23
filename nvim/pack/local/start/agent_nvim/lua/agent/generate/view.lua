@@ -22,10 +22,6 @@ local PROBLEM_MS = 8000
 ---| { kind: "cancelled" }
 ---| { kind: "failed", err: string }
 
----@alias agent.gen.ViewState
----| { kind: "open", timer: uv.uv_timer_t }
----| { kind: "closed" }
-
 ---@class agent.gen.Spot
 ---@field buf   integer
 ---@field row   integer 0-based
@@ -36,7 +32,7 @@ local PROBLEM_MS = 8000
 ---@field origin   { win: integer, buf: integer }
 ---@field started  number
 ---@field steps    agent.gen.Step[] for the log
----@field state    agent.gen.ViewState
+---@field state    { kind: "open", timer: uv.uv_timer_t } | { kind: "closed" }
 ---@field frame    integer
 ---@field status?  { buf: integer, id: integer }
 ---@field float?   integer window id
@@ -47,7 +43,7 @@ local View = {}
 View.__index = View
 
 ---@param win? integer
----@return boolean
+---@return TypeGuard<integer>
 local function valid(win)
   return win ~= nil and vim.api.nvim_win_is_valid(win)
 end
@@ -255,7 +251,10 @@ end
 function View:track(buf, row)
   if self.state.kind == "closed" then return end
   for _, win in ipairs({ self.float, self.split }) do
-    if valid(win) and vim.api.nvim_win_get_buf(win) == buf then return follow(self, win, row) end
+    if valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+      follow(self, win, row)
+      return
+    end
   end
   if on_screen(self, buf, row) then return end
   local win = (buf ~= self.origin.buf and vim.o.columns >= SPLIT_MIN_COLUMNS)

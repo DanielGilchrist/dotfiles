@@ -44,6 +44,9 @@ end
 local function removed_line(buf, line, ranges)
   local ts = vim.bo[buf].tabstop
   local out, at, col = {}, 0, 0
+  ---@param from integer
+  ---@param to   integer
+  ---@param hl   string
   local function add(from, to, hl)
     local text
     text, col = expand(line:sub(from + 1, to), col, ts)
@@ -202,7 +205,7 @@ function M.deletion(buf, id, point, original, notes, hinted)
 end
 
 --- Redraws its notes, with the key hint or without, where it is now.
----@param h      agent.gen.PendingHunk
+---@param h      agent.gen.LinesHunk | agent.gen.DeletionHunk
 ---@param hinted boolean
 function M.draw(h, hinted)
   if h.kind == "lines" then
@@ -218,7 +221,7 @@ function M.draw(h, hinted)
   M.deletion(h.buf, h.id, { edge = h.edge, row = at[1], col = at[2] }, h.original, h.notes, hinted)
 end
 
----@param h agent.gen.Hunk
+---@param h agent.gen.WritingHunk | agent.gen.LinesHunk | agent.gen.DeletionHunk
 function M.clear(h)
   pcall(vim.api.nvim_buf_del_extmark, h.buf, M.HUNKS, h.id)
   if h.kind == "lines" then

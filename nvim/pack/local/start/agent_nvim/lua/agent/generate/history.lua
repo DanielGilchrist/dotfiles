@@ -16,10 +16,18 @@ local NS = vim.api.nvim_create_namespace("agent_followup_span")
 ---@field span? integer extmark id in NS over what the last turn to land in this buffer wrote
 
 --- A span is an extmark, so it follows later edits. `gone` is one whose text was deleted.
----@alias agent.gen.FollowSpan
----| { kind: "none" }
----| { kind: "gone" }
----| { kind: "at", first: integer, last: integer }
+---@alias agent.gen.FollowSpan agent.gen.NoSpan | agent.gen.GoneSpan | agent.gen.SpanAt
+
+---@class agent.gen.NoSpan
+---@field kind "none"
+
+---@class agent.gen.GoneSpan
+---@field kind "gone"
+
+---@class agent.gen.SpanAt
+---@field kind  "at"
+---@field first integer
+---@field last  integer
 
 ---@class agent.gen.Span
 ---@field start_row integer
@@ -77,7 +85,7 @@ end
 ---@param row integer
 ---@return boolean
 local function blank(buf, row)
-  return vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]:match("^%s*$") ~= nil
+  return util.line(buf, row):match("^%s*$") ~= nil
 end
 
 --- Leading blank lines are left out: they separate a block placed after

@@ -14,7 +14,7 @@ local function notes_of(buf)
 end
 
 ---@param buf integer
----@return vim.api.keyset.get_extmark_item[]
+---@return tests.Extmark[]
 local function changed_words(buf)
   return vim.tbl_filter(function (m) return m[4].hl_group == "AgentGenerateChanged" end, h.decor(buf))
 end
@@ -109,9 +109,9 @@ t.test("one changed word is highlighted on both sides", function ()
   h.run("generate", "rename", "@@ replace lines 2-2 # rename\nlocal y = 1\n")
   local changed = changed_words(a)
   t.eq(#changed, 1)
-  t.eq({ changed[1][2], changed[1][3], changed[1][4].end_col }, { 1, 6, 7 })
-  local virt = h.marks(a)[1][4].virt_lines[1]
-  t.eq(virt, {
+  local word = h.must(changed[1], "no changed word")
+  t.eq({ word[2], word[3], word[4].end_col }, { 1, 6, 7 })
+  t.eq(h.first_virt_line(a), {
     { "local ", "AgentGenerateRemoved" },
     { "x", "AgentGenerateRemovedChanged" },
     { " = 1", "AgentGenerateRemoved" }
@@ -136,8 +136,9 @@ t.test("a tab before the changed word keeps both sides aligned", function ()
   h.run("generate", "rename", "@@ replace lines 1-1 # rename\nlocal\ty = 1\n")
   local changed = changed_words(a)
   t.eq(#changed, 1)
-  t.eq({ changed[1][3], changed[1][4].end_col }, { 6, 7 })
-  t.eq(h.marks(a)[1][4].virt_lines[1], {
+  local word = h.must(changed[1], "no changed word")
+  t.eq({ word[3], word[4].end_col }, { 6, 7 })
+  t.eq(h.first_virt_line(a), {
     { "local   ", "AgentGenerateRemoved" },
     { "x", "AgentGenerateRemovedChanged" },
     { " = 1", "AgentGenerateRemoved" }
@@ -227,15 +228,14 @@ end)
 t.test("picker items carry notes", function ()
   local a = h.open("a.lua", A)
   h.run("generate", "rename", "@@ replace lines 2-2 # rename x\nlocal y = 1\n")
-  local opts
-  h.replace(Snacks, "picker", { pick = function (o) opts = o end })
-  require("agent.generate.picker").open()
+  local opts = h.open_picker()
   local items = opts.finder()
   t.eq(#items, 1)
-  t.ok(items[1].text:find("rename x", 1, true), "note missing from item text")
-  local shown = vim.tbl_map(function (c) return c[1] end, opts.format(items[1]))
+  local item = h.must(items[1], "no picker item")
+  t.ok(item.text:find("rename x", 1, true), "note missing from item text")
+  local shown = vim.tbl_map(function (c) return c[1] end, opts.format(item))
   t.eq(shown[#shown], " rename x")
-  t.eq(items[1].buf, a)
+  t.eq(item.buf, a)
 end)
 
 t.test("the cursor is tagged in the file and stated after it", function ()
@@ -258,15 +258,14 @@ end)
 t.test("the system prompt asks for notes and bounds replace-lines blocks", function ()
   h.open("a.lua", A)
   h.run("generate", "x", "@@ cursor # x\ny")
-  local argv = h.argv[#h.argv]
-  local system = argv[assert(vim.fn.index(argv, "--system-prompt")) + 2]
+  local system = h.system_prompt()
   t.ok(system:find("a note, which is required", 1, true), "notes aren't required")
   t.ok(system:find("The note is never part of the code", 1, true), "notes may leak into code")
   t.ok(system:find("Lines above N and below M stay, so never repeat them", 1, true), "replace-lines rule missing")
 end)
 
 t.test("an unreadable header is a failed step and its text is dropped", function ()
-  local steps
+  local steps = {} ---@type agent.gen.Step[]
   local view = require("agent.generate.view")
   local new = view.new
   h.replace(view, "new", function (o)
@@ -341,8 +340,8 @@ end
 local function logged_steps()
   generate.show_log()
   local lines = h.lines(vim.api.nvim_get_current_buf())
-  local first = assert(vim.fn.index(lines, "## Steps")) + 3
-  local last = assert(vim.fn.index(lines, "## Reply")) - 1
+  local first = h.index_of(lines, "## Steps") + 2
+  local last = h.index_of(lines, "## Reply") - 2
   return vim.list_slice(lines, first, last)
 end
 
@@ -393,14 +392,14 @@ t.test("a second new file for a path this reply created is refused", function ()
   local c = vim.fn.bufnr("c.lua")
   t.eq(h.lines(c), { "local c = 1" })
   t.eq(#hunks.pending(c), 1)
-  t.eq(h.notified[1].msg, "✗ new file c.lua: c.lua was already created by this reply")
+  t.eq(h.message(1), "✗ new file c.lua: c.lua was already created by this reply")
 end)
 
 t.test("a new file after an append that created it is refused", function ()
   h.open("a.lua", A)
   h.run("generate", "x", "@@ end of c.lua # one\nlocal c = 1\n@@ new file c.lua # again\nlocal c = 2\n")
   t.eq(#hunks.pending(vim.fn.bufnr("c.lua")), 1)
-  t.eq(h.notified[1].msg, "✗ new file c.lua: c.lua was already created by this reply")
+  t.eq(h.message(1), "✗ new file c.lua: c.lua was already created by this reply")
 end)
 
 t.test("a new file for a file that existed appends to it", function ()

@@ -70,6 +70,13 @@ function M.gap_before(edge, row)
 end
 
 ---@param buf integer
+---@param row integer 0-based
+---@return string empty when there is no such row
+function M.line(buf, row)
+  return vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+end
+
+---@param buf integer
 ---@return boolean
 function M.is_empty(buf)
   return vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""

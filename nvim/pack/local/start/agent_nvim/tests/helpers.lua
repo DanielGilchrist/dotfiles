@@ -5,7 +5,7 @@ local M = {}
 
 local CHUNK = 5
 
----@type string[] replies the next runs give, oldest first
+---@type tests.Reply[] replies the next runs give, oldest first
 local replies = {}
 ---@type string[] user messages sent to the fake, oldest first
 M.sent = {}
@@ -15,8 +15,34 @@ M.argv = {}
 M.notified = {}
 
 local dir = vim.fn.tempname()
----@type table<string, any> globals a test may replace, put back after each
+---@class tests.Saved
+---@field t     table
+---@field key   string
+---@field value any
+
+---@type tests.Saved[] what tests replaced, put back after each
 local saved = {}
+
+--- Fails the test with `what` when `value` is missing.
+---@generic T
+---@param value T?
+---@param what  string
+---@return std.NotNull<T>
+function M.must(value, what)
+  if value == nil then error(what, 2) end
+  return value
+end
+
+---@param level string
+---@return fun(msg: any)
+local function record(level)
+  return function (msg) table.insert(M.notified, { level = level, msg = msg }) end
+end
+
+_G.Snacks = {
+  notify = { info = record("info"), warn = record("warn"), error = record("error") },
+  notifier = { notify = function () end }
+}
 
 ---@param ev table
 ---@return string
@@ -62,9 +88,12 @@ end
 
 ---@class tests.FakeProc
 ---@field state "running" | "paused" | "exited"
+---@field write fun(self: tests.FakeProc, data: string?)
+---@field kill  fun()
+---@field exit  fun(code: integer, err: string)
 
 ---@type tests.FakeProc?
-local last
+local asked
 ---@type fun()?
 local resume_fn
 
@@ -79,10 +108,15 @@ local resume_fn
 local function fake(opts, on_exit)
   local input = {}
   local proc = { state = "running" }
-  local stdout = opts.stdout --[[@as fun(err: string?, data: string?)]]
+  local stdout, stderr = opts.stdout, opts.stderr
+  assert(type(stdout) == "function", "claude was started without a stdout reader")
+  assert(type(stderr) == "function", "claude was started without a stderr reader")
+  ---@param lines string[]
   local function send(lines)
     for _, line in ipairs(lines) do stdout(nil, line .. "\n") end
   end
+  ---@param lines  string[]
+  ---@param result string
   local function finish(lines, result)
     send(lines)
     send({ result })
@@ -90,15 +124,19 @@ local function fake(opts, on_exit)
     on_exit({ code = 0, signal = 0, stdout = "", stderr = "" })
     proc.state = "exited"
   end
+  ---@param data string? nil closes stdin
   function proc.write(_, data)
     if data then
       table.insert(input, data)
       return
     end
     table.insert(M.sent, vim.json.decode(table.concat(input)).message.content)
-    local reply = assert(table.remove(replies, 1), "claude was asked with no reply queued") ---@type tests.Reply
+    local reply = M.must(table.remove(replies, 1), "claude was asked with no reply queued")
     local lines, result = stream_lines(reply.text, reply.tools or {})
-    if not reply.pause then return finish(lines, result) end
+    if not reply.pause then
+      finish(lines, result)
+      return
+    end
     local split = reply.pause + 1
     send(vim.list_slice(lines, 1, split))
     proc.state = "paused"
@@ -108,32 +146,29 @@ local function fake(opts, on_exit)
   ---@param code integer
   ---@param err  string
   function proc.exit(code, err)
-    opts.stderr(nil, err)
+    stderr(nil, err)
     stdout(nil, nil)
     on_exit({ code = code, signal = 0, stdout = "", stderr = err })
     proc.state = "exited"
   end
-  last = proc
+  asked = proc
   return proc
 end
 
 function M.install()
   local real = vim.system
-  ---@diagnostic disable-next-line: duplicate-set-field
+  ---@param cmd      string[]
+  ---@param opts?    vim.SystemOpts
+  ---@param on_exit? fun(out: vim.SystemCompleted)
+  ---@return vim.SystemObj | tests.FakeProc
   vim.system = function (cmd, opts, on_exit)
     if cmd[1] == "claude" then
       table.insert(M.argv, cmd)
+      assert(opts and on_exit, "claude was started without options or an exit handler")
       return fake(opts, on_exit)
     end
     return real(cmd, opts, on_exit)
   end
-  local function record(level)
-    return function (msg) table.insert(M.notified, { level = level, msg = msg }) end
-  end
-  _G.Snacks = {
-    notify = { info = record("info"), warn = record("warn"), error = record("error") },
-    notifier = { notify = function () end }
-  }
   vim.fn.mkdir(dir, "p")
   vim.fn.chdir(dir)
 end
@@ -209,12 +244,12 @@ end
 ---@param pause? integer
 function M.queue(reply, pause)
   table.insert(replies, type(reply) == "table" and reply or { text = reply, pause = pause })
-  last = nil
+  asked = nil
 end
 
 --- Waits for the run asked last to finish, or with `pause`, to pause.
 function M.await()
-  local stopped = vim.wait(3000, function () return last ~= nil and last.state ~= "running" end, 5)
+  local stopped = vim.wait(3000, function () return asked ~= nil and asked.state ~= "running" end, 5)
   assert(stopped, "claude never ran")
   M.flush()
 end
@@ -223,7 +258,7 @@ end
 ---@param code integer
 ---@param err  string
 function M.exit(code, err)
-  assert(last, "claude never started").exit(code, err)
+  assert(asked, "claude never started").exit(code, err)
   M.flush()
 end
 
@@ -250,16 +285,76 @@ function M.cursor(row, col)
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_get_current_buf() })
 end
 
+---@class tests.Extmark
+---@field [1] integer id
+---@field [2] integer row
+---@field [3] integer col
+---@field [4] vim.api.keyset.extmark_details
+
 ---@param buf integer
----@return vim.api.keyset.get_extmark_item[]
-function M.decor(buf)
-  return vim.api.nvim_buf_get_extmarks(buf, decor.DECOR, 0, -1, { details = true })
+---@param ns  integer
+---@return tests.Extmark[]
+function M.extmarks(buf, ns)
+  return vim.tbl_map(function (m)
+    return { m[1], m[2], m[3], M.must(m[4], "extmark without details") }
+  end, vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true }))
 end
 
 ---@param buf integer
----@return vim.api.keyset.get_extmark_item[]
+---@return tests.Extmark[]
+function M.decor(buf)
+  return M.extmarks(buf, decor.DECOR)
+end
+
+---@param buf integer
+---@return tests.Extmark[]
 function M.marks(buf)
-  return vim.api.nvim_buf_get_extmarks(buf, decor.HUNKS, 0, -1, { details = true })
+  return M.extmarks(buf, decor.HUNKS)
+end
+
+--- The chunks of the first virtual line of the buffer's first hunk mark.
+---@param buf integer
+---@return [string, string][]
+function M.first_virt_line(buf)
+  local mark = M.must(M.marks(buf)[1], "no hunk mark")
+  local lines = M.must(mark[4].virt_lines, "the hunk mark has no virtual lines")
+  return M.must(lines[1], "the hunk mark has no virtual lines")
+end
+
+---@param lines string[]
+---@param value string
+---@return integer 1-based
+function M.index_of(lines, value)
+  for i, line in ipairs(lines) do
+    if line == value then return i end
+  end
+  error(("no %q in %s"):format(value, vim.inspect(lines)), 2)
+end
+
+---@return string the system prompt of the last claude started
+function M.system_prompt()
+  local argv = M.must(M.argv[#M.argv], "claude never started")
+  return M.must(argv[M.index_of(argv, "--system-prompt") + 1], "claude was given no system prompt")
+end
+
+---@param i integer
+---@return any msg of the `i`th notification
+function M.message(i)
+  return M.must(M.notified[i], "no notification " .. i).msg
+end
+
+---@class tests.PickerOpts
+---@field finder  fun(): snacks.picker.finder.Item[]
+---@field format  fun(item: snacks.picker.finder.Item): snacks.picker.Highlight[]
+---@field actions table<string, fun(picker: table)>
+
+---@return tests.PickerOpts opts the hunk picker was opened with
+function M.open_picker()
+  ---@type tests.PickerOpts?
+  local opts
+  M.replace(Snacks, "picker", { pick = function (o) opts = o end })
+  require("agent.generate.picker").open()
+  return M.must(opts, "the picker never opened")
 end
 
 ---@param chunks table[]

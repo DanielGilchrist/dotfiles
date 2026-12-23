@@ -20,62 +20,97 @@ local HOVER_WAIT_MS = 600
 local STOP_KEYS = { "<Esc>", "<C-c>" }
 local STOP_TYPED = {}
 for _, lhs in ipairs(STOP_KEYS) do STOP_TYPED[vim.keycode(lhs)] = true end
----@type agent.gen.Now
+---@type agent.gen.Looking
 local THINKING = { kind = "looking", label = "thinking" }
 local NO_HISTORY = "no earlier generation in this buffer"
 local SPAN_GONE = "the last generation's code is gone (deleted)"
 
+---@class agent.gen.AskRequest
+---@field kind "ask"
+
 --- `diagnostics` start on `row`, the cursor row at the keypress. `context`
---- start above it and cover it.
+--- start above it and cover it. `main` is the first of either.
 ---@class agent.gen.FixRequest
 ---@field kind        "fix"
 ---@field row         integer
 ---@field diagnostics vim.Diagnostic[]
 ---@field context     vim.Diagnostic[]
+---@field main        vim.Diagnostic
 
 --- What a follow-up reworks: the cursor or selection, lines, or the point a
 --- pending deletion took its lines from, before row `before`.
----@alias agent.gen.FollowTarget
----| { kind: "here" }
----| { kind: "lines", first: integer, last: integer }
----| { kind: "gap", before: integer }
+---@alias agent.gen.FollowTarget agent.gen.HereFollow | agent.gen.LinesFollow | agent.gen.GapFollow
 
----@alias agent.gen.Request
----| { kind: "ask" }
----| agent.gen.FixRequest
----| { kind: "follow_up", turns: agent.gen.Turn[], at: agent.gen.FollowTarget }
+---@class agent.gen.HereFollow
+---@field kind "here"
 
----@alias agent.gen.Ask
----| { kind: "typed", text: string }
----| { kind: "fix", fix: agent.gen.FixRequest }
+---@class agent.gen.LinesFollow
+---@field kind  "lines"
+---@field first integer
+---@field last  integer
 
----@alias agent.gen.Now
----| { kind: "looking", label: string }
----| { kind: "writing", region: agent.gen.Region, hunk: agent.gen.WritingHunk }
+---@class agent.gen.GapFollow
+---@field kind   "gap"
+---@field before integer
 
---- `waiting` while the hovers come in, before the message goes to Claude.
----@alias agent.gen.Sent
----| { kind: "waiting" }
----| { kind: "sent", ask: string }
+---@class agent.gen.FollowUpRequest
+---@field kind  "follow_up"
+---@field turns agent.gen.Turn[]
+---@field at    agent.gen.FollowTarget
+
+---@alias agent.gen.Request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
+
+---@class agent.gen.TypedAsk
+---@field kind "typed"
+---@field text string
+
+---@class agent.gen.FixAsk
+---@field kind "fix"
+---@field fix  agent.gen.FixRequest
+
+---@alias agent.gen.Ask agent.gen.TypedAsk | agent.gen.FixAsk
+
+---@class agent.gen.Looking
+---@field kind  "looking"
+---@field label string
+
+---@class agent.gen.Writing
+---@field kind   "writing"
+---@field region agent.gen.Region
+---@field hunk   agent.gen.WritingHunk
+
+---@class agent.gen.Waiting
+---@field kind "waiting"
+
+---@class agent.gen.SentAsk
+---@field kind "sent"
+---@field ask  string
+
+--- Waiting while the hovers come in, before the message goes to Claude.
+---@alias agent.gen.Sent agent.gen.Waiting | agent.gen.SentAsk
 
 ---@class agent.gen.Running
 ---@field kind       "running"
----@field sent       agent.gen.Sent
+---@field sent       agent.gen.Waiting | agent.gen.SentAsk
 ---@field view       agent.gen.View
 ---@field saved_maps table<string, table>
 ---@field tools      table<integer, { name: string, json: string }> tool calls being streamed, by content index
----@field now        agent.gen.Now
+---@field now        agent.gen.Looking | agent.gen.Writing
 ---@field typed      boolean whether the user pressed a key since it started
 ---@field pending?   integer extmark highlighting the lines a rewrite replaces, until its first block lands
 ---@field transcript agent.gen.Transcript
 ---@field key_ns     integer
 
---- `starting` until the box opens, and for a fix, which has nothing to ask.
----@alias agent.gen.Phase
----| { kind: "starting" }
----| { kind: "asking", box: agent.gen.Box }
----| agent.gen.Running
----| { kind: "done" }
+--- Until the box opens, and for a fix, which has nothing to ask.
+---@class agent.gen.Starting
+---@field kind "starting"
+
+---@class agent.gen.Asking
+---@field kind "asking"
+---@field box  agent.gen.Box
+
+---@class agent.gen.Done
+---@field kind "done"
 
 ---@class agent.gen.Job
 ---@field ns       integer
@@ -83,15 +118,15 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@field win      integer
 ---@field cwd      string
 ---@field target   agent.gen.Target
----@field request  agent.gen.Request
----@field phase    agent.gen.Phase
+---@field request  agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
+---@field phase    agent.gen.Starting | agent.gen.Asking | agent.gen.Running | agent.gen.Done
 ---@field proc?    vim.SystemObj
 ---@field parser   agent.gen.Parser
 ---@field bufs     table<integer, agent.gen.BufState>
 ---@field regions  agent.gen.Block[]
 ---@field autocmd? integer
 
----@type table<integer, agent.gen.Job>
+---@type table<integer, agent.gen.Job?>
 local jobs = {}
 local job_count = 0
 
@@ -148,12 +183,8 @@ end
 ---@param col integer
 ---@return integer row, integer col
 local function char_before(buf, row, col)
-  if col == 0 then
-    local prev = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
-    return row - 1, math.max(0, #prev - 1)
-  end
-  local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
-  return row, col - 1 + vim.str_utf_start(line, col)
+  if col == 0 then return row - 1, math.max(0, #util.line(buf, row - 1) - 1) end
+  return row, col - 1 + vim.str_utf_start(util.line(buf, row), col)
 end
 
 ---@param buf  integer
@@ -247,7 +278,7 @@ end
 ---@param result agent.gen.Result
 ---@return string
 local function stop_reason(result)
-  if result.kind == "failed" then return result.err end
+  if result.err then return result.err end
   if result.kind == "cancelled" then return "the buffer closed" end
   return "claude exited"
 end
@@ -274,11 +305,12 @@ local function finish(job, result)
   if job.autocmd then pcall(vim.api.nvim_del_autocmd, job.autocmd) end
   if prev.kind == "asking" then
     clear_marks(job)
-    return abandon_ask(prev.box, result)
+    abandon_ask(prev.box, result)
+    return
   end
   if prev.kind ~= "running" then
     clear_marks(job)
-    if result.kind == "failed" then notify.error(result.err) end
+    if result.err then notify.error(result.err) end
     return
   end
   leave_writing(job, prev)
@@ -416,10 +448,14 @@ end
 local function on_exit(job, code, msg)
   if code == 0 and job.phase.kind == "running" then
     local ok, err = pcall(job.parser.finish, true)
-    if not ok then return finish(job, { kind = "failed", err = tostring(err) }) end
+    if not ok then
+      finish(job, { kind = "failed", err = tostring(err) })
+      return
+    end
   end
   if code ~= 0 then
-    return finish(job, { kind = "failed", err = ("claude exited %d%s"):format(code, msg ~= "" and (": " .. msg) or "") })
+    finish(job, { kind = "failed", err = ("claude exited %d%s"):format(code, msg ~= "" and (": " .. msg) or "") })
+    return
   end
   finish(job, { kind = "ok" })
 end
@@ -454,7 +490,10 @@ local function spawn(job)
   }, function (out)
     vim.schedule(function () on_exit(job, out.code, vim.trim(table.concat(stderr))) end)
   end)
-  if not ok then return finish(job, { kind = "failed", err = "couldn't start claude: " .. tostring(proc) }) end
+  if not ok then
+    finish(job, { kind = "failed", err = "couldn't start claude: " .. tostring(proc) })
+    return
+  end
   job.proc = proc
 end
 
@@ -540,6 +579,14 @@ local function begin(job)
   return running
 end
 
+---@param ask    agent.gen.TypedAsk | agent.gen.FixAsk
+---@param anchor agent.gen.Anchor
+---@return string
+local function task_of(ask, anchor)
+  if ask.kind == "fix" then return prompt.fix_task(ask.fix, anchor) end
+  return ask.text
+end
+
 ---@param job     agent.gen.Job
 ---@param running agent.gen.Running
 ---@param ask     agent.gen.Ask
@@ -548,7 +595,7 @@ local function send(job, running, ask, hovers)
   local anchor = target.anchor(job.buf, job.ns, job.target)
   local window = prompt.window(anchor, vim.api.nvim_buf_line_count(job.buf))
   place.track(job, job.buf, window.from, window.to)
-  local task = ask.kind == "fix" and prompt.fix_task(ask.fix, anchor) or ask.text
+  local task = task_of(ask, anchor)
   local msg = prompt.user_message({
     cwd = job.cwd, buf = job.buf, anchor = anchor, window = window, focus = focus(job), request = job.request,
     task = task, hovers = hovers
@@ -588,7 +635,8 @@ local function prepare(job, hovers)
   local ask = ask_for(job)
   if job.phase.kind == "done" or not ask then
     hover.cancel(hovers)
-    return finish(job, { kind = "cancelled" })
+    finish(job, { kind = "cancelled" })
+    return
   end
   local running = begin(job)
   local found = hover.wait(hovers, HOVER_WAIT_MS)
@@ -664,11 +712,12 @@ function M.fix()
       table.insert(context, d)
     end
   end
-  if #diagnostics + #context == 0 then
+  local main = diagnostics[1] or context[1]
+  if not main then
     notify.info("no diagnostics on this line")
     return
   end
-  start({ kind = "fix", row = row, diagnostics = diagnostics, context = context })
+  start({ kind = "fix", row = row, diagnostics = diagnostics, context = context, main = main })
 end
 
 --- A pending hunk under the cursor is what a follow-up reworks.
@@ -683,7 +732,7 @@ local function hunk_target(buf)
 end
 
 --- With no span left, a selection is what it reworks.
----@param span agent.gen.FollowSpan
+---@param span agent.gen.NoSpan | agent.gen.GoneSpan | agent.gen.SpanAt
 ---@return agent.gen.FollowTarget
 local function span_target(span)
   if span.kind == "at" then return { kind = "lines", first = span.first, last = span.last } end

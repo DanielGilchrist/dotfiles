@@ -14,6 +14,8 @@ local TOOLS = "Read,Grep,Glob"
 --- file Claude reads could steer it into copying secrets into the project.
 local SCOPED_TOOLS = "Read(./**),Grep(./**),Glob(./**)"
 local SUBJECT_CHARS = 60
+---@type table<vim.diagnostic.Severity, string>
+local SEVERITY = { "error", "warn", "info", "hint" }
 
 ---@class agent.gen.Window
 ---@field from integer 0-based
@@ -136,7 +138,7 @@ end
 --- Numbered like Claude's Read tool output, so `after line N` means the same
 --- in this file as in files it reads.
 ---@param buf    integer
----@param anchor agent.gen.Anchor
+---@param anchor agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 ---@param window agent.gen.Window
 ---@param focus  agent.gen.Focus
 ---@return string
@@ -160,7 +162,7 @@ end
 
 --- Said again outside the file text, so a tag inside a line isn't misread.
 ---@param buf    integer
----@param anchor agent.gen.Anchor
+---@param anchor agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 ---@param focus  agent.gen.Focus
 ---@return string?
 local function cursor_line(buf, anchor, focus)
@@ -168,7 +170,7 @@ local function cursor_line(buf, anchor, focus)
     return "The selected lines were deleted before sending: the empty <selection> marks where they were."
   end
   if anchor.kind == "insert" then
-    local line = vim.api.nvim_buf_get_lines(buf, anchor.row, anchor.row + 1, false)[1]
+    local line = util.line(buf, anchor.row)
     local ahead = vim.fn.strcharpart(line:sub(anchor.col + 1), 0, CURSOR_PEEK_CHARS)
     local where = ahead == "" and "at the end of the line" or ('before "%s"'):format(ahead)
     local column = vim.fn.strchars(line:sub(1, anchor.col)) + 1
@@ -190,7 +192,7 @@ local function describe_diagnostic(d, line)
   local from = {}
   if d.source then table.insert(from, d.source) end
   if d.code then table.insert(from, tostring(d.code)) end
-  local severity = (vim.diagnostic.severity[d.severity] or "diagnostic"):lower()
+  local severity = SEVERITY[d.severity] or "diagnostic"
   local text = ("- line %d %s: %s"):format(line, severity, (d.message:gsub("\n", " ")))
   return #from > 0 and ("%s (%s)"):format(text, table.concat(from, " ")) or text
 end
@@ -213,6 +215,8 @@ end
 ---@return string
 function M.fix_task(fix, anchor)
   local shift = target.rows(anchor) - fix.row
+  ---@param d vim.Diagnostic
+  ---@return string
   local function described(d) return describe_diagnostic(d, d.lnum + shift + 1) end
   local lines = {}
   if #fix.diagnostics > 0 then
@@ -232,7 +236,7 @@ function M.fix_task(fix, anchor)
   return table.concat(lines, "\n")
 end
 
----@param request agent.gen.Request
+---@param request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
 ---@return string[]
 local function earlier_turns(request)
   if request.kind ~= "follow_up" then return {} end
@@ -276,12 +280,11 @@ function M.user_message(m)
   return table.concat(parts, "\n")
 end
 
----@param request agent.gen.Request
+---@param request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
 ---@return string?
 function M.subject(request)
   if request.kind ~= "fix" then return nil end
-  local d = request.diagnostics[1] or request.context[1]
-  local text = "fix: " .. vim.split(d.message, "\n", { plain = true })[1]
+  local text = "fix: " .. vim.split(request.main.message, "\n", { plain = true })[1]
   if vim.fn.strchars(text) <= SUBJECT_CHARS then return text end
   return vim.fn.strcharpart(text, 0, SUBJECT_CHARS - 1) .. "…"
 end

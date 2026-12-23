@@ -5,28 +5,45 @@ local M = {}
 
 local FIX_MAX_LINES = 20
 
+---@class agent.gen.InsertTarget
+---@field kind "insert"
+---@field at   integer
+
 --- Where a pending deletion took lines out, as a gap point's mark.
 ---@class agent.gen.GapTarget
 ---@field kind "gap"
 ---@field at   integer
 ---@field edge "above" | "below"
 
---- Positions are extmark ids, so edits made while the prompt is open move them.
---- `replace` is a range mark ending at the start of the row after the lines,
+--- `range` is a range mark ending at the start of the row after the lines,
 --- with both ends on the left: deleting the last of them shrinks it, and a
 --- line joined onto the last stays outside it. A line split off the end of
 --- the last one joins it.
----@alias agent.gen.Target
----| { kind: "insert", at: integer }
----| agent.gen.GapTarget
----| { kind: "replace", range: integer }
+---@class agent.gen.ReplaceTarget
+---@field kind  "replace"
+---@field range integer
 
---- Where a target is now, 0-based. New lines for a gap go before row
---- `before`, which is the line count for an `below` gap.
----@alias agent.gen.Anchor
----| { kind: "insert", row: integer, col: integer }
----| { kind: "gap", before: integer, edge: "above" | "below" }
----| { kind: "replace", first: integer, last: integer }
+--- Positions are extmark ids, so edits made while the prompt is open move them.
+---@alias agent.gen.Target agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+
+---@class agent.gen.InsertAnchor
+---@field kind "insert"
+---@field row  integer
+---@field col  integer
+
+--- New lines go before row `before`, which is the line count for a `below` gap.
+---@class agent.gen.GapAnchor
+---@field kind   "gap"
+---@field before integer
+---@field edge   "above" | "below"
+
+---@class agent.gen.ReplaceAnchor
+---@field kind  "replace"
+---@field first integer
+---@field last  integer
+
+--- Where a target is now, 0-based.
+---@alias agent.gen.Anchor agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 
 ---@param t agent.gen.Target
 ---@return string
@@ -34,7 +51,7 @@ function M.here_label(t)
   return t.kind == "replace" and "selection" or "cursor"
 end
 
----@param t agent.gen.Target
+---@param t agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
 ---@return integer extmark id on the target's first row
 function M.first_id(t)
   if t.kind == "replace" then return t.range end
@@ -47,8 +64,9 @@ end
 ---@return integer first, integer end_row, integer end_col where the range starts and ends
 local function range_rows(buf, ns, range)
   local first, _, details = unpack(vim.api.nvim_buf_get_extmark_by_id(buf, ns, range, { details = true }))
-  assert(first and details, "agent: generation anchor lost")
-  return first, details.end_row, details.end_col
+  local end_row, end_col = details and details.end_row, details and details.end_col
+  assert(first and end_row and end_col, "agent: generation anchor lost")
+  return first, end_row, end_col
 end
 
 --- A range whose lines were all deleted leaves a gap where they were. One
@@ -67,8 +85,8 @@ end
 
 ---@param buf integer
 ---@param ns  integer
----@param t   agent.gen.Target
----@return agent.gen.Anchor
+---@param t   agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+---@return agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 function M.anchor(buf, ns, t)
   if t.kind == "insert" then
     local row, col = util.pos(buf, ns, t.at)
@@ -80,7 +98,7 @@ function M.anchor(buf, ns, t)
   return lines_anchor(buf, ns, t.range)
 end
 
----@param a agent.gen.Anchor
+---@param a agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 ---@return integer first, integer last 0-based, inclusive: the rows it is on or, for a gap, next to
 function M.rows(a)
   if a.kind == "insert" then return a.row, a.row end
@@ -158,7 +176,7 @@ end
 
 ---@param buf integer
 ---@param ns  integer
----@param at  agent.gen.FollowTarget
+---@param at  agent.gen.HereFollow | agent.gen.LinesFollow | agent.gen.GapFollow
 ---@return agent.gen.Target
 local function follow(buf, ns, at)
   if at.kind == "here" then return cursor(buf, ns) end
@@ -168,7 +186,7 @@ end
 
 ---@param buf     integer
 ---@param ns      integer
----@param request agent.gen.Request
+---@param request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
 ---@return agent.gen.Target
 function M.for_request(buf, ns, request)
   if request.kind == "fix" then return fix_lines(buf, ns, request) end

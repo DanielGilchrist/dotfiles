@@ -27,8 +27,16 @@ local function diff(p, current)
   return table.concat(out, "\n")
 end
 
+---@class agent.gen.HunkItem : snacks.picker.finder.Item
+---@field name    string
+---@field note    string
+---@field added   integer
+---@field removed integer
+---@field pos     snacks.picker.Pos
+---@field hunk    agent.gen.PendingHunk
+
 ---@param p agent.gen.PendingPlaced
----@return snacks.picker.finder.Item
+---@return agent.gen.HunkItem
 local function item(p)
   local h = p.hunk
   local current = current_lines(p)
@@ -48,7 +56,7 @@ local function item(p)
   }
 end
 
----@param it snacks.picker.Item
+---@param it agent.gen.HunkItem
 ---@return snacks.picker.Highlight[]
 local function format(it)
   local out = { { it.name, "SnacksPickerFile" }, { ":" .. it.pos[1], "SnacksPickerRow" } }

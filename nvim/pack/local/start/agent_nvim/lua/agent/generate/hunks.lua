@@ -85,7 +85,7 @@ local drawn = 0
 --- `first - 1` and `first`. `top` to `bottom` are the rows the cursor finds
 --- it on.
 ---@class agent.gen.Placed
----@field hunk   agent.gen.Hunk
+---@field hunk   agent.gen.WritingHunk | agent.gen.LinesHunk | agent.gen.DeletionHunk
 ---@field first  integer
 ---@field stop   integer
 ---@field top    integer
@@ -94,13 +94,8 @@ local drawn = 0
 ---@class agent.gen.PendingPlaced : agent.gen.Placed
 ---@field hunk agent.gen.PendingHunk
 
----@alias agent.gen.AtCursor
----| { kind: "none" }
----| { kind: "writing" }
----| { kind: "pending", placed: agent.gen.PendingPlaced }
-
 ---@param h agent.gen.Hunk
----@return boolean
+---@return TypeGuard<agent.gen.PendingHunk>
 local function is_pending(h)
   return h.kind == "lines" or h.kind == "deletion"
 end
@@ -111,14 +106,14 @@ end
 ---@return integer first, integer stop
 local function line_span(h)
   local m = vim.api.nvim_buf_get_extmark_by_id(h.buf, NS, h.id, { details = true })
-  local first, d = assert(m[1]), assert(m[3])
+  local first, d = m[1], assert(m[3])
   local end_row = assert(d.end_row)
   local stop = (d.end_col or 0) > 0 and end_row + 1 or end_row
   if stop < first then return stop, first end
   return first, stop
 end
 
----@param h agent.gen.Hunk
+---@param h agent.gen.WritingHunk | agent.gen.LinesHunk | agent.gen.DeletionHunk
 ---@return integer first, integer stop
 local function span(h)
   if h.kind == "deletion" then
@@ -160,7 +155,7 @@ local function holds(t, row)
 end
 
 ---@param buf integer
----@return agent.gen.AtCursor
+---@return { kind: "none" } | { kind: "writing" } | { kind: "pending", placed: agent.gen.PendingPlaced }
 local function pending_at_cursor(buf)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   for _, t in ipairs(sorted(buf)) do
@@ -193,11 +188,12 @@ end
 ---@param buf integer
 local function hide_hint(buf)
   local record = bufs[buf]
-  if record then set_hint(record, nil) end
+  if not record then return end
+  set_hint(record, nil)
 end
 
 ---@return integer pending hunks in loaded buffers
-local function count()
+local function pending_count()
   local n = 0
   for buf, record in pairs(bufs) do
     if vim.api.nvim_buf_is_loaded(buf) then
@@ -210,7 +206,7 @@ local function count()
 end
 
 local function redraw_count()
-  local n = count()
+  local n = pending_count()
   if n == drawn then return end
   drawn = n
   pcall(vim.cmd.redrawstatus, { bang = true })
@@ -256,6 +252,10 @@ end
 --- inserted before `first`) takes in the hunk at `h0`..`h1`. Lines inserted
 --- right above or below a hunk stay apart. Removed lines touching the change
 --- join it, as nothing would tell which side of it they went back to.
+---@param h0    integer
+---@param h1    integer
+---@param first integer
+---@param stop  integer
 ---@return boolean
 local function overlaps(h0, h1, first, stop)
   if h0 == h1 and first == stop then return h0 == first end
@@ -279,7 +279,13 @@ local function change_number(buf)
   return vim.api.nvim_buf_call(buf, vim.fn.changenr)
 end
 
-local release
+---@param buf integer
+local function release(buf)
+  local record = bufs[buf]
+  bufs[buf] = nil
+  pcall(vim.api.nvim_del_augroup_by_id, record.group)
+  pcall(util.restore_keys, buf, record.saved)
+end
 
 ---@param buf integer
 ---@return agent.gen.BufHunks? record its record, once it has no hunks left and is let go
@@ -320,7 +326,7 @@ end
 ---@param err any
 ---@return string
 local function vim_error(err)
-  local first = tostring(err):match("^[^\n]*")
+  local first = tostring(err):gsub("\n.*", "")
   return first:match("Vim%b():(.*)$") or first:match("(E%d+:.*)$") or first
 end
 
@@ -332,7 +338,10 @@ end
 local function write(buf, disk)
   if not vim.bo[buf].modified then return end
   local name = util.buf_name(buf)
-  if stamp(buf) ~= disk then return notify.warn(("%s changed on disk, not saved"):format(name)) end
+  if stamp(buf) ~= disk then
+    notify.warn(("%s changed on disk, not saved"):format(name))
+    return
+  end
   local ok, err = vim.api.nvim_buf_call(buf, function () return pcall(vim.cmd --[[@as fun(cmd: string)]], "silent write") end)
   if not ok then notify.error(("couldn't save %s: %s"):format(name, vim_error(err))) end
 end
@@ -369,11 +378,16 @@ end
 local function save(buf, record)
   local origin = record.origin
   if origin == "scratch" then return end
-  if origin == "unsaved" then return report_unsaved(buf) end
-  if origin == "created" and util.is_empty(buf) then return discard(buf) end
-  if origin == "unwritten" and util.is_empty(buf) then return leave_unwritten(buf) end
-  -- What the user typed while hunks were pending is written too, so the file ends up as the screen shows it.
-  write(buf, record.disk)
+  if origin == "unsaved" then
+    report_unsaved(buf)
+  elseif origin == "created" and util.is_empty(buf) then
+    discard(buf)
+  elseif origin == "unwritten" and util.is_empty(buf) then
+    leave_unwritten(buf)
+  else
+    -- What the user typed while hunks were pending is written too, so the file ends up as the screen shows it.
+    write(buf, record.disk)
+  end
 end
 
 --- Saves the buffer once its last hunk is resolved, never before.
@@ -391,6 +405,8 @@ end
 local function undo_ancestry(buf)
   local tree = vim.fn.undotree(buf)
   local parent, oldest = {}, math.huge
+  ---@param entries vim.fn.undotree.entry[]
+  ---@param above   integer the state they come after
   local function walk(entries, above)
     for _, e in ipairs(entries) do
       oldest = math.min(oldest, e.seq)
@@ -541,6 +557,8 @@ end
 ---@return agent.gen.KeyMap[]
 local function keymaps(buf)
   local keys = config.generate.keys
+  ---@param fn fun(buf: integer)
+  ---@return fun()
   local function current(fn) return function () fn(buf) end end
   return {
     { lhs = keys.accept, rhs = current(M.accept), desc = "agent: accept hunk" },
@@ -577,6 +595,8 @@ end
 ---@return agent.gen.BufHunks
 local function hold(buf, origin)
   local group = vim.api.nvim_create_augroup("agent_generate_hunks_" .. buf, { clear = true })
+  ---@param events vim.api.keyset.events | vim.api.keyset.events[]
+  ---@param fn     fun(buf: integer)
   local function on(events, fn)
     vim.api.nvim_create_autocmd(events, { group = group, buffer = buf, callback = function () fn(buf) end })
   end
@@ -596,14 +616,6 @@ local function hold(buf, origin)
   }
   bufs[buf] = record
   return record
-end
-
----@param buf integer
-release = function (buf)
-  local record = bufs[buf]
-  bufs[buf] = nil
-  pcall(vim.api.nvim_del_augroup_by_id, record.group)
-  pcall(util.restore_keys, buf, record.saved)
 end
 
 --- Rows `from`..`to` and the hunks in them, as one hunk would hold them.
@@ -679,7 +691,7 @@ end
 ---@param note?  string
 ---@param origin agent.gen.Origin
 ---@return agent.gen.WritingHunk
-local function writing(buf, c, added, note, origin)
+local function start_writing(buf, c, added, note, origin)
   for _, h in ipairs(c.taken) do unregister(h) end
   if not bufs[buf] then hold(buf, origin) end
   local id = decor.writing(buf, c.from, c.to + added, c.original)
@@ -701,7 +713,7 @@ end
 function M.open(buf, first, count, provenance, note)
   local c, err = claim(buf, first, first + count)
   if not c then return nil, err end
-  return writing(buf, c, 0, note, origin_before_run(buf, provenance))
+  return start_writing(buf, c, 0, note, origin_before_run(buf, provenance))
 end
 
 --- Like `open`, but runs `apply` first, which changes `count` rows from
@@ -720,7 +732,7 @@ function M.change(buf, first, count, provenance, note, apply)
   local rows = vim.api.nvim_buf_line_count(buf)
   apply()
   c.seq = earliest(c.seq, change_number(buf))
-  return writing(buf, c, vim.api.nvim_buf_line_count(buf) - rows, note, origin)
+  return start_writing(buf, c, vim.api.nvim_buf_line_count(buf) - rows, note, origin)
 end
 
 --- Call after each write into the hunk's rows.
@@ -777,8 +789,11 @@ local function settle_deletion(h, gap)
     if n ~= h then unregister(n) end
   end
   local seq = earliest(c.seq, seq_of(h))
-  if c.from < c.to then return put_lines(h, c.from, c.to, c.original, seq, c.notes) end
-  put_deletion(h.buf, c.from, c.original, seq, c.notes, h.id)
+  if c.from < c.to then
+    put_lines(h, c.from, c.to, c.original, seq, c.notes)
+  else
+    put_deletion(h.buf, c.from, c.original, seq, c.notes, h.id)
+  end
 end
 
 ---@param h agent.gen.WritingHunk
@@ -793,13 +808,18 @@ end
 ---@param h      agent.gen.WritingHunk
 ---@param remove fun()
 function M.settle_removed(h, remove)
-  if not registered(h) then return remove() end
+  if not registered(h) then
+    remove()
+    return
+  end
   local first, stop = line_span(h)
-  if vim.api.nvim_buf_line_count(h.buf) == 1 then return settle_lines(h, first, stop) end
+  if vim.api.nvim_buf_line_count(h.buf) == 1 then
+    settle_lines(h, first, stop)
+    return
+  end
   remove()
   stop = stop - 1
-  if first < stop then return settle_lines(h, first, stop) end
-  settle_deletion(h, first)
+  if first < stop then settle_lines(h, first, stop) else settle_deletion(h, first) end
 end
 
 ---@return integer[] loaded buffers holding hunks
@@ -828,9 +848,9 @@ end
 --- A picker holds hunks across refreshes, so one resolved meanwhile (or
 --- merged away) is ignored rather than acted on twice.
 ---@param h agent.gen.Hunk
----@return boolean
+---@return TypeGuard<agent.gen.PendingHunk>
 local function live(h)
-  return registered(h) and is_pending(h)
+  return h.kind ~= "writing" and registered(h)
 end
 
 ---@param h agent.gen.Hunk
@@ -843,7 +863,7 @@ end
 ---@param h agent.gen.Hunk
 function M.decline_hunk(h)
   if not live(h) then return end
-  decline(h --[[@as agent.gen.PendingHunk]])
+  decline(h)
   resolved(h.buf)
 end
 
@@ -899,7 +919,10 @@ end
 ---@param resolve fun(buf: integer): integer
 local function resolve_everywhere(resolve)
   local buffers = held()
-  if #buffers == 0 then return notify.info(NOTHING_PENDING) end
+  if #buffers == 0 then
+    notify.info(NOTHING_PENDING)
+    return
+  end
   local writing = 0
   for _, buf in ipairs(buffers) do
     writing = writing + resolve(buf)
@@ -926,7 +949,7 @@ end
 
 ---@return string `±N` for N pending hunks in loaded buffers, empty with none
 function M.statusline()
-  local n = count()
+  local n = pending_count()
   return n > 0 and ("±%d"):format(n) or ""
 end
 

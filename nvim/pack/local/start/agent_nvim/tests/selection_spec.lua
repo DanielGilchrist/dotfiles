@@ -115,8 +115,7 @@ t.test("the system prompt makes the selection the target and asks for existing c
   h.open("a.lua", A)
   h.select(2, 3)
   h.run("generate", "x", "@@ selection # x\ny")
-  local argv = h.argv[#h.argv]
-  local system = argv[assert(vim.fn.index(argv, "--system-prompt")) + 2]
+  local system = h.system_prompt()
   t.ok(system:find("The selected lines are the main target: replace them with one `@@ selection` block", 1, true),
     "selection rule missing")
   t.ok(system:find("Never use `replace lines` for lines inside <selection>", 1, true), "replace rule missing")
@@ -127,8 +126,7 @@ end)
 t.test("a cursor run's system prompt has no selection rule", function ()
   h.open("a.lua", A)
   h.run("generate", "x", "@@ cursor # x\ny")
-  local argv = h.argv[#h.argv]
-  local system = argv[assert(vim.fn.index(argv, "--system-prompt")) + 2]
+  local system = h.system_prompt()
   t.ok(not system:find("main target", 1, true), "selection rule on a cursor run")
   t.ok(system:find("must already exist", 1, true), "must-exist rule missing")
 end)

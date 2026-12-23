@@ -116,14 +116,6 @@ t.test("declining one hunk and accepting the other saves the mix", function ()
   t.eq(on_disk(a), { "local a = 1", "local x = 1", "local c = 3", "local e = 4", "return a" })
 end)
 
----@return table opts the options the picker was opened with
-local function open_picker()
-  local opts
-  h.replace(Snacks, "picker", { pick = function (o) opts = o end })
-  require("agent.generate.picker").open()
-  return opts
-end
-
 ---@param selected table[]
 ---@return table
 local function fake_picker(selected)
@@ -136,7 +128,7 @@ end
 
 t.test("the picker saves a buffer once it resolves its last hunk", function ()
   local a, b = two_files()
-  local opts = open_picker()
+  local opts = h.open_picker()
   local items = opts.finder()
   local in_a = vim.tbl_filter(function (it) return it.buf == a end, items)
   opts.actions.accept_hunk(fake_picker(in_a))
@@ -160,6 +152,8 @@ t.test("accept-all and decline-all are global keys, the hunk keys buffer-local",
   require("agent.keymaps").register()
   local a = h.open("a.lua", A)
   h.run("generate", "two", TWO_HUNKS)
+  ---@param lhs string
+  ---@return table<string, any>
   local function map(lhs) return vim.fn.maparg(lhs, "n", false, true) end
   t.eq({ map(keys.accept_all).buffer, map(keys.accept_all).desc }, { 0, "accept all pending changes" })
   t.eq({ map(keys.decline_all).buffer, map(keys.decline_all).desc }, { 0, "decline all pending changes" })
@@ -276,7 +270,7 @@ t.test("a failed save says why in one line and keeps the buffer resolved", funct
   vim.fn.setfperm(path, "rw-r--r--")
   t.eq({ #hunks.all(), vim.bo[a].modified, on_disk(a) }, { 0, true, A })
   t.eq(#h.notified, 1)
-  local msg = h.notified[1].msg
+  local msg = h.message(1)
   t.ok(msg:match('^couldn\'t save a%.lua: E505: ".*a%.lua" is read%-only %(add ! to override%)$') ~= nil, msg)
 end)
 

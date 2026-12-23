@@ -8,6 +8,8 @@ local LINEMATCH = 60
 --- Byte ranges in a line, 0-based start, exclusive end.
 ---@alias agent.gen.Ranges { [1]: integer, [2]: integer }[]
 
+---@alias agent.gen.DiffHunk [integer, integer, integer, integer] start_a, count_a, start_b, count_b
+
 --- Changed ranges by 1-based line index, for paired lines only.
 ---@class agent.gen.WordDiff
 ---@field old table<integer, agent.gen.Ranges>
@@ -51,9 +53,9 @@ end
 ---@param a   string[]
 ---@param b   string[]
 ---@param opt? table extra vim.text.diff options
----@return integer[][] hunks as { start_a, count_a, start_b, count_b }
+---@return agent.gen.DiffHunk[]
 local function indices(a, b, opt)
-  return vim.text.diff(as_text(a), as_text(b), vim.tbl_extend("force", { result_type = "indices" }, opt or {})) --[[@as integer[][] ]]
+  return vim.text.diff(as_text(a), as_text(b), vim.tbl_extend("force", { result_type = "indices" }, opt or {})) --[[@as agent.gen.DiffHunk[] ]]
 end
 
 ---@param line string
@@ -68,8 +70,9 @@ end
 ---@param count integer
 ---@return { [1]: integer, [2]: integer }?
 local function span(toks, start, count)
-  if count == 0 then return nil end
-  return { toks[start].s, toks[start + count - 1].e }
+  local first, last = toks[start], toks[start + count - 1]
+  if count == 0 or not (first and last) then return nil end
+  return { first.s, last.e }
 end
 
 ---@param old string
@@ -104,7 +107,8 @@ function M.diff(old, new)
     if h[2] == h[4] then
       for k = 0, h[2] - 1 do
         local a, b = h[1] + k, h[3] + k
-        if not (blank(old[a]) or blank(new[b])) then out.old[a], out.new[b] = line(old[a], new[b]) end
+        local was, is = old[a], new[b]
+        if was and is and not (blank(was) or blank(is)) then out.old[a], out.new[b] = line(was, is) end
       end
     end
   end
