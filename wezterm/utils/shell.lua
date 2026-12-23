@@ -39,7 +39,7 @@ end
 
 -- macOS GUI apps don't inherit shell PATH; route through the user's login
 -- shell so its profile (which sources Homebrew etc.) sets PATH up for the
--- TUI and the zellij, git and harness processes it runs.
+-- TUI and the git and harness processes it runs.
 local SHELL = os.getenv("SHELL") or "/bin/sh"
 
 --- The argv that runs <command> in the user's login shell.

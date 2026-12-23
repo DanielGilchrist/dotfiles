@@ -75,7 +75,6 @@ install_package fd
 install_package ripgrep rg
 install_package fzf
 install_package lazygit
-install_package zellij
 install_package jq
 install_package spotatui-bin spotatui
 install_package imagemagick magick

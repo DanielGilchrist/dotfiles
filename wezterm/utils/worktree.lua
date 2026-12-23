@@ -7,8 +7,8 @@ local path_utils = require("utils.path")
 ---@field path   string
 
 --- Worktrees live at ~/worktrees/<repo>/<branch>. The directory on disk is
---- the source of truth (zellij sessions can die independently), so listing
---- scans the filesystem rather than asking zellij.
+--- the source of truth (sessions can die independently), so listing
+--- scans the filesystem rather than asking `agent`.
 ---@class WorktreeUtils
 ---@field DIR       string
 ---@field REPOS_DIR string
