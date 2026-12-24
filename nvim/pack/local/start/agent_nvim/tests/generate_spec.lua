@@ -278,6 +278,27 @@ for order, reply in pairs({
   end)
 end
 
+t.test("code above the cursor's line stays above a block that replaces it and lines below", function ()
+  local a = h.open("a.lua", BODY)
+  h.cursor(2, 2)
+  h.run("generate", "x", "@@ replace lines 2-3 # a\n  return a\nend\n@@ cursor # b\n  local b = 2\n")
+  t.eq(h.lines(a), { BODY[1], "  local b = 2", "  return a", "end" })
+  hunks.decline_all()
+  t.eq(h.lines(a), BODY)
+end)
+
+for order, reply in pairs({
+  ["before"] = "@@ cursor # b\n  local b = 2\n@@ after line 2 # c\n  return b\n",
+  ["after"] = "@@ after line 2 # c\n  return b\n@@ cursor # b\n  local b = 2\n"
+}) do
+  t.test("code above a line the reply deletes goes above what follows that line when written " .. order .. " it", function ()
+    local a = h.open("a.lua", BODY)
+    h.cursor(2, 2)
+    h.run("generate", "x", "@@ replace lines 2-2 # a\n" .. reply)
+    t.eq(h.lines(a), { BODY[1], "  local b = 2", "  return b", BODY[3] })
+  end)
+end
+
 t.test("code above the cursor's line goes below a block that replaces the lines around it", function ()
   local a = h.open("a.lua", BODY)
   h.cursor(2, 2)

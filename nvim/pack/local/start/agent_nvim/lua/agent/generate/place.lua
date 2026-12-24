@@ -26,7 +26,13 @@ local M = {}
 ---@field follow   agent.gen.Follow where the lines Claude saw are, by 1-based number
 ---@field apart?   agent.gen.Apart for another file, which follows only the lines it has as Claude read them
 ---@field replaced table<integer, agent.gen.Region?> the block that took each line, numbered as Claude saw it
----@field cursor?  integer the line the run's cursor is on, or right above, numbered as Claude saw it
+---@field cursor?  agent.gen.CursorLine nil without a cursor on a line of code or a blank one
+
+--- Kept as Claude was told, since the target becomes a gap once its line is
+--- taken out.
+---@class agent.gen.CursorLine
+---@field line  integer numbered as Claude saw it
+---@field above boolean whether code goes above the line instead of into it
 
 --- What a buffer held when this reply first touched it. `absent`: no file
 --- on disk and an empty buffer, so a block written there creates the file.
@@ -144,7 +150,7 @@ end
 function M.track(job, from, to, at)
   local st = track_as(job, job.buf, same_rows(from, to), found_as(job.buf))
   local kind = job.target.kind
-  if kind == "insert" or kind == "above" then st.cursor = target.rows(at) + 1 end
+  if kind == "insert" or kind == "above" then st.cursor = { line = target.rows(at) + 1, above = kind == "above" } end
 end
 
 --- A write bumps changedtick without an edit, so a moved tick falls back to
@@ -407,22 +413,22 @@ end
 
 --- Code asked for above a line that a block starts by replacing goes above that
 --- block.
----@param job agent.gen.Placing
----@param st  agent.gen.BufState
+---@param st agent.gen.BufState
 ---@return agent.gen.Region? the block
-local function below_cursor(job, st)
-  if job.target.kind ~= "above" then return nil end
-  local taker = st.cursor and st.replaced[st.cursor]
-  if taker and taker.takes.kind == "lines" and taker.takes.first == st.cursor then return taker end
+local function below_cursor(st)
+  local cursor = st.cursor
+  if not (cursor and cursor.above) then return nil end
+  local taker = st.replaced[cursor.line]
+  if taker and taker.takes.kind == "lines" and taker.takes.first == cursor.line then return taker end
 end
 
----@param job  agent.gen.Placing
 ---@param st   agent.gen.BufState
 ---@param dest agent.gen.Dest
 ---@return integer? line the one a block goes after, which the cursor's is once a block took it
-local function after_line(job, st, dest)
+local function after_line(st, dest)
   if dest.kind == "after" or dest.kind == "after_in" then return dest.line end
-  if dest.kind == "here" and st.cursor and st.replaced[st.cursor] and not below_cursor(job, st) then return st.cursor end
+  local cursor = st.cursor
+  if dest.kind == "here" and cursor and st.replaced[cursor.line] and not below_cursor(st) then return cursor.line end
 end
 
 --- Lines one block took have only it to go after, so what went after an
@@ -435,7 +441,7 @@ local function last_after(job, st, line)
   local taker = st.replaced[line]
   local last, at = nil, 0 ---@type agent.gen.Region?, integer
   for _, r in ipairs(job.regions) do
-    local l = r.buf == st.buf and after_line(job, st, r.dest)
+    local l = r.buf == st.buf and after_line(st, r.dest)
     if l and at <= l and l <= line and (l == line or taker and st.replaced[l] == taker) then last, at = r, l end
   end
   return last
@@ -460,7 +466,10 @@ local function row_after(job, st, line)
   if prev then return row_past(job, prev) end
   if line <= 0 then return 0 end
   local taker = st.replaced[line]
-  if taker then return row_past(job, taker.takes.kind == "selection" and last_here(job) or taker) end
+  if taker then
+    local first = taker.takes.kind == "selection" or deletes(taker) and taker == below_cursor(st)
+    return row_past(job, first and last_here(job) or taker)
+  end
   local stop = st.follow:look().stop[line]
   if not stop then return nil, ("line %d isn't in %s"):format(line, vim.fs.basename(util.buf_name(st.buf))) end
   return stop > 0 and past_regions(job, st.buf, stop - 1) + 1 or 0
@@ -609,9 +618,9 @@ local function place_here(job, st)
   local buf = job.buf
   local prev = last_here(job)
   if prev then return { room = after_here(job, prev), landed = HERE, takes = NOTHING } end
-  local replaced = below_cursor(job, st)
+  local replaced = below_cursor(st)
   if replaced then return { room = gap_room(buf, (util.pos(buf, job.ns, replaced.start))), landed = HERE, takes = NOTHING } end
-  local below = after_line(job, st, HERE)
+  local below = after_line(st, HERE)
   if below then
     local row, err = row_after(job, st, below)
     if not row then return nil, err end
@@ -784,7 +793,7 @@ function M.open_block(job, dest, note)
   if not hunk then return nil, nil, err end
   local buf = st.buf
   local row, col = writes_at(placement.room)
-  local line = after_line(job, st, placement.landed)
+  local line = after_line(st, placement.landed)
   if line then push_deleted(job, st, line, row) end
   ---@type agent.gen.Region
   local region = {
@@ -846,7 +855,7 @@ end
 local function keep_out_of_selection(job, region)
   local t, st = job.target, job.bufs[region.buf]
   local sel = open_selection(job, region.buf)
-  if t.kind ~= "replace" or not (sel and st and after_line(job, st, region.dest)) then return end
+  if t.kind ~= "replace" or not (sel and st and after_line(st, region.dest)) then return end
   if util.pos(region.buf, job.ns, region.start) ~= sel.first then return end
   target.start_at(region.buf, job.ns, t, row_past(job, region))
 end
