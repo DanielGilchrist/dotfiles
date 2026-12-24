@@ -14,8 +14,19 @@ local M = {}
 ---@param items T[]
 ---@param opts  vim.ui.select.Opts
 ---@return T?
-function M.select(items, opts)
+local function select(items, opts)
   return (vim.async.await(1, function (done) vim.ui.select(items, opts, done) end))
+end
+
+---@async
+---@param saved agent.review.Saved
+---@return ("resume" | "start fresh")?
+function M.ask_resume(saved)
+  ---@type ("resume" | "start fresh")[]
+  local choices = { "resume", "start fresh" }
+  return select(choices, {
+    prompt = ("Resume review? %d comment(s), %d file(s) marked"):format(#saved.comments, #saved.reviewed)
+  })
 end
 
 --- Whether the user went elsewhere while git answered.
@@ -77,7 +88,7 @@ function M.pick(root, origin)
     })
   end
 
-  local mode = M.select(modes, {
+  local mode = select(modes, {
     prompt = "Review mode:",
     format_item = function (item) return item.text end
   })

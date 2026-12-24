@@ -23,7 +23,7 @@ local notify = require("utils.notify").with_title("agent review")
 ---@field file    string
 ---@field changed agent.review.Changed | agent.review.Renamed | agent.review.Untracked
 
----@class agent.review.Active: agent.review.Places
+---@class agent.review.Session
 ---@field base     agent.review.WorkingTree | agent.review.Branch | agent.review.Commit
 ---@field rev      string What `base` was when git was last asked
 ---@field changed  (agent.review.Changed | agent.review.Renamed | agent.review.Untracked)[]?
@@ -31,6 +31,8 @@ local notify = require("utils.notify").with_title("agent review")
 ---@field reviewed table<string, true?> By path relative to `root`
 ---@field refresh  vim.async.Task<nil>
 ---@field sending  vim.async.Task<agent.Outcome? ...>?
+
+---@class agent.review.Active: agent.review.Places, agent.review.Session
 
 ---@class AgentReview
 local M = {}
@@ -216,9 +218,7 @@ local function finish(review)
   review.refresh:close()
   vim.api.nvim_clear_autocmds({ group = active_group })
   diff.close()
-  for _, c in ipairs(review.comments) do
-    places.forget(review, c)
-  end
+  places.hide(review)
   active = nil
   local left, why = store.clear(review.root)
   if not left then
@@ -242,22 +242,20 @@ local function begin(root, rev, saved)
   for _, path in ipairs(saved.reviewed) do reviewed[path] = true end
   ---@type agent.review.Active
   local review
-  review = {
-    root = root,
+  ---@type agent.review.Session
+  local session = {
     base = saved.base,
     rev = rev,
     message = saved.message,
     reviewed = reviewed,
-    comments = vim.tbl_map(places.placed, saved.comments),
-    texts = {},
-    bufs = {},
     refresh = refresh(root, saved.base, rev, function (now, files) update(review, now, files) end)
   }
+  review = vim.tbl_extend("error", places.new(root, saved.comments), session)
   active = review
   start_tracking(review)
   diff.open(root, rev)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and places.show_comments(review, buf) then diff.attach(buf) end
+    if places.show_comments(review, buf) then diff.attach(buf) end
   end
   save(review)
   return review
@@ -334,9 +332,7 @@ local function start_in(dir, origin)
   local found = store.read(root)
   if found.kind == "saved" then
     local saved = found.saved
-    local choice = bases.select({ "resume", "start fresh" }, {
-      prompt = ("Resume review? %d comment(s), %d file(s) marked"):format(#saved.comments, #saved.reviewed)
-    })
+    local choice = bases.ask_resume(saved)
     if choice == "start fresh" then
       start_fresh(root, origin)
     elseif choice == "resume" then
@@ -568,9 +564,7 @@ function M.add_comment(opts)
       split = true,
       on_close = function ()
         clear_highlight(buf)
-        vim.schedule(function ()
-          if not vim.list_contains(review.comments, draft.placed) then places.forget(review, draft.placed) end
-        end)
+        vim.schedule(function () places.discard(review, draft) end)
       end
     })
 end
@@ -599,14 +593,13 @@ end
 ---@param review agent.review.Active
 ---@return agent.review.Placed? comment
 ---@return agent.review.Place? place
----@return integer? index
 local function comment_at_cursor(review)
   local buf = vim.api.nvim_get_current_buf()
   local line = vim.fn.line(".")
   local shown = places.show_comments(review, buf) or {}
-  for i, c in ipairs(review.comments) do
+  for _, c in ipairs(review.comments) do
     local place = shown[c.id]
-    if place and line >= place.lnum and line <= place.last then return c, place, i end
+    if place and line >= place.lnum and line <= place.last then return c, place end
   end
   notify.info("no comment under cursor")
   return nil
@@ -615,10 +608,9 @@ end
 function M.remove_at_cursor()
   local review = editable(require_review())
   if not review then return end
-  local c, _, i = comment_at_cursor(review)
-  if not (c and i) then return end
-  places.forget(review, c)
-  table.remove(review.comments, i)
+  local c = comment_at_cursor(review)
+  if not c then return end
+  places.remove(review, c)
   save(review)
   notify.info(("comment removed (%d pending)"):format(#review.comments))
 end
@@ -634,7 +626,7 @@ function M.edit_comment()
     text = vim.trim(text)
     if is.empty(text) or not (is_current(review) and editable(review)) then return end
     c.saved.text = text
-    if vim.api.nvim_buf_is_loaded(buf) then places.show_comments(review, buf) end
+    places.show_comments(review, buf)
     save(review)
     notify.info("comment updated")
   end,

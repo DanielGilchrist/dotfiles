@@ -99,7 +99,7 @@ end
 --- Takes the marks of a comment out of the buffer it is in.
 ---@param review agent.review.Places
 ---@param c      agent.review.Placed
-function M.forget(review, c)
+local function forget(review, c)
   local buf = review.bufs[c.saved.path]
   if buf and vim.api.nvim_buf_is_valid(buf) then
     vim.api.nvim_buf_del_extmark(buf, ns, c.id)
@@ -109,10 +109,30 @@ end
 
 ---@param saved agent.review.Comment
 ---@return agent.review.Placed
-function M.placed(saved)
+local function placed(saved)
   local id = next_comment_id
   next_comment_id = id + 1
   return { id = id, saved = saved }
+end
+
+---@param root  string
+---@param saved agent.review.Comment[]
+---@return agent.review.Places
+function M.new(root, saved)
+  return { root = root, comments = vim.tbl_map(placed, saved), texts = {}, bufs = {} }
+end
+
+--- Takes the marks of all comments out of the buffers they are in.
+---@param review agent.review.Places
+function M.hide(review)
+  for _, c in ipairs(review.comments) do forget(review, c) end
+end
+
+---@param review agent.review.Places
+---@param c      agent.review.Placed
+function M.remove(review, c)
+  forget(review, c)
+  review.comments = vim.tbl_filter(function (other) return other ~= c end, review.comments)
 end
 
 ---@param c     agent.review.Placed
@@ -266,8 +286,9 @@ end
 --- Shows the comments on the file in `buf`.
 ---@param review agent.review.Places
 ---@param buf    integer
----@return table<integer, agent.review.Place>? places by the id of the comment, nil when it has none
+---@return table<integer, agent.review.Place>? places by the id of the comment, nil when it has none or isn't loaded
 function M.show_comments(review, buf)
+  if not vim.api.nvim_buf_is_loaded(buf) then return end
   local file = buf_utils.file_path(buf)
   for _, c in ipairs(review.comments) do
     local path = c.saved.path
@@ -281,7 +302,7 @@ end
 --- Shows the comments anew in a buffer that has other lines or another name.
 ---@param review agent.review.Places
 ---@param buf    integer
----@return table<integer, agent.review.Place>? places by the id of the comment, nil when it has none
+---@return table<integer, agent.review.Place>? places by the id of the comment, nil when it has none or isn't loaded
 function M.replace_comments(review, buf)
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   vim.api.nvim_buf_clear_namespace(buf, code_ns, 0, -1)
@@ -316,7 +337,7 @@ local function lnum_in_file(review, path, buf, shown, lnum)
 end
 
 --- Starts a comment on a file in `buf`, which follows its lines from then on.
---- It is to be added or forgotten.
+--- It is to be added or discarded.
 ---@param review agent.review.Places
 ---@param path   string
 ---@param buf    integer
@@ -326,7 +347,7 @@ function M.draft(review, path, buf, range)
   review.bufs[path] = buf
   ---@type agent.review.Comment
   local saved = { path = path, ft = vim.bo[buf].filetype, text = "", encoding = vim.bo[buf].fileencoding, anchor = { kind = "file" } }
-  if not range then return { placed = M.placed(saved), place = WHOLE_FILE } end
+  if not range then return { placed = placed(saved), place = WHOLE_FILE } end
 
   local first, last = range[1], range[2]
   local text = text_of(buf)
@@ -337,7 +358,7 @@ function M.draft(review, path, buf, range)
     code = code,
     around = anchors.around(text, first, #code)
   }
-  local c = M.placed(saved)
+  local c = placed(saved)
   ---@type agent.review.Place
   local place = { kind = "found", lnum = first, last = last }
   follow_in(c, buf, place)
@@ -356,6 +377,13 @@ function M.add(review, draft, text)
   review.comments[#review.comments + 1] = c
   local buf = shown_in(review, path)
   if buf then M.show_comments(review, buf) end
+end
+
+--- Drops a comment that wasn't added after all, and does nothing to one that was.
+---@param review agent.review.Places
+---@param draft  agent.review.Draft
+function M.discard(review, draft)
+  if not vim.list_contains(review.comments, draft.placed) then forget(review, draft.placed) end
 end
 
 return M

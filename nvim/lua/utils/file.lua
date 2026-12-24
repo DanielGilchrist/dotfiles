@@ -49,8 +49,9 @@ M.append = function (path, contents)
   return put(path, "a", contents)
 end
 
---- The lines Neovim shows for the contents of a file. They are converted before
---- they are split, as a line break in UTF-16 is two bytes
+--- The lines Neovim shows for the contents of a file, except that those of a dos
+--- file keep their \r. They are converted before they are split, as a line break
+--- in UTF-16 is two bytes
 ---@param bytes     string
 ---@param encoding? string a `fileencoding`, UTF-8 when nil or empty
 ---@return string[]
