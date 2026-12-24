@@ -10,6 +10,7 @@ local TICK_MS = 100
 local CR, Q = vim.keycode("<CR>"), "q"
 local GLYPH = { ok = "✓", stopped = "■", cancelled = "■", failed = "✗" }
 local PROBLEM_MS = 8000
+local LINGER = vim.api.nvim_create_namespace("agent_generate_linger")
 
 ---@class agent.gen.Step
 ---@field kind  "ok" | "failed"
@@ -48,15 +49,15 @@ local function valid(win)
   return win ~= nil and vim.api.nvim_win_is_valid(win)
 end
 
----@type { win: integer, key_ns: integer }?
+---@type integer? the float left open after its run
 local lingering
 
 local function dismiss_lingering()
-  local l = lingering
-  if not l then return end
+  local win = lingering
+  if not win then return end
   lingering = nil
-  vim.on_key(nil, l.key_ns)
-  vim.schedule(function () if valid(l.win) then vim.api.nvim_win_close(l.win, true) end end)
+  vim.on_key(nil, LINGER)
+  vim.schedule(function () if valid(win) then vim.api.nvim_win_close(win, true) end end)
 end
 
 ---@param buf integer
@@ -201,8 +202,7 @@ local function linger(view, win, result)
     title = (" %s %s · <CR> jump · q close "):format(GLYPH[result.kind], title(buf, row)),
     title_pos = "left"
   })
-  local key_ns = vim.api.nvim_create_namespace("agent_generate_linger_" .. view.ns)
-  lingering = { win = win, key_ns = key_ns }
+  lingering = win
   vim.on_key(function (key, typed)
     if typed == "" then return end
     dismiss_lingering()
@@ -214,7 +214,7 @@ local function linger(view, win, result)
       return ""
     end
     if unmapped_normal and typed == Q then return "" end
-  end, key_ns)
+  end, LINGER)
 end
 
 ---@param opts { ns: integer, origin_win: integer, origin_buf: integer, spot: (fun(): agent.gen.Spot?), subject?: string }

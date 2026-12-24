@@ -10,7 +10,7 @@ local HINT = "<leader>ay accept all · <leader>ax decline all · <leader>aY/aX t
 ---@param buf integer
 ---@return string[]
 local function notes_of(buf)
-  return vim.tbl_map(function (p) return table.concat(p.hunk.notes, " · ") end, hunks.pending(buf))
+  return vim.tbl_map(function (p) return table.concat(p.notes, " · ") end, hunks.pending(buf))
 end
 
 ---@param buf integer
@@ -83,7 +83,7 @@ t.test("a deletion next to a lines hunk", function ()
   h.run("generate", "tidy", "@@ replace lines 2-2 # drop the unused local\n@@ replace lines 4-4 # rename d\nlocal e = 4\n")
   t.eq(h.lines(a), { "local a = 1", "local c = 3", "local e = 4", "return a" })
   local pending = hunks.pending(a)
-  t.eq(vim.tbl_map(function (p) return p.hunk.kind end, pending), { "deletion", "lines" })
+  t.eq(vim.tbl_map(function (p) return p.kind end, pending), { "deletion", "lines" })
   t.ok(vim.tbl_contains(h.virt_lines(a), "local x = 1 drop the unused local"), "deletion note missing from its virt line")
   h.cursor(3)
   hunks.decline(a)
@@ -695,7 +695,7 @@ t.test("a signal that ends Neovim stops claude", function ()
   vim.fn.writefile({ "#!/bin/sh", 'echo $$ > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"', "exec sleep 60" }, dir .. "/claude")
   vim.uv.fs_chmod(dir .. "/claude", 493)
   vim.fn.writefile({
-    ("vim.opt.runtimepath:prepend(%q)"):format(vim.o.runtimepath:match("^[^,]+")),
+    ("vim.o.runtimepath = %q"):format(vim.o.runtimepath),
     ("package.path = %q"):format(package.path),
     'vim.schedule(function () require("agent.generate").generate() end)',
     'vim.fn.timer_start(500, function () if vim.uv.os_getppid() == 1 then vim.cmd("qall!") end end, { ["repeat"] = -1 })'

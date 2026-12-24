@@ -157,10 +157,8 @@ end
 local function quickfix_items(job, pending)
   local items = {}
   for _, r in ipairs(job.regions) do
-    local row = util.pos_opt(r.buf, job.ns, r.start)
+    local row = util.text_pos_opt(r.buf, job.ns, r.start)
     if row then
-      -- Lines deleted from the end of the buffer leave the mark past it.
-      row = math.min(row, vim.api.nvim_buf_line_count(r.buf) - 1)
       local text = "claude: " .. stream.describe(r.dest, here_label(job))
       if r.note then text = text .. " · " .. util.notes({ r.note }) end
       if hunks.covers(pending[r.buf] or {}, row) then text = text .. " · pending" end
@@ -359,7 +357,15 @@ local function open_block(job, running, dest, note)
   ---@type agent.gen.OpenBlock
   local block = {
     landed = region.dest,
-    write = function (text) running.view:track(region.buf, place.insert(job, region, hunk, text)) end,
+    write = function (text)
+      local row = place.insert(job, region, hunk, text)
+      if row then
+        running.view:track(region.buf, row)
+      else
+        running.view:push("failed", landed_label(job, dest, region.dest) .. ": where it was being written is gone, so the rest was left out")
+      end
+      return row ~= nil
+    end,
     close = function ()
       running.now = THINKING
       local ok, close_err = pcall(place.close, job, region, hunk)
@@ -561,10 +567,10 @@ local function start_view(job)
       if running.kind ~= "running" then return nil end
       local now = running.now
       if now.kind == "writing" then
-        local row = util.pos_opt(now.region.buf, job.ns, now.region.stop)
+        local row = util.text_pos_opt(now.region.buf, job.ns, now.region.stop)
         return row and { buf = now.region.buf, row = row, label = "writing" }
       end
-      local row = util.pos_opt(job.buf, job.ns, target.first_id(job.target))
+      local row = util.text_pos_opt(job.buf, job.ns, target.first_id(job.target))
       return row and { buf = job.buf, row = row, label = now.label }
     end
   })
@@ -756,7 +762,7 @@ local function hunk_target(buf)
   if target.in_visual() then return nil end
   local p = hunks.under_cursor(buf)
   if not p then return nil end
-  if p.hunk.kind == "deletion" then return { kind = "gap", before = p.first } end
+  if p.kind == "deletion" then return { kind = "gap", before = p.first } end
   return { kind = "lines", first = p.first, last = p.stop - 1 }
 end
 

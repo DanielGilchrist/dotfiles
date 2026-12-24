@@ -89,11 +89,12 @@ end
 ---@return agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 function M.anchor(buf, ns, t)
   if t.kind == "insert" then
-    local row, col = util.pos(buf, ns, t.at)
+    local row, col = util.text_pos(buf, ns, t.at)
     return { kind = "insert", row = row, col = col }
   end
   if t.kind == "gap" then
-    return { kind = "gap", before = util.gap_before(t.edge, (util.pos(buf, ns, t.at))), edge = t.edge }
+    local pos = t.edge == "below" and util.text_pos or util.pos
+    return { kind = "gap", before = util.gap_before(t.edge, (pos(buf, ns, t.at))), edge = t.edge }
   end
   return lines_anchor(buf, ns, t.range)
 end
@@ -158,7 +159,7 @@ end
 ---@return agent.gen.Target
 local function cursor(buf, ns)
   local cur = vim.api.nvim_win_get_cursor(0)
-  return { kind = "insert", at = vim.api.nvim_buf_set_extmark(buf, ns, cur[1] - 1, cur[2], { right_gravity = false }) }
+  return { kind = "insert", at = vim.api.nvim_buf_set_extmark(buf, ns, cur[1] - 1, cur[2], { right_gravity = cur[2] == 0 }) }
 end
 
 --- The cursor row through the end of the diagnostics that start on it, so a

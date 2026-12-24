@@ -8,7 +8,7 @@ local A = { "local a = 1", "local x = 1", "local c = 3", "local d = 4", "return 
 ---@param buf integer
 ---@return string[]
 local function kinds(buf)
-  return vim.tbl_map(function (p) return p.hunk.kind end, hunks.pending(buf))
+  return vim.tbl_map(function (p) return p.kind end, hunks.pending(buf))
 end
 
 ---@return string[] the log of the current buffer's last run

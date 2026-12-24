@@ -230,7 +230,7 @@ end
 --- Where a block landed. The parser holds it for as long as it is open.
 ---@class agent.gen.OpenBlock
 ---@field landed agent.gen.Dest
----@field write  fun(text: string)
+---@field write  fun(text: string): boolean false when its place is gone: the block ends there
 ---@field close  fun()
 
 ---@class agent.gen.Parser
@@ -290,12 +290,23 @@ function M.parser(opts)
   ---@type agent.gen.ProseMode | agent.gen.BlockMode | agent.gen.BetweenMode | agent.gen.SkipMode
   local mode = { kind = "prose", text = "" }
 
+  local function abandon()
+    local last = mode
+    mode = REJECTED
+    if last.kind == "block" then last.block.close() end
+  end
+
+  ---@param delta? string nil at the block's end
+  local function write(delta)
+    if mode.kind ~= "block" then return end
+    local out = mode.filter(delta)
+    if out ~= "" and not mode.block.write(out) then abandon() end
+  end
+
   local function close_block()
     if mode.kind ~= "block" then return end
-    local block, out = mode.block, mode.filter(nil)
-    if out ~= "" then block.write(out) end
-    mode = REJECTED
-    block.close()
+    write(nil)
+    abandon()
   end
 
   ---@param dest  agent.gen.Dest
@@ -327,8 +338,7 @@ function M.parser(opts)
   ---@param text string up to a line's end at most
   local function emit(text)
     if mode.kind == "block" then
-      local out = mode.filter(text)
-      if out ~= "" then mode.block.write(out) end
+      write(text)
     elseif mode.kind ~= "rejected" then
       mode.text = mode.text .. text
     end
@@ -411,11 +421,7 @@ function M.parser(opts)
       end
       close_block()
     end,
-    abandon = function ()
-      local last = mode
-      mode = REJECTED
-      if last.kind == "block" then last.block.close() end
-    end
+    abandon = abandon
   }
 end
 

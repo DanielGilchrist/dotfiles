@@ -79,6 +79,7 @@ local function parser()
         write = function (text)
           t.ok(not block.closed, "text written to a closed block")
           block.text = block.text .. text
+          return true
         end,
         close = function ()
           t.ok(not block.closed, "a block closed twice")

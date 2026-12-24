@@ -313,3 +313,151 @@ t.test("discarding a created file shown in windows with nothing to go back to ma
   t.eq(shown[1], shown[2])
   t.eq(vim.fn.bufnr("gone.lua"), -1)
 end)
+
+---@return integer a, integer b, integer c with a hunk each
+local function three_files()
+  h.file("b.lua", B)
+  h.file("c.lua", { "c1", "c2" })
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", TWO_FILES .. "@@ replace lines 1-1 of c.lua # shout\nC1\n")
+  return a, vim.fn.bufnr("b.lua"), vim.fn.bufnr("c.lua")
+end
+
+t.test("decline-all carries on past buffers it can't change and names them together", function ()
+  local a, b, c = three_files()
+  vim.bo[a].modifiable = false
+  vim.bo[b].modifiable = false
+  hunks.decline_all()
+  t.eq({ h.lines(c), on_disk(c), vim.bo[c].modified }, { { "c1", "c2" }, { "c1", "c2" }, false })
+  t.eq({ #hunks.pending(a), #hunks.pending(b), h.lines(b) }, { 1, 1, B_GREETED })
+  t.eq(h.notified, { {
+    level = "error",
+    msg = "couldn't decline a.lua: Buffer is not 'modifiable'\ncouldn't decline b.lua: Buffer is not 'modifiable'"
+  } })
+end)
+
+t.test("decline-all says how many hunks are still being written in a buffer it can't change", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nlocal y = 1\n@@ replace lines 4-4 # two\nlocal e = 4\n", 15)
+  vim.bo[a].modifiable = false
+  hunks.decline_all()
+  vim.bo[a].modifiable = true
+  t.eq(messages(), { "1 hunk still being written", "couldn't decline a.lua: Buffer is not 'modifiable'" })
+end)
+
+t.test("accept-all carries on past buffers it can't save and names them together", function ()
+  local a, b, c = three_files()
+  local paths = { vim.api.nvim_buf_get_name(a), vim.api.nvim_buf_get_name(b) }
+  for _, path in ipairs(paths) do vim.fn.setfperm(path, "r--r--r--") end
+  hunks.accept_all()
+  for _, path in ipairs(paths) do vim.fn.setfperm(path, "rw-r--r--") end
+  t.eq({ on_disk(c), #hunks.all(), #h.notified }, { { "C1", "c2" }, 0, 1 })
+  local msg = h.message(1)
+  t.ok(msg:match("^couldn't save a%.lua: E505: [^\n]*\ncouldn't save b%.lua: E505: [^\n]*$") ~= nil, msg)
+end)
+
+t.test("declining a hunk in a buffer that can't change says why in one line and keeps it", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nlocal y = 1\n")
+  vim.bo[a].modifiable = false
+  h.cursor(2)
+  hunks.decline(a)
+  t.eq({ messages(), #hunks.pending(a) }, { { "couldn't decline a.lua: Buffer is not 'modifiable'" }, 1 })
+end)
+
+t.test("decline-all still discards the other files when a window won't let go of one", function ()
+  h.open("a.lua", A)
+  h.run("generate", "new", "@@ new file kept.lua # new\nlocal c = 1\n@@ new file gone.lua # new\nlocal d = 1\n")
+  vim.cmd("vsplit kept.lua")
+  vim.wo.winfixbuf = true
+  vim.cmd("wincmd p")
+  hunks.decline_all()
+  t.eq(vim.fn.bufnr("gone.lua"), -1)
+  t.eq(#h.notified, 1)
+  t.ok(h.message(1):match("^couldn't decline kept%.lua: E1513: [^\n]*$") ~= nil, h.message(1))
+end)
+
+t.test("reloading a buffer says once how many pending hunks went with it, and closing one says nothing", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", TWO_HUNKS)
+  vim.cmd("edit!")
+  h.flush()
+  t.eq(messages(), { "a.lua was reloaded, which dropped its 2 pending hunks" })
+  vim.cmd("edit!")
+  h.flush()
+  t.eq(#h.notified, 1)
+  h.run("generate", "x", TWO_HUNKS)
+  h.open("b.lua", B)
+  vim.cmd("bunload! " .. a)
+  h.flush()
+  t.eq(#h.notified, 1)
+end)
+
+---@param buf   integer
+---@param count integer undo states to make
+local function edit_often(buf, count)
+  for i = 1, count do
+    vim.cmd("let &l:undolevels = &l:undolevels")
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "local a = " .. i })
+  end
+  h.flush()
+  collectgarbage()
+end
+
+t.test("a hunk no undo can bring back is let go", function ()
+  local a = h.open("a.lua", A)
+  vim.bo[a].undolevels = 5
+  h.run("generate", "x", TWO_HUNKS)
+  local one = setmetatable({ h.must(hunks.pending(a)[1], "no pending hunk").hunk }, { __mode = "v" })
+  vim.cmd("let &l:undolevels = &l:undolevels")
+  h.cursor(2)
+  hunks.decline(a)
+  edit_often(a, 3)
+  t.ok(one[1], "gone while an undo still brings it back")
+  edit_often(a, 250)
+  t.eq({ one[1], #hunks.pending(a) }, { nil, 1 })
+end)
+
+t.test("a buffer is let go once no undo can bring a hunk back", function ()
+  local a = h.open("a.lua", A)
+  vim.bo[a].undolevels = 5
+  h.run("generate", "x", TWO_HUNKS)
+  vim.cmd("let &l:undolevels = &l:undolevels")
+  h.cursor(2)
+  hunks.decline(a)
+  hunks.accept_all()
+  ---@return boolean
+  local function watched()
+    return (pcall(vim.api.nvim_get_autocmds, { group = "agent_generate_hunks_" .. a }))
+  end
+  edit_often(a, 3)
+  t.ok(watched(), "let go while an undo still brings a hunk back")
+  edit_often(a, 250)
+  t.ok(not watched(), "still watched")
+  local undotree, asked = vim.fn.undotree, false
+  ---@param buf? string | integer
+  ---@return vim.fn.undotree.ret
+  vim.fn.undotree = function (buf)
+    asked = true
+    return undotree(buf)
+  end
+  vim.cmd("silent undo")
+  vim.fn.undotree = undotree
+  t.ok(not asked, "its edits are still followed")
+end)
+
+t.test("undo states share the hunks an edit only moved", function ()
+  local lines, reply = {}, {}
+  for i = 1, 400 do lines[i] = "local v = " .. i end
+  for i = 1, 400, 2 do table.insert(reply, ("@@ replace lines %d-%d\nlocal w = %d\n"):format(i, i, i)) end
+  local a = h.open("a.lua", lines)
+  h.run("generate", "x", table.concat(reply))
+  edit_often(a, 1)
+  local before = collectgarbage("count")
+  for i = 1, 300 do
+    vim.cmd("let &l:undolevels = &l:undolevels")
+    vim.api.nvim_buf_set_lines(a, 0, 0, false, { "-- " .. i })
+  end
+  collectgarbage()
+  t.ok(collectgarbage("count") - before < 3000, "each state has its own")
+end)

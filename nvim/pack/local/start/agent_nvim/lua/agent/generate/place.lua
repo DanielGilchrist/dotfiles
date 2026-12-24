@@ -11,7 +11,7 @@ local M = {}
 ---@field before   agent.gen.Before
 ---@field tick?    integer changedtick after our last edit: an edit made when it still matches joins our undo step
 ---@field seq?     integer undo sequence after our last edit, for when a write moved the tick
----@field lines    table<integer, integer> 1-based line number as Claude saw it -> extmark id
+---@field lines    table<integer, integer> 1-based line number as Claude saw it -> extmark id over it, invalid once all of it is deleted
 ---@field replaced table<integer, agent.gen.Taker?> line numbers as Claude saw them that a block took: their marks now sit on the lines after them
 
 --- What a buffer held when this reply first touched it. `absent`: no file
@@ -104,7 +104,7 @@ local function track_as(job, buf, from, to, before)
   ---@type agent.gen.BufState
   local st = { buf = buf, before = before, lines = {}, replaced = {} }
   for row = from, to do
-    st.lines[row + 1] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, {})
+    st.lines[row + 1] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, { end_row = row + 1, end_col = 0, invalidate = true, strict = false })
   end
   job.bufs[buf] = st
   return st
@@ -342,7 +342,7 @@ end
 ---@return integer row a line after the region goes at
 local function row_past(job, region)
   if deletes(region) then return (util.pos(region.buf, job.ns, region.start)) end
-  return past_regions(job, region.buf, (util.pos(region.buf, job.ns, region.stop))) + 1
+  return past_regions(job, region.buf, (util.text_pos(region.buf, job.ns, region.stop))) + 1
 end
 
 ---@param job   agent.gen.Job
@@ -351,6 +351,17 @@ end
 local function holder(job, taker)
   if taker.kind == "lines" then return taker.region end
   return last_here(job) or taker.region
+end
+
+---@param job  agent.gen.Job
+---@param st   agent.gen.BufState
+---@param line integer as Claude saw it
+---@return integer? row nil when it isn't there, was deleted since, or is past the end after an undo past a reload
+local function row_of(job, st, line)
+  local id = st.lines[line]
+  if not id then return nil end
+  local row, _, details = unpack(vim.api.nvim_buf_get_extmark_by_id(st.buf, job.ns, id, { details = true }))
+  if details and not details.invalid and row < vim.api.nvim_buf_line_count(st.buf) then return row end
 end
 
 ---@param job  agent.gen.Job
@@ -364,9 +375,9 @@ local function row_after(job, st, line)
   if line <= 0 then return 0 end
   local taker = st.replaced[line]
   if taker then return row_past(job, holder(job, taker)) end
-  local id = st.lines[line]
-  if not id then return nil, ("line %d isn't in %s"):format(line, vim.fs.basename(util.buf_name(st.buf))) end
-  return past_regions(job, st.buf, (util.pos(st.buf, job.ns, id))) + 1
+  local row = row_of(job, st, line)
+  if not row then return nil, ("line %d isn't in %s"):format(line, vim.fs.basename(util.buf_name(st.buf))) end
+  return past_regions(job, st.buf, row) + 1
 end
 
 --- set_text rather than set_lines: it leaves the replaced lines' marks at
@@ -387,9 +398,10 @@ local function replace_room(buf, first, last)
 end
 
 ---@param buf integer
----@param row integer new lines go before it
+---@param row integer new lines go before it, at the end when it is past that
 ---@return agent.gen.Room
 local function gap_room(buf, row)
+  row = math.min(row, vim.api.nvim_buf_line_count(buf))
   return {
     kind = "lines",
     first = row,
@@ -404,14 +416,7 @@ end
 ---@param col integer
 ---@return agent.gen.Room
 local function cursor_room(buf, row, col)
-  if util.line(buf, row):match("^%s+$") then
-    return {
-      kind = "lines",
-      first = row,
-      count = 1,
-      apply = function () vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { "" }) end
-    }
-  end
+  if util.line(buf, row):match("^%s+$") then return replace_room(buf, row, row) end
   return { kind = "inline", row = row, col = col }
 end
 
@@ -469,16 +474,16 @@ local function taken_at(taker)
   return taker.kind == "selection" and "selection" or "elsewhere"
 end
 
+---@param job   agent.gen.Job
 ---@param st    agent.gen.BufState
----@param ns    integer
 ---@param first integer
 ---@param last  integer inclusive
----@return integer[] line numbers as Claude saw them, not yet taken, whose marks sit in rows `first`..`last`
-local function untaken_in(st, ns, first, last)
+---@return integer[] line numbers as Claude saw them, not yet taken, that are in rows `first`..`last`
+local function untaken_in(job, st, first, last)
   local out = {}
-  for line, id in pairs(st.lines) do
-    local row = util.pos(st.buf, ns, id)
-    if not st.replaced[line] and row >= first and row <= last then table.insert(out, line) end
+  for line in pairs(st.lines) do
+    local row = row_of(job, st, line)
+    if row and not st.replaced[line] and row >= first and row <= last then table.insert(out, line) end
   end
   return out
 end
@@ -512,7 +517,7 @@ local function replace_selection(job, st, first, last, label)
   return {
     room = replace_room(st.buf, first, last),
     landed = HERE,
-    takes = { kind = "selection", lines = untaken_in(st, job.ns, first, last) }
+    takes = { kind = "selection", lines = untaken_in(job, st, first, last) }
   }
 end
 
@@ -524,7 +529,7 @@ local function after_here(job, prev)
   local buf = job.buf
   if prev.outcome == "deleted" and util.is_empty(buf) then return { kind = "inline", row = 0, col = 0 } end
   if prev.outcome == "deleted" then return gap_room(buf, (util.pos(buf, job.ns, prev.start))) end
-  local r, c = util.pos(buf, job.ns, prev.stop)
+  local r, c = util.text_pos(buf, job.ns, prev.stop)
   return { kind = "split", row = r, col = c, after = prev.stop }
 end
 
@@ -552,11 +557,10 @@ end
 local function replace_lines(job, st, landed, from, to)
   local lines = ("lines %d-%d"):format(from, to)
   if from > to then return nil, lines .. " are backwards" end
-  local a, b = st.lines[from], st.lines[to]
-  if not (a and b) then return nil, ("%s aren't all in %s"):format(lines, vim.fs.basename(util.buf_name(st.buf))) end
   local taker = taken_by(st, from, to)
   if taker then return nil, ("%s %s"):format(lines, conflict(job, taken_at(taker))) end
-  local first, last = util.pos(st.buf, job.ns, a), util.pos(st.buf, job.ns, b)
+  local first, last = row_of(job, st, from), row_of(job, st, to)
+  if not (first and last) then return nil, ("%s aren't all in %s"):format(lines, vim.fs.basename(util.buf_name(st.buf))) end
   if last < first then return nil, ("%s %s"):format(lines, conflict(job, "elsewhere")) end
   local sel = open_selection(job, st.buf)
   if sel and first <= sel.last and sel.first <= last then
@@ -600,7 +604,7 @@ end
 ---@param st        agent.gen.BufState
 ---@param placement agent.gen.Placement
 ---@param note?     string
----@return agent.gen.WritingHunk? hunk, string? err
+---@return agent.gen.Hunk? hunk, string? err
 local function open_room(job, st, placement, note)
   local buf, room = st.buf, placement.room
   local made = provenance(st, placement.landed)
@@ -635,11 +639,21 @@ local function claim_lines(st, region)
   end
 end
 
+--- A block that ended before its first word leaves its lines to later ones.
+---@param st     agent.gen.BufState
+---@param region agent.gen.Region
+local function give_back_lines(st, region)
+  region.takes = NOTHING
+  for line, taker in pairs(st.replaced) do
+    if taker.region == region then st.replaced[line] = nil end
+  end
+end
+
 --- `new` lands as `append` on a file that has content.
 ---@param job   agent.gen.Job
 ---@param dest  agent.gen.Dest
 ---@param note? string
----@return agent.gen.Region? region, agent.gen.WritingHunk? hunk, string? err
+---@return agent.gen.Region? region, agent.gen.Hunk? hunk, string? err
 function M.open_block(job, dest, note)
   local st, landed, err = resolve_dest(job, dest)
   if not (st and landed) then return nil, nil, err end
@@ -667,13 +681,17 @@ end
 
 ---@param job    agent.gen.Job
 ---@param region agent.gen.Region
----@param hunk   agent.gen.WritingHunk
+---@param hunk   agent.gen.Hunk
 ---@param text   string
----@return integer row where the text now ends
+---@return integer? row where the text now ends, nil when the hunk no longer has the row it goes on
 function M.insert(job, region, hunk, text)
-  region.text = region.text .. text
   local buf = region.buf
-  local r, c = util.pos(buf, job.ns, region.stop)
+  local r, c = util.mark(buf, job.ns, region.stop)
+  if not (r and c and hunks.has_row(hunk, r)) then
+    if region.text == "" then give_back_lines(job.bufs[buf], region) end
+    return nil
+  end
+  region.text = region.text .. text
   edit(job.bufs[buf], function ()
     vim.api.nvim_buf_set_text(buf, r, c, r, c, vim.split(text, "\n", { plain = true }))
   end)
@@ -685,7 +703,7 @@ end
 --- row left for it goes too.
 ---@param job    agent.gen.Job
 ---@param region agent.gen.Region
----@param hunk   agent.gen.WritingHunk
+---@param hunk   agent.gen.Hunk
 function M.close(job, region, hunk)
   ---@type agent.gen.Block
   local block = vim.tbl_extend("error", region, {
@@ -699,6 +717,7 @@ function M.close(job, region, hunk)
   end
   hunks.settle_removed(hunk, function ()
     local row = util.pos(block.buf, job.ns, block.start)
+    if not hunks.has_row(hunk, row) or util.line(block.buf, row) ~= "" then return end
     edit(job.bufs[block.buf], function () vim.api.nvim_buf_set_lines(block.buf, row, row + 1, false, {}) end)
   end)
 end

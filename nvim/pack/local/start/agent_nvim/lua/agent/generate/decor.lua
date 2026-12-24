@@ -4,8 +4,7 @@ local words = require("agent.generate.words")
 require("agent.generate.highlights")
 
 --- How hunks look: their marks, the lines they removed, their notes and
---- key hint, and the words they changed. The hunk marks are also where
---- hunks are, which `agent.generate.hunks` reads.
+--- key hint, and the words they changed.
 ---@class AgentGenerateDecor
 local M = {}
 
@@ -130,17 +129,22 @@ local function mark_words(buf, first, ranges)
   return ids
 end
 
----@param buf   integer
----@param first integer
----@param stop  integer
+--- The marks one hunk is drawn with.
+---@class agent.gen.Drawn
+---@field of     agent.gen.Placed what they show
+---@field mark   integer extmark id in HUNKS, over its rows or at its gap
+---@field label? integer extmark id in DECOR: the notes and key hint at the end of its first row
+---@field words  integer[] extmark ids in DECOR over the words it changed
+
+---@param s     agent.gen.Placed
 ---@param virt  agent.gen.Chunk[][]
 ---@param start "stays" | "pushed" whether text inserted at its start row goes inside it or above it
----@param id?   integer the mark to move; nil makes a new one
+---@param id?   integer the mark to move, nil makes a new one
 ---@return integer id
-local function mark_lines(buf, first, stop, virt, start, id)
-  return vim.api.nvim_buf_set_extmark(buf, M.HUNKS, first, 0, {
+local function mark_lines(s, virt, start, id)
+  return vim.api.nvim_buf_set_extmark(s.hunk.buf, M.HUNKS, s.first, 0, {
     id = id,
-    end_row = stop,
+    end_row = s.stop,
     end_col = 0,
     right_gravity = start == "pushed",
     end_right_gravity = false,
@@ -153,48 +157,16 @@ local function mark_lines(buf, first, stop, virt, start, id)
   })
 end
 
---- Rows `first`..`stop` being written, over the lines in `original`.
----@param buf      integer
----@param first    integer
----@param stop     integer
----@param original string[]
+---@param s      agent.gen.Placed
+---@param hinted boolean
+---@param id?    integer
 ---@return integer id
-function M.writing(buf, first, stop, original)
-  return mark_lines(buf, first, stop, replaced(buf, original), "stays")
-end
-
----@class agent.gen.LinesDecor
----@field label      integer extmark id in DECOR: the notes and key hint at the end of its first row
----@field word_marks integer[] extmark ids in DECOR over the words it changed
-
---- Changed words are worked out here, once the hunk's text is final.
----@param buf      integer
----@param id       integer the hunk mark it takes over
----@param first    integer
----@param stop     integer
----@param original string[]
----@param notes    string[]
----@return agent.gen.LinesDecor
-function M.lines(buf, id, first, stop, original, notes)
-  local current = stop > first and vim.api.nvim_buf_get_lines(buf, first, stop, false) or {}
-  local diff = words.diff(original, current)
-  mark_lines(buf, first, stop, replaced(buf, original, diff.old), "pushed", id)
-  return {
-    label = vim.api.nvim_buf_set_extmark(buf, M.DECOR, first, 0, { virt_text = label(notes, false), virt_text_pos = "eol" }),
-    word_marks = mark_words(buf, first, diff.new)
-  }
-end
-
----@param buf      integer
----@param id       integer
----@param point    agent.gen.GapPoint
----@param original string[]
----@param notes    string[] shown after its first removed line
----@param hinted   boolean
-function M.deletion(buf, id, point, original, notes, hinted)
-  local virt = removed(buf, original)
-  if virt[1] then vim.list_extend(virt[1], label(notes, hinted)) end
-  vim.api.nvim_buf_set_extmark(buf, M.HUNKS, point.row, point.col, {
+local function mark_gap(s, hinted, id)
+  local buf = s.hunk.buf
+  local virt = removed(buf, s.original)
+  if virt[1] then vim.list_extend(virt[1], label(s.notes, hinted)) end
+  local point = util.gap_point(buf, s.first)
+  return vim.api.nvim_buf_set_extmark(buf, M.HUNKS, point.row, point.col, {
     id = id,
     right_gravity = util.gap_gravity(point.edge),
     virt_lines = virt,
@@ -204,29 +176,77 @@ function M.deletion(buf, id, point, original, notes, hinted)
   })
 end
 
---- Redraws its notes, with the key hint or without, where it is now.
----@param h      agent.gen.LinesHunk | agent.gen.DeletionHunk
+---@param s      agent.gen.Placed
 ---@param hinted boolean
-function M.draw(h, hinted)
-  if h.kind == "lines" then
-    local row = vim.api.nvim_buf_get_extmark_by_id(h.buf, M.DECOR, h.label, {})[1]
-    vim.api.nvim_buf_set_extmark(h.buf, M.DECOR, row, 0, {
-      id = h.label,
-      virt_text = label(h.notes, hinted),
-      virt_text_pos = "eol"
-    })
-    return
-  end
-  local at = vim.api.nvim_buf_get_extmark_by_id(h.buf, M.HUNKS, h.id, {})
-  M.deletion(h.buf, h.id, { edge = h.edge, row = at[1], col = at[2] }, h.original, h.notes, hinted)
+---@param id?    integer
+---@return integer id
+local function mark_label(s, hinted, id)
+  return vim.api.nvim_buf_set_extmark(s.hunk.buf, M.DECOR, s.first, 0, {
+    id = id,
+    virt_text = label(s.notes, hinted),
+    virt_text_pos = "eol"
+  })
 end
 
----@param h agent.gen.WritingHunk | agent.gen.LinesHunk | agent.gen.DeletionHunk
-function M.clear(h)
-  pcall(vim.api.nvim_buf_del_extmark, h.buf, M.HUNKS, h.id)
-  if h.kind == "lines" then
-    for _, id in ipairs(vim.list_extend({ h.label }, h.word_marks)) do pcall(vim.api.nvim_buf_del_extmark, h.buf, M.DECOR, id) end
+---@param buf   integer
+---@param drawn agent.gen.Drawn
+local function clear_words(buf, drawn)
+  if drawn.label then vim.api.nvim_buf_del_extmark(buf, M.DECOR, drawn.label) end
+  for _, id in ipairs(drawn.words) do vim.api.nvim_buf_del_extmark(buf, M.DECOR, id) end
+end
+
+--- The words it changed are only worked out once Claude has written it.
+---@param s      agent.gen.Placed
+---@param hinted boolean with the key hint
+---@param was?   agent.gen.Drawn the marks to reuse
+---@return agent.gen.Drawn
+function M.draw(s, hinted, was)
+  local buf, id = s.hunk.buf, was and was.mark
+  if was then clear_words(buf, was) end
+  if s.kind == "deletion" then return { of = s, mark = mark_gap(s, hinted, id), words = {} } end
+  if s.kind == "writing" then return { of = s, mark = mark_lines(s, replaced(buf, s.original), "stays", id), words = {} } end
+  local diff = words.diff(s.original, vim.api.nvim_buf_get_lines(buf, s.first, s.stop, false))
+  return {
+    of = s,
+    mark = mark_lines(s, replaced(buf, s.original, diff.old), "pushed", id),
+    label = mark_label(s, hinted),
+    words = mark_words(buf, s.first, diff.new)
+  }
+end
+
+---@param s     agent.gen.Placed
+---@param drawn agent.gen.Drawn
+---@return boolean whether its marks still show it, where it is
+function M.fits(s, drawn)
+  local of = drawn.of
+  if of.kind ~= s.kind or not vim.deep_equal({ of.original, of.notes }, { s.original, s.notes }) then return false end
+  local m = vim.api.nvim_buf_get_extmark_by_id(s.hunk.buf, M.HUNKS, drawn.mark, { details = true })
+  local d = m[3]
+  if not d then return false end
+  if s.kind ~= "deletion" then
+    return m[1] == s.first and m[2] == 0 and d.end_row == s.stop and d.end_col == 0
   end
+  local point = util.gap_point(s.hunk.buf, s.first)
+  return d.end_row == nil and m[1] == point.row and m[2] == point.col and d.virt_lines_above == (point.edge == "above")
+end
+
+--- Adds the key hint to its notes, or takes it away.
+---@param s      agent.gen.Placed
+---@param drawn  agent.gen.Drawn
+---@param hinted boolean
+function M.hint(s, drawn, hinted)
+  if s.kind == "deletion" then
+    mark_gap(s, hinted, drawn.mark)
+  elseif drawn.label then
+    mark_label(s, hinted, drawn.label)
+  end
+end
+
+---@param buf   integer
+---@param drawn agent.gen.Drawn
+function M.clear(buf, drawn)
+  clear_words(buf, drawn)
+  vim.api.nvim_buf_del_extmark(buf, M.HUNKS, drawn.mark)
 end
 
 ---@param buf integer

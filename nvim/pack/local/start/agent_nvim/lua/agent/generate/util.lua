@@ -5,18 +5,40 @@ local M = {}
 ---@param ns  integer
 ---@param id  integer
 ---@return integer? row, integer? col nil when the buffer or the mark is gone
-function M.pos_opt(buf, ns, id)
+function M.mark(buf, ns, id)
   if not vim.api.nvim_buf_is_valid(buf) then return nil, nil end
   local p = vim.api.nvim_buf_get_extmark_by_id(buf, ns, id, {})
   return p[1], p[2]
 end
 
+--- Deleting the last lines leaves their marks on the row past the end, which
+--- lines can go before but has no text.
 ---@param buf integer
 ---@param ns  integer
 ---@param id  integer
----@return integer row, integer col
+---@return integer? row, integer? col a place in the text, nil when the buffer or the mark is gone
+function M.text_pos_opt(buf, ns, id)
+  local row, col = M.mark(buf, ns, id)
+  if not row or row < vim.api.nvim_buf_line_count(buf) then return row, col end
+  return row - 1, #M.line(buf, row - 1)
+end
+
+---@param buf integer
+---@param ns  integer
+---@param id  integer
+---@return integer row, integer col the row may be the one past the end
 function M.pos(buf, ns, id)
-  local row, col = M.pos_opt(buf, ns, id)
+  local row, col = M.mark(buf, ns, id)
+  assert(row and col, "agent: generation anchor lost")
+  return row, col
+end
+
+---@param buf integer
+---@param ns  integer
+---@param id  integer
+---@return integer row, integer col a place in the text
+function M.text_pos(buf, ns, id)
+  local row, col = M.text_pos_opt(buf, ns, id)
   assert(row and col, "agent: generation anchor lost")
   return row, col
 end

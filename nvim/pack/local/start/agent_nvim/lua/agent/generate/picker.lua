@@ -7,22 +7,21 @@ local notify = require("utils.notify").with_title("agent")
 ---@class AgentGeneratePicker
 local M = {}
 
----@param p agent.gen.PendingPlaced
+---@param p agent.gen.Placed
 ---@return string[]
 local function current_lines(p)
-  if p.hunk.kind == "lines" then return vim.api.nvim_buf_get_lines(p.hunk.buf, p.first, p.stop, false) end
+  if p.kind == "lines" then return vim.api.nvim_buf_get_lines(p.hunk.buf, p.first, p.stop, false) end
   return {}
 end
 
----@param p       agent.gen.PendingPlaced
+---@param p       agent.gen.Placed
 ---@param current string[]
 ---@return string
 local function diff(p, current)
-  local h = p.hunk
   local out = {
-    ("@@ -%d,%d +%d,%d @@ %s"):format(p.top + 1, #h.original, p.top + 1, #current, util.buf_name(h.buf))
+    ("@@ -%d,%d +%d,%d @@ %s"):format(p.top + 1, #p.original, p.top + 1, #current, util.buf_name(p.hunk.buf))
   }
-  for _, line in ipairs(h.original) do table.insert(out, "-" .. line) end
+  for _, line in ipairs(p.original) do table.insert(out, "-" .. line) end
   for _, line in ipairs(current) do table.insert(out, "+" .. line) end
   return table.concat(out, "\n")
 end
@@ -33,21 +32,21 @@ end
 ---@field added   integer
 ---@field removed integer
 ---@field pos     snacks.picker.Pos
----@field hunk    agent.gen.PendingHunk
+---@field hunk    agent.gen.Hunk
 
----@param p agent.gen.PendingPlaced
+---@param p agent.gen.Placed
 ---@return agent.gen.HunkItem
 local function item(p)
   local h = p.hunk
   local current = current_lines(p)
   local name = util.buf_name(h.buf)
-  local note = util.notes(h.notes)
+  local note = util.notes(p.notes)
   return {
     text = ("%s:%d %s %s"):format(name, p.top + 1, note, table.concat(current, " ")),
     name = name,
     note = note,
     added = #current,
-    removed = #h.original,
+    removed = #p.original,
     buf = h.buf,
     file = vim.api.nvim_buf_get_name(h.buf),
     pos = { p.top + 1, 0 },
