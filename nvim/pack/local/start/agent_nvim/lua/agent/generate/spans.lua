@@ -1,3 +1,5 @@
+local util = require("agent.generate.util")
+
 --- Arithmetic on the rows hunks hold, which come in lists by position.
 ---@class AgentGenerateSpans
 local M = {}
@@ -185,7 +187,7 @@ local function diff(c, opts)
     })
     return 0
   end
-  vim.text.diff(table.concat(c.old, "\n") .. "\n", table.concat(c.new, "\n") .. "\n", opts)
+  vim.text.diff(util.as_text(c.old), util.as_text(c.new), opts)
   return out
 end
 

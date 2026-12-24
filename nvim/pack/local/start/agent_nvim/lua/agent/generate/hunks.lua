@@ -533,7 +533,8 @@ local function claim(buf, first, stop)
     end
     if overlaps then table.insert(taken, t) end
   end
-  return spans.merge(taken, first, stop, function (a, b) return lines(buf, a, b) end)
+  local none = util.has_no_lines(buf)
+  return spans.merge(taken, first, stop, function (a, b) return none and {} or lines(buf, a, b) end)
 end
 
 --- Runs `apply` over the claimed rows and holds what it leaves there.

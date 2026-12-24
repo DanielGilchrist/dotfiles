@@ -31,13 +31,12 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@field kind "ask"
 
 --- `diagnostics` start on `row`, the cursor row at the keypress. `context`
---- start above it and cover it. `main` is the first of either.
+--- start above it and cover it. One of the two has some.
 ---@class agent.gen.FixRequest
 ---@field kind        "fix"
 ---@field row         integer
 ---@field diagnostics vim.Diagnostic[]
 ---@field context     vim.Diagnostic[]
----@field main        vim.Diagnostic
 
 --- What a follow-up reworks: the cursor or selection, lines, or the point a
 --- pending deletion took its lines from, before row `before`.
@@ -80,19 +79,9 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@field kind   "writing"
 ---@field region agent.gen.Region
 
----@class agent.gen.Waiting
----@field kind "waiting"
-
----@class agent.gen.SentAsk
----@field kind "sent"
----@field ask  string
-
---- Waiting while the hovers come in, before the message goes to Claude.
----@alias agent.gen.Sent agent.gen.Waiting | agent.gen.SentAsk
-
 ---@class agent.gen.Running
 ---@field kind       "running"
----@field sent       agent.gen.Waiting | agent.gen.SentAsk
+---@field ask?       string what the message asked for, nil while the hovers come in before it is sent
 ---@field parser     agent.gen.Parser
 ---@field message    "open" | "whole" the last message, "open" until its stop reason
 ---@field view       agent.gen.View
@@ -102,7 +91,6 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@field typed      boolean whether the user pressed a key since it started
 ---@field pending?   integer extmark highlighting the lines a rewrite replaces, until its first block lands
 ---@field transcript agent.gen.Transcript
----@field key_ns     integer
 
 --- Until the box opens, and for a fix, which has nothing to ask.
 ---@class agent.gen.Starting
@@ -115,18 +103,12 @@ local SPAN_GONE = "the last generation's code is gone (deleted)"
 ---@class agent.gen.Done
 ---@field kind "done"
 
----@class agent.gen.Job
----@field ns       integer
----@field buf      integer
----@field win      integer
----@field cwd      string
----@field target   agent.gen.Target
----@field request  agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
----@field phase    agent.gen.Starting | agent.gen.Asking | agent.gen.Running | agent.gen.Done
----@field proc?    vim.SystemObj
----@field bufs     table<integer, agent.gen.BufState>
----@field regions  agent.gen.Block[]
----@field autocmd? integer
+---@class agent.gen.Job : agent.gen.Placing
+---@field win     integer
+---@field request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
+---@field phase   agent.gen.Starting | agent.gen.Asking | agent.gen.Running | agent.gen.Done
+---@field proc    vim.SystemObj
+---@field autocmd integer
 
 ---@type table<integer, agent.gen.Job?>
 local jobs = {}
@@ -257,14 +239,14 @@ end
 ---@param result  agent.gen.Result
 local function record(job, running, result)
   if not (result.kind == "ok" or result.kind == "stopped") then return end
-  if running.sent.kind ~= "sent" or #job.regions == 0 then return end
-  history.record(job.buf, { ask = running.sent.ask, reply = reply_text(job) }, landed_span(job))
+  if not running.ask or #job.regions == 0 then return end
+  history.record(job.buf, { ask = running.ask, reply = reply_text(job) }, landed_span(job))
 end
 
----@param result agent.gen.Result
+---@param result agent.gen.Finished | agent.gen.Stopped | agent.gen.Cancelled | agent.gen.Failed
 ---@return string
 local function stop_reason(result)
-  if result.err then return result.err end
+  if result.kind == "failed" then return result.err end
   if result.kind == "cancelled" then return "the buffer closed" end
   return "claude exited"
 end
@@ -283,7 +265,7 @@ end
 ---@param job     agent.gen.Job
 ---@param running agent.gen.Running
 local function release_keys(job, running)
-  vim.on_key(nil, running.key_ns)
+  vim.on_key(nil, job.ns)
   if vim.api.nvim_buf_is_loaded(job.buf) then pcall(util.restore_keys, job.buf, running.saved_maps) end
 end
 
@@ -292,20 +274,20 @@ end
 ---@param result  agent.gen.Result
 local function wrap_up(job, running, result)
   running.view:close(result)
-  log.record(job.buf, { transcript = running.transcript, sent = running.sent, steps = running.view.steps, result = result })
+  log.record(job.buf, { transcript = running.transcript, ask = running.ask, steps = running.view.steps, result = result })
   settle(job, running, pending_by_buf(job, result.kind == "cancelled" and job.buf or nil))
   record(job, running, result)
 end
 
 ---@param job    agent.gen.Job
----@param result agent.gen.Result
+---@param result agent.gen.Finished | agent.gen.Stopped | agent.gen.Cancelled | agent.gen.Failed
 local function finish(job, result)
   local prev = job.phase
   if prev.kind == "done" then return end
   job.phase = { kind = "done" }
   if jobs[job.buf] == job then jobs[job.buf] = nil end
-  if job.proc then pcall(job.proc.kill, job.proc, 15) end
-  if job.autocmd then pcall(vim.api.nvim_del_autocmd, job.autocmd) end
+  pcall(job.proc.kill, job.proc, 15)
+  pcall(vim.api.nvim_del_autocmd, job.autocmd)
   if prev.kind == "asking" then
     clear_marks(job)
     abandon_ask(prev.box, result)
@@ -313,7 +295,7 @@ local function finish(job, result)
   end
   if prev.kind ~= "running" then
     clear_marks(job)
-    if result.err then notify.error(result.err) end
+    if result.kind == "failed" then notify.error(result.err) end
     return
   end
   release_keys(job, prev)
@@ -380,12 +362,17 @@ local function open_block(job, running, dest, note)
   return block
 end
 
----@param name string
 ---@param json string
----@return string
-local function tool_label(name, json)
+---@return table
+local function tool_input(json)
   local ok, input = pcall(vim.json.decode, json)
-  if not ok or type(input) ~= "table" then return name:lower() end
+  return ok and type(input) == "table" and input or {}
+end
+
+---@param name  string
+---@param input table
+---@return string
+local function tool_label(name, input)
   local path, pattern = input.file_path, input.pattern
   if name == "Read" and type(path) == "string" then return "read " .. vim.fn.fnamemodify(path, ":~:.") end
   if name == "Grep" and type(pattern) == "string" then return ("grep %q"):format(pattern) end
@@ -424,7 +411,9 @@ local function on_stream_event(job, running, ev)
     if not tool then return end
     running.tools[ev.index] = nil
     running.parser.interrupt()
-    local label = tool_label(tool.name, tool.json)
+    local input = tool_input(tool.json)
+    if tool.name == "Read" and type(input.file_path) == "string" then place.reads(job, input.file_path) end
+    local label = tool_label(tool.name, input)
     running.now = { kind = "looking", label = label }
     log.tool(running.transcript, label)
     running.view:push("ok", label)
@@ -484,21 +473,26 @@ local function on_exit(job, code, msg)
   if not ok then finish(job, { kind = "failed", err = tostring(err) }) end
 end
 
----@param job agent.gen.Job
+---@param request agent.gen.Request
+---@param at      agent.gen.Target
 ---@return agent.gen.Focus
-local function focus(job)
-  if job.request.kind == "fix" then return "fix" end
-  return job.target.kind == "replace" and "rewrite" or "cursor"
+local function focus(request, at)
+  if request.kind == "fix" then return "fix" end
+  return at.kind == "replace" and "rewrite" or "cursor"
 end
 
----@param job agent.gen.Job
-local function spawn(job)
+---@param cwd     string
+---@param command string[]
+---@param printed fun(lines: string[])
+---@param exited  fun(code: integer, msg: string)
+---@return vim.SystemObj? proc nil when claude can't be started, which is reported
+local function spawn(cwd, command, printed, exited)
   local partial = ""
   local stderr = {}
-  local ok, proc = pcall(vim.system, prompt.command(config.generate.model, focus(job)), {
+  local ok, proc = pcall(vim.system, command, {
     stdin = true,
     text = true,
-    cwd = job.cwd,
+    cwd = cwd,
     stdout = function (_, data)
       local lines
       if data then
@@ -508,17 +502,14 @@ local function spawn(job)
         lines = { partial }
         partial = ""
       end
-      vim.schedule(function () on_lines(job, lines) end)
+      vim.schedule(function () printed(lines) end)
     end,
     stderr = function (_, data) if data then table.insert(stderr, data) end end
   }, function (out)
-    vim.schedule(function () on_exit(job, out.code, vim.trim(table.concat(stderr))) end)
+    vim.schedule(function () exited(out.code, vim.trim(table.concat(stderr))) end)
   end)
-  if not ok then
-    finish(job, { kind = "failed", err = "couldn't start claude: " .. tostring(proc) })
-    return
-  end
-  job.proc = proc
+  if ok then return proc end
+  notify.error("couldn't start claude: " .. tostring(proc))
 end
 
 --- Text already streamed stays, but a reply cut off before its first header
@@ -576,11 +567,12 @@ local function start_view(job)
   })
 end
 
+---@param job     agent.gen.Job
 ---@param running agent.gen.Running
-local function watch_keys(running)
+local function watch_keys(job, running)
   vim.on_key(function (_, typed)
     if typed ~= "" and not STOP_TYPED[typed] then running.typed = true end
-  end, running.key_ns)
+  end, job.ns)
 end
 
 ---@param job agent.gen.Job
@@ -590,7 +582,6 @@ local function begin(job)
   local running
   running = {
     kind = "running",
-    sent = { kind = "waiting" },
     message = "whole",
     parser = stream.parser({
       strip_fences = vim.bo[job.buf].filetype ~= "markdown",
@@ -605,11 +596,10 @@ local function begin(job)
     now = THINKING,
     typed = false,
     pending = mark_pending(job),
-    transcript = log.transcript(util.buf_name(job.buf)),
-    key_ns = vim.api.nvim_create_namespace("agent_generate_keys_" .. job.ns)
+    transcript = log.transcript(util.buf_name(job.buf))
   }
   job.phase = running
-  watch_keys(running)
+  watch_keys(job, running)
   return running
 end
 
@@ -628,16 +618,15 @@ end
 local function send(job, running, ask, hovers)
   local anchor = target.anchor(job.buf, job.ns, job.target)
   local window = prompt.window(anchor, vim.api.nvim_buf_line_count(job.buf))
-  place.track(job, job.buf, window.from, window.to)
+  place.track(job, window.from, window.to)
   local task = task_of(ask, anchor)
   local msg = prompt.user_message({
-    cwd = job.cwd, buf = job.buf, anchor = anchor, window = window, focus = focus(job), request = job.request,
+    cwd = job.cwd, buf = job.buf, anchor = anchor, window = window, focus = focus(job.request, job.target), request = job.request,
     task = task, hovers = hovers
   })
-  running.sent = { kind = "sent", ask = task }
-  local proc = assert(job.proc)
-  proc:write(vim.json.encode({ type = "user", message = { role = "user", content = msg } }) .. "\n")
-  proc:write(nil)
+  running.ask = task
+  job.proc:write(vim.json.encode({ type = "user", message = { role = "user", content = msg } }) .. "\n")
+  job.proc:write(nil)
 end
 
 ---@async
@@ -695,28 +684,36 @@ local function start(request)
   end
   job_count = job_count + 1
   local ns = vim.api.nvim_create_namespace("agent_generate_" .. job_count)
+  local at, cwd = target.for_request(buf, ns, request), vim.fn.getcwd()
   ---@type agent.gen.Job
   local job
+  local proc = spawn(cwd, prompt.command(config.generate.model, focus(request, at)),
+    function (lines) on_lines(job, lines) end,
+    function (code, msg) on_exit(job, code, msg) end)
+  if not proc then
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    return
+  end
   job = {
     ns = ns,
     buf = buf,
     win = vim.api.nvim_get_current_win(),
-    cwd = vim.fn.getcwd(),
-    target = target.for_request(buf, ns, request),
+    cwd = cwd,
+    target = at,
     request = request,
     phase = { kind = "starting" },
+    proc = proc,
+    autocmd = vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+      buffer = buf,
+      once = true,
+      callback = function () finish(job, { kind = "cancelled" }) end
+    }),
     bufs = {},
-    regions = {}
+    regions = {},
+    read = {}
   }
   jobs[buf] = job
-  job.autocmd = vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
-    buffer = buf,
-    once = true,
-    callback = function () finish(job, { kind = "cancelled" }) end
-  })
-  spawn(job)
-  if job.phase.kind == "done" then return end
-  local hovers = hover.start(buf, (util.pos(buf, ns, target.first_id(job.target))))
+  local hovers = hover.start(buf, (util.pos(buf, ns, target.first_id(at))))
   ---@async
   local function run() prepare(job, hovers) end
   local task = vim.async.run(run)
@@ -747,12 +744,11 @@ function M.fix()
       table.insert(context, d)
     end
   end
-  local main = diagnostics[1] or context[1]
-  if not main then
+  if #diagnostics + #context == 0 then
     notify.info("no diagnostics on this line")
     return
   end
-  start({ kind = "fix", row = row, diagnostics = diagnostics, context = context, main = main })
+  start({ kind = "fix", row = row, diagnostics = diagnostics, context = context })
 end
 
 --- A pending hunk under the cursor is what a follow-up reworks.

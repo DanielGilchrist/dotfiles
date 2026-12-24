@@ -147,19 +147,13 @@ function M.format(dest, here, note)
   return note and (header .. " # " .. note) or header
 end
 
----@param dest agent.gen.Dest
----@return boolean
-function M.replaces_lines(dest)
-  return dest.kind == "replace" or dest.kind == "replace_in"
-end
-
 --- Blocks placed after existing code keep their leading blank lines, which
 --- separate them from the code above, and so do blocks over numbered lines,
 --- whose first line may be a blank one being kept.
 ---@param dest agent.gen.Dest
 ---@return boolean
-function M.keeps_leading_blanks(dest)
-  return dest.kind == "after" or dest.kind == "after_in" or dest.kind == "append" or M.replaces_lines(dest)
+local function keeps_leading_blanks(dest)
+  return dest.kind ~= "here" and dest.kind ~= "new"
 end
 
 ---@param dest agent.gen.Dest
@@ -183,7 +177,7 @@ end
 ---@param strip_fences  boolean
 ---@param strip_leading boolean
 ---@return fun(delta: string?): string
-function M.filter(strip_fences, strip_leading)
+local function text_filter(strip_fences, strip_leading)
   local held = ""
   local at_start = true
   local tail = strip_fences and "^(.-)(\n[ \t]*`*\n*)$" or "^(.-)(\n[ \t]*\n*)$"
@@ -319,7 +313,7 @@ function M.parser(opts)
     mode = {
       kind = "block",
       block = block,
-      filter = M.filter(opts.strip_fences, not M.keeps_leading_blanks(block.landed))
+      filter = text_filter(opts.strip_fences, not keeps_leading_blanks(block.landed))
     }
   end
 
@@ -454,7 +448,7 @@ end
 
 ---@class agent.gen.ResultEvent
 ---@field kind   "result"
----@field result { kind: "ok" } | { kind: "failed", err: string }
+---@field result agent.gen.Finished | agent.gen.Failed
 
 --- By `stop_reason`, why a reply that didn't fail isn't whole. Claude Code may
 --- have the model go on or start over in a new message after any of them, and

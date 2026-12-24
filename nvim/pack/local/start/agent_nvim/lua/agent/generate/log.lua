@@ -20,7 +20,7 @@ local GLYPH = { ok = "✓", failed = "✗" }
 
 ---@class agent.gen.RunLog
 ---@field transcript agent.gen.Transcript
----@field sent       agent.gen.Sent
+---@field ask?       string nil when it ended before that was sent
 ---@field steps      agent.gen.Step[]
 ---@field result     agent.gen.Result
 ---@field order      integer runs logged before it, anywhere
@@ -53,7 +53,7 @@ function M.tool(t, label)
 end
 
 ---@param buf integer
----@param log { transcript: agent.gen.Transcript, sent: agent.gen.Sent, steps: agent.gen.Step[], result: agent.gen.Result }
+---@param log { transcript: agent.gen.Transcript, ask?: string, steps: agent.gen.Step[], result: agent.gen.Result }
 function M.record(buf, log)
   logged = logged + 1
   logs[buf] = vim.tbl_extend("error", log, { order = logged })
@@ -107,8 +107,7 @@ local function render(log)
     "## Ask",
     ""
   }
-  local ask = log.sent.kind == "sent" and log.sent.ask or "(not sent)"
-  for _, l in ipairs(vim.split(ask, "\n", { plain = true })) do table.insert(lines, "> " .. l) end
+  for _, l in ipairs(vim.split(log.ask or "(not sent)", "\n", { plain = true })) do table.insert(lines, "> " .. l) end
   vim.list_extend(lines, { "", "## Steps", "" })
   for _, s in ipairs(log.steps) do table.insert(lines, ("- %s %s"):format(GLYPH[s.kind], s.label)) end
   if #log.steps == 0 then table.insert(lines, "(none)") end

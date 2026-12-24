@@ -98,10 +98,35 @@ function M.line(buf, row)
   return vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
 end
 
+---@param list string[]
+---@return string each ending in a newline, for `vim.text.diff`
+function M.as_text(list)
+  if #list == 0 then return "" end
+  return table.concat(list, "\n") .. "\n"
+end
+
+---@alias agent.gen.DiffHunk [integer, integer, integer, integer] start_a, count_a, start_b, count_b
+
+---@param a    string[]
+---@param b    string[]
+---@param opt? table extra vim.text.diff options
+---@return agent.gen.DiffHunk[]
+function M.diff(a, b, opt)
+  return vim.text.diff(M.as_text(a), M.as_text(b), vim.tbl_extend("force", { result_type = "indices" }, opt or {})) --[[@as agent.gen.DiffHunk[] ]]
+end
+
 ---@param buf integer
 ---@return boolean
 function M.is_empty(buf)
   return vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+end
+
+--- A buffer with no lines still shows an empty row, which one with a single
+--- blank line looks like.
+---@param buf integer
+---@return boolean
+function M.has_no_lines(buf)
+  return M.is_empty(buf) and vim.api.nvim_buf_call(buf, vim.fn.wordcount).bytes == 0
 end
 
 local NOTE_CHARS = 70

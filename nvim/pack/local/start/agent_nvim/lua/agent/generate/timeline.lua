@@ -258,16 +258,14 @@ local function widen(rows, text, first, stop)
 end
 
 --- Emptying a buffer is reported as no lines left when it has one, so a count
---- that doesn't add up compares all of them. What comes after that goes into
---- a buffer without lines, so it is another edit.
+--- that doesn't add up compares all of them.
 ---@param self  agent.gen.Timeline
 ---@param first integer
 ---@param stop  integer
 ---@param new_stop integer
 local function changed(self, first, stop, new_stop)
   local count = vim.api.nvim_buf_line_count(self.buf)
-  local emptied = #self.text - stop + new_stop ~= count
-  if emptied then first, stop, new_stop = 0, #self.text, count end
+  if #self.text - stop + new_stop ~= count then first, stop, new_stop = 0, #self.text, count end
   local new = vim.api.nvim_buf_get_lines(self.buf, first, new_stop, false)
   if self.edit.kind ~= "undoing" and is_undoing(self.buf) then
     settle(self)
@@ -283,7 +281,6 @@ local function changed(self, first, stop, new_stop)
   rows.stop = rows.stop + #new - (stop - first)
   e.rows = rows
   splice(self.text, first, stop, new)
-  if emptied then settle(self) end
 end
 
 ---@param buf integer
@@ -304,7 +301,6 @@ function M.start(buf, on)
   }, M)
   vim.api.nvim_buf_attach(buf, false, {
     on_bytes = function (_, _, _, _, _, _, old_rows, _, _, new_rows)
-      if self.edit.kind == "undoing" then return end
       local e = editing(self)
       e.lined = e.lined and old_rows == 0 and new_rows == 0
     end,

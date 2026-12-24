@@ -737,6 +737,31 @@ t.test("deleting every line of a file Claude rewrote whole gives the file back o
   declines_to(a, A)
 end)
 
+local PUT_BACK = {
+  ["pasting every line over itself"] = function () vim.cmd("silent normal! ggVGyggVGp") end,
+  ["deleting every line and putting them back"] = function () vim.cmd("silent %delete | silent put | silent 1delete") end,
+  ["a plugin emptying the buffer and filling it again"] = function ()
+    local all = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {})
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, all)
+  end
+}
+for how, act in pairs(PUT_BACK) do
+  t.test(how .. " leaves a hunk where it was", function ()
+    local a = runs({ REWRITE_X })
+    act()
+    t.eq({ h.lines(a), rows(a) }, { X_REWRITTEN, { { 1, 2 } } })
+    declines_to(a, A)
+  end)
+end
+
+t.test("lines typed over the whole file in one go are the hunk's, as it replaced them all", function ()
+  local a = runs({ REWRITE_X })
+  vim.cmd("normal! ggcGmine")
+  t.eq({ h.lines(a), rows(a) }, { { "mine" }, { { 0, 1 } } })
+  declines_to(a, A)
+end)
+
 t.test("a line like a hunk's, made by deleting below it, isn't taken for the hunk's once that is deleted too", function ()
   local a = h.open("a.lua", { "one", "two", "local 12", " y = 1", "last" })
   h.run("generate", "x", REWRITE_X)
@@ -855,4 +880,62 @@ t.test("undoing a substitution over many lines looks at the undo tree a few time
   local found = pending(a)
   vim.fn.undotree = undotree
   t.eq({ found, calls < 5 }, { { "one" }, true })
+end)
+
+t.test("an edit in another buffer right after an undo in this one moves the hunk below it", function ()
+  local b = h.open("b.lua", A)
+  h.run("generate", "x", REWRITE_X)
+  local a = h.open("a.lua", A)
+  user_edits(a, 0, 0, { "-- mine" })
+  vim.cmd("silent undo")
+  vim.api.nvim_buf_set_lines(b, 0, 0, false, { "-- mine" })
+  t.eq(rows(b), { { 2, 3 } })
+  declines_to(b, { "-- mine", unpack(A) })
+end)
+
+t.test("an edit keeps the hunk it moved once a :read that failed after it is undone", function ()
+  local a = runs({ REWRITE_X })
+  vim.cmd("silent 1delete")
+  break_undo()
+  vim.cmd("silent! read missing.txt | silent undo")
+  t.eq({ h.lines(a), rows(a) }, { vim.list_slice(X_REWRITTEN, 2), { { 0, 1 } } })
+  declines_to(a, vim.list_slice(A, 2))
+end)
+
+t.test("an edit undone before anything looks is there with the hunk it moved after a redo", function ()
+  local a = runs({ REWRITE_X })
+  vim.cmd("silent 1delete")
+  vim.cmd("silent undo | silent redo")
+  t.eq({ h.lines(a), rows(a) }, { vim.list_slice(X_REWRITTEN, 2), { { 0, 1 } } })
+  declines_to(a, vim.list_slice(A, 2))
+end)
+
+t.test("a block pasted on a hunk's last line, at the end of the file, is all declined with it", function ()
+  local a = runs({ "@@ replace lines 5-5 # last\nreturn b\n" })
+  h.cursor(5)
+  vim.api.nvim_put({ "x", "y" }, "b", false, false)
+  t.eq({ h.lines(a)[6], rows(a) }, { "y", { { 4, 6 } } })
+  declines_to(a, A)
+end)
+
+t.test("a run started where the buffer was opened leaves nothing there once undone", function ()
+  local a = h.open("a.lua", { "one", "", "two" })
+  h.cursor(2)
+  h.run("generate", "x", "@@ cursor # fill it\nlocal y = 1\n", 4)
+  t.eq({ #hunks.pending(a), h.lines(a)[2] }, { 0, "" })
+  vim.api.nvim_buf_set_lines(a, 0, 0, false, { "-- mine" })
+  vim.cmd("silent undo")
+  t.eq({ vim.fn.changenr(), pending(a) }, { 0, {} })
+  h.resume()
+  t.eq({ h.lines(a), pending(a) }, { { "one", "local y = 1", "two" }, { "fill it" } })
+  vim.cmd("silent undo")
+  t.eq({ h.lines(a), pending(a) }, { { "one", "", "two" }, {} })
+end)
+
+t.test("edits in a buffer with hunks keep the last error message", function ()
+  local a = runs({ REWRITE_X })
+  vim.v.errmsg = "E1: mine"
+  user_edits(a, 0, 0, { "-- mine" })
+  vim.cmd("silent undo")
+  t.eq(vim.v.errmsg, "E1: mine")
 end)

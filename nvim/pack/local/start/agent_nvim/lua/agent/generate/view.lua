@@ -16,12 +16,22 @@ local LINGER = vim.api.nvim_create_namespace("agent_generate_linger")
 ---@field kind  "ok" | "failed"
 ---@field label string
 
---- `cancelled`: the prompt was dismissed or the buffer closed.
----@alias agent.gen.Result
----| { kind: "ok" }
----| { kind: "stopped" }
----| { kind: "cancelled" }
----| { kind: "failed", err: string }
+--- How a run ended.
+---@alias agent.gen.Result agent.gen.Finished | agent.gen.Stopped | agent.gen.Cancelled | agent.gen.Failed
+
+---@class agent.gen.Finished
+---@field kind "ok"
+
+---@class agent.gen.Stopped
+---@field kind "stopped"
+
+--- The prompt was dismissed or the buffer closed.
+---@class agent.gen.Cancelled
+---@field kind "cancelled"
+
+---@class agent.gen.Failed
+---@field kind "failed"
+---@field err  string
 
 ---@class agent.gen.Spot
 ---@field buf   integer

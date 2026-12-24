@@ -1,6 +1,7 @@
 local t = require("t")
 local h = require("helpers")
 local hunks = require("agent.generate.hunks")
+local prompt = require("agent.generate.prompt")
 local generate = require("agent.generate")
 
 local A = { "local a = 1", "local x = 1", "local c = 3", "local d = 4", "return a" }
@@ -392,24 +393,104 @@ t.test("a second new file for a path this reply created is refused", function ()
   local c = vim.fn.bufnr("c.lua")
   t.eq(h.lines(c), { "local c = 1" })
   t.eq(#hunks.pending(c), 1)
-  t.eq(h.message(1), "✗ new file c.lua: c.lua was already created by this reply")
+  t.eq(h.message(1), "✗ new file c.lua: c.lua was already written by this reply")
 end)
 
 t.test("a new file after an append that created it is refused", function ()
   h.open("a.lua", A)
   h.run("generate", "x", "@@ end of c.lua # one\nlocal c = 1\n@@ new file c.lua # again\nlocal c = 2\n")
   t.eq(#hunks.pending(vim.fn.bufnr("c.lua")), 1)
-  t.eq(h.message(1), "✗ new file c.lua: c.lua was already created by this reply")
+  t.eq(h.message(1), "✗ new file c.lua: c.lua was already written by this reply")
 end)
 
-t.test("a new file for a file that existed appends to it", function ()
-  h.file("b.lua", B)
+t.test("a new file for an empty one on disk is written, and once only", function ()
+  h.file("empty.lua", {})
   h.open("a.lua", A)
-  h.run("generate", "x", "@@ new file b.lua # more\nlocal z = 1\n")
-  local b = vim.fn.bufnr("b.lua")
-  t.eq(h.lines(b), { "print('hi')", "return 2", "local z = 1" })
-  t.eq(#hunks.pending(b), 1)
-  t.eq(h.notified, {})
+  h.run("generate", "x", "@@ new file empty.lua # one\nn1\n@@ new file empty.lua # again\nn2\n")
+  t.eq(h.lines(vim.fn.bufnr("empty.lua")), { "n1" })
+  t.eq(h.message(1), "✗ new file empty.lua: empty.lua was already written by this reply")
+end)
+
+t.test("a new file for an empty one this reply appended to says so", function ()
+  h.file("empty.lua", {})
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ end of empty.lua # one\nn1\n@@ new file empty.lua # again\nn2\n")
+  t.eq(h.lines(vim.fn.bufnr("empty.lua")), { "n1" })
+  t.eq(h.message(1), "✗ new file empty.lua: empty.lua was already written by this reply")
+end)
+
+local EMPTY = {
+  ["an empty file"] = { size = 0, set = function () h.file("e.lua", {}) end },
+  ["a missing file"] = { set = function () vim.fn.delete("e.lua") end },
+  ["a file whose lines were all deleted unsaved"] = {
+    size = 4,
+    set = function () vim.api.nvim_buf_set_lines(h.open("e.lua", { "a", "b" }), 0, -1, false, {}) end
+  }
+}
+for name, empty in pairs(EMPTY) do
+  for _, at in ipairs({ "end of", "after line 0 of" }) do
+    t.test(("blocks at the %s %s leave no blank line, and nothing once undone or declined"):format(at, name), function ()
+      empty.set()
+      h.open("a.lua", A)
+      h.run("generate", "x", ("@@ %s e.lua # one\ne1\n@@ end of e.lua # two\ne2\n"):format(at))
+      local e = vim.fn.bufnr("e.lua")
+      t.eq({ h.lines(e), #hunks.pending(e) }, { { "e1", "e2" }, 2 })
+      vim.api.nvim_set_current_buf(e)
+      vim.cmd("silent undo")
+      t.eq({ h.lines(e), #hunks.pending(e) }, { { "" }, 0 })
+      vim.cmd("silent redo")
+      t.eq({ h.lines(e), #hunks.pending(e) }, { { "e1", "e2" }, 2 })
+      hunks.decline_all()
+      local stat = vim.uv.fs_stat("e.lua")
+      t.eq({ h.lines(e), stat and stat.size }, { { "" }, empty.size })
+      h.open("a.lua", A)
+      h.run("generate", "x", "@@ end of e.lua # three\ne3\n")
+      t.eq(h.lines(e), { "e3" })
+      vim.fn.delete("e.lua")
+    end)
+  end
+end
+
+t.test("a block at the end of a file holding one blank line keeps that line", function ()
+  h.file("e.lua", { "" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ end of e.lua # one\ne1\n")
+  t.eq(h.lines(vim.fn.bufnr("e.lua")), { "", "e1" })
+  hunks.decline_all()
+  t.eq(h.must(vim.uv.fs_stat("e.lua"), "the file is gone").size, 1)
+end)
+
+t.test("a new file for one that exists is refused, on disk or open with text", function ()
+  h.file("b.lua", B)
+  local n = h.open("n.lua", {})
+  vim.fn.delete("n.lua")
+  vim.api.nvim_buf_set_lines(n, 0, -1, false, { "mine" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ new file b.lua # more\nlocal z = 1\n@@ new file n.lua # more\nlocal z = 1\n")
+  t.eq({ h.lines(vim.fn.bufnr("b.lua")), h.lines(n), #hunks.all() }, { B, { "mine" }, 0 })
+  t.eq(h.message(1), "✗ new file b.lua: b.lua already exists, so nothing was added to it\n"
+    .. "✗ new file n.lua: n.lua is already open with text in it, so nothing was added to it")
+end)
+
+t.test("a new file that appeared on disk after its empty buffer was opened is refused", function ()
+  vim.fn.delete("late.lua")
+  vim.cmd.edit("late.lua")
+  h.file("late.lua", { "theirs" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ new file late.lua # one\nlocal z = 1\n")
+  t.eq({ #hunks.all(), vim.fn.readfile("late.lua") }, { 0, { "theirs" } })
+  t.eq(h.message(1), "✗ new file late.lua: late.lua already exists, so nothing was added to it")
+end)
+
+t.test("a new file still pending from an earlier run is refused until that is resolved", function ()
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ new file n.lua # one\nn1\n")
+  h.run("generate", "x", "@@ new file n.lua # two\nN1\n")
+  t.eq(h.lines(vim.fn.bufnr("n.lua")), { "n1" })
+  t.eq(h.message(1), "✗ new file n.lua: n.lua is still pending from an earlier reply. Accept or decline it first")
+  hunks.decline_all()
+  h.run("generate", "x", "@@ new file n.lua # three\nN1\n")
+  t.eq({ h.lines(vim.fn.bufnr("n.lua")), #hunks.all() }, { { "N1" }, 1 })
 end)
 
 t.test("a clean run shows no notification while running or after", function ()
@@ -622,27 +703,334 @@ local function with_unsaved_b(lines)
   return h.open("a.lua", A), b
 end
 
-t.test("line numbers in another file with unsaved changes are refused", function ()
-  local _, b = with_unsaved_b({ "-- unsaved" })
+t.test("blocks land on the lines claude read on disk in a file with unsaved changes above them", function ()
+  local _, b = with_unsaved_b({ "-- unsaved", "return 2" })
   h.run("generate", "x", table.concat({
     "@@ replace lines 2-2 of b.lua # one",
     "return 3",
     "@@ after line 1 of b.lua # two",
     "print('more')",
-    "@@ end of b.lua # three",
+    "@@ after line 0 of b.lua # three",
+    "-- top",
+    "@@ end of b.lua # four",
     "-- end",
-    "@@ after line 1 of b.lua # four",
-    "print('again')",
-    "@@ new file b.lua # five",
-    "-- more",
     ""
   }, "\n"))
-  t.eq(h.lines(b), { "-- unsaved", "print('hi')", "return 2", "-- end", "-- more" })
-  local why = ": b.lua has unsaved changes, so its lines aren't the ones claude read. Save it and ask again"
-  t.eq(h.message(1), table.concat({
-    "✗ b.lua lines 2-2" .. why, "✗ b.lua after line 1" .. why, "✗ b.lua after line 1" .. why
-  }, "\n"))
+  t.eq(h.lines(b), { "-- top", "-- unsaved", "return 2", "print('hi')", "print('more')", "return 3", "-- end" })
+  t.eq(h.notified, {})
+  hunks.decline_all()
+  t.eq(h.lines(b), { "-- unsaved", "return 2", "print('hi')", "return 2" })
 end)
+
+t.test("blocks are refused on lines of another file with unsaved changes on or between them", function ()
+  h.file("b.lua", { "b1", "b2", "b3", "b4", "b5", "b6", "b7" })
+  local b = h.open("b.lua", { "b1", "b2", "b3", "b4", "b5", "b6", "b7" })
+  vim.api.nvim_buf_set_lines(b, 5, 6, false, {})
+  vim.api.nvim_buf_set_lines(b, 3, 3, false, { "mine" })
+  vim.api.nvim_buf_set_lines(b, 1, 2, false, { "changed" })
+  local unsaved = { "b1", "changed", "b3", "mine", "b4", "b5", "b7" }
+  t.eq(h.lines(b), unsaved)
+  h.open("a.lua", A)
+  h.run("generate", "x", table.concat({
+    "@@ replace lines 2-2 of b.lua # changed",
+    "@@ after line 2 of b.lua # changed",
+    "x",
+    "@@ replace lines 1-3 of b.lua # changed inside",
+    "@@ replace lines 3-4 of b.lua # one between",
+    "@@ replace lines 5-6 of b.lua # last one deleted",
+    "@@ replace lines 5-7 of b.lua # one inside deleted",
+    "@@ replace lines 8-8 of b.lua # not there",
+    "@@ replace lines 4-5 of b.lua # fine",
+    "B45",
+    "@@ after line 3 of b.lua # fine",
+    "after 3",
+    ""
+  }, "\n"))
+  t.eq(h.lines(b), { "b1", "changed", "b3", "after 3", "mine", "B45", "b7" })
+  local why = ": b.lua has unsaved changes there, so those lines aren't the ones claude read. Save it and ask again"
+  t.eq(vim.split(h.message(1), "\n"), {
+    "✗ b.lua lines 2-2" .. why, "✗ b.lua after line 2" .. why, "✗ b.lua lines 1-3" .. why, "✗ b.lua lines 3-4" .. why,
+    "✗ b.lua lines 5-6" .. why, "✗ b.lua lines 5-7" .. why, "✗ b.lua lines 8-8" .. why
+  })
+  hunks.decline_all()
+  t.eq(h.lines(b), unsaved)
+end)
+
+t.test("a run after one whose hunks in another file are pending lands on that file's lines as saved", function ()
+  h.file("b.lua", B)
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 1-1 of b.lua # one\nprint('a')\nprint('b')\n")
+  h.run("generate", "x", "@@ replace lines 2-2 of b.lua # two\nreturn 3\n")
+  local b = vim.fn.bufnr("b.lua")
+  t.eq({ h.lines(b), h.notified }, { { "print('a')", "print('b')", "return 3" }, {} })
+  hunks.decline_all()
+  t.eq(h.lines(b), B)
+end)
+
+t.test("line numbers in a file that isn't on disk yet are refused in a later run", function ()
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ new file n.lua # one\nn1\nn2\n")
+  h.run("generate", "x", "@@ replace lines 1-1 of n.lua # two\nN1\n")
+  t.eq(h.lines(vim.fn.bufnr("n.lua")), { "n1", "n2" })
+  t.eq(h.message(1), "✗ n.lua lines 1-1: n.lua has pending changes from an earlier reply, so those lines aren't the ones claude read. Accept or decline them and ask again")
+end)
+
+t.test("claude not starting says why, leaves nothing behind and doesn't block the next run", function ()
+  local a = h.open("a.lua", A)
+  local real = vim.system
+  h.replace(vim, "system", function () error("ENOENT: claude", 0) end)
+  generate.generate()
+  vim.system = real
+  t.eq(h.notified, { { level = "error", msg = "couldn't start claude: ENOENT: claude" } })
+  t.eq({ require("agent.generate.box").current(), vim.api.nvim_buf_get_extmarks(a, -1, 0, -1, {}) }, { nil, {} })
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nlocal y = 1\n")
+  t.eq(h.lines(a)[2], "local y = 1")
+end)
+
+t.test("a fix names the diagnostics on the line before those that cover it", function ()
+  local a = h.open("a.lua", A)
+  local ns = vim.api.nvim_create_namespace("generate_spec")
+  vim.diagnostic.set(ns, a, {
+    { lnum = 0, end_lnum = 3, col = 0, end_col = 1, message = "covers", severity = vim.diagnostic.severity.WARN },
+    { lnum = 1, col = 0, message = "here", severity = vim.diagnostic.severity.HINT }
+  }, {})
+  h.cursor(2)
+  h.run("fix", "", "")
+  local sent = vim.split(h.must(h.sent[1], "nothing was sent"), "\n")
+  t.eq(vim.list_slice(sent, h.index_of(sent, "- line 2 hint: here"), #sent - 1), {
+    "- line 2 hint: here",
+    "These diagnostics start earlier and also cover the selected lines:",
+    "- line 1 warn: covers"
+  })
+  local on_line, covering = vim.diagnostic.get(a, { severity = 4 }), vim.diagnostic.get(a, { severity = 2 })
+  t.eq(prompt.subject({ kind = "fix", row = 1, diagnostics = on_line, context = covering }), "fix: here")
+  t.eq(prompt.subject({ kind = "fix", row = 1, diagnostics = {}, context = covering }), "fix: covers")
+end)
+
+local ORDERS = {
+  { "replace 2|R", "after 1|T", "after 1|F", want = "l1 T F R l3" },
+  { "replace 1|R", "after 0|T", "after 0|F", want = "T F R l2 l3" },
+  { "replace 3|R", "after 2|T", "after 2|F", "after 3|L", want = "l1 l2 T F R L" },
+  { "after 1|T", "replace 2|R", "after 1|F", "after 2|G", want = "l1 T F R G l3" },
+  { "replace 2|R", "after 1|T", "replace 1|Q", want = "Q T R l3" },
+  { "replace 1|", "after 0|T", "after 1|F", "after 0|G", want = "T G F l2 l3" },
+  { "replace 1|", "replace 2|R", "after 1|T", want = "T R l3" },
+  { "replace 1-3|", "after 0|T", "after 2|F", "after 3|G", want = "T F G" },
+  { "replace 1-3|R", "after 1|T", "after 3|F", "after 1|G", want = "R T G F" },
+  { "replace 3|", "after 3|T", "after 2|F", want = "l1 l2 F T" },
+  { "replace 1-3|R", "after 1|T", "after 3|F", "after 1|G", "after 3|H", want = "R T G F H" },
+  { "replace 1-3|", "after 2|F", "after 1|T", want = "T F" },
+  { "replace 1|", "replace 2|", "after 2|F", "after 1|T", want = "T F l3" }
+}
+for _, order in ipairs(ORDERS) do
+  t.test("blocks land in the order of their lines: " .. table.concat(order, ", "), function ()
+    local lines = { "l1", "l2", "l3" }
+    local reply = {}
+    for _, block in ipairs(order) do
+      local kind, line, text = block:match("^(%a+) ([%d-]+)|(.*)$")
+      table.insert(reply, ("@@ %s %s # n\n"):format(kind == "after" and "after line" or "replace lines", line))
+      if text ~= "" then table.insert(reply, text .. "\n") end
+    end
+    local a = h.open("a.lua", lines)
+    h.run("generate", "x", table.concat(reply))
+    t.eq({ table.concat(h.lines(a), " "), h.notified }, { order.want, {} })
+    hunks.decline_all()
+    t.eq(h.lines(a), lines)
+  end)
+end
+
+t.test("a selection is still replaced after blocks written right above it", function ()
+  local a = h.open("a.lua", { "l1", "l2", "l3", "l4" })
+  h.select(2, 3)
+  h.run("generate", "x", "@@ after line 1 # n\nT\nU\n@@ after line 1 # n\nV\n@@ selection # n\nS\n@@ after line 3 # n\nW\n")
+  t.eq({ h.lines(a), h.notified }, { { "l1", "T", "U", "V", "S", "W", "l4" }, {} })
+  hunks.decline_all()
+  t.eq(h.lines(a), { "l1", "l2", "l3", "l4" })
+end)
+
+t.test("a block above a line that isn't selected leaves that line out of the selection", function ()
+  local a = h.open("a.lua", { "l1", "l2", "l3", "l4" })
+  h.select(3, 3)
+  h.run("generate", "x", "@@ after line 1 # n\nT\n@@ selection # n\nS\n")
+  t.eq({ h.lines(a), h.notified }, { { "l1", "T", "l2", "S", "l4" }, {} })
+end)
+
+t.test("a selection deleted while a block is written right above it is written where it was", function ()
+  local a = h.open("a.lua", { "l1", "l2", "l3", "l4" })
+  h.select(2, 3)
+  h.queue({ text = "@@ after line 1 # n\nT\nU\n@@ selection # n\nS\n", pause = 5 })
+  h.start("generate")
+  h.answer("x")
+  h.await()
+  t.eq(h.lines(a), { "l1", "T", "U", "l2", "l3", "l4" })
+  vim.api.nvim_buf_set_lines(a, 3, 5, false, {})
+  h.resume()
+  t.eq({ h.lines(a), h.notified }, { { "l1", "T", "U", "S", "l4" }, {} })
+end)
+
+t.test("a line past the end of another file isn't put down to the file changing", function ()
+  local b = h.open("b.lua", B)
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 9-9 of b.lua # n\nT\n@@ after line 9 of b.lua # n\nU\n")
+  t.eq(h.lines(b), B)
+  t.eq(h.message(1), "✗ b.lua lines 9-9: lines 9-9 aren't all in b.lua\n✗ b.lua after line 9: line 9 isn't in b.lua")
+end)
+
+local FOUR = { "b1", "b2", "b3", "b4" }
+
+t.test("a block lands on its line in a file that changed since its buffer was loaded, and is saved", function ()
+  local b = h.open("b.lua", FOUR)
+  h.file("b.lua", { "new", unpack(FOUR) })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 3-3 of b.lua # one\nB2\n")
+  t.eq({ h.lines(b), h.notified }, { { "new", "b1", "B2", "b3", "b4" }, {} })
+  hunks.accept_all()
+  t.eq({ vim.fn.readfile("b.lua"), vim.bo[b].modified }, { { "new", "b1", "B2", "b3", "b4" }, false })
+end)
+
+t.test("undoing a block takes back only it when the file was reloaded for it", function ()
+  local b = h.open("b.lua", FOUR)
+  h.file("b.lua", { "new", unpack(FOUR) })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 3-3 of b.lua # one\nB2\n@@ after line 5 of b.lua # two\nB5\n")
+  vim.api.nvim_set_current_buf(b)
+  vim.cmd("silent undo | silent write")
+  t.eq({ h.lines(b), vim.fn.readfile("b.lua") }, { { "new", unpack(FOUR) }, { "new", unpack(FOUR) } })
+  vim.cmd("silent undo")
+  t.eq(h.lines(b), FOUR)
+end)
+
+for name, opts in pairs({ ["with noautoread"] = { file = { "new", unpack(FOUR) } }, ["whose file is gone"] = {} }) do
+  t.test("nvim isn't made to ask about a buffer " .. name, function ()
+    local b = h.open("b.lua", FOUR)
+    vim.bo[b].autoread = opts.file == nil
+    local asked = false
+    vim.api.nvim_create_autocmd("FileChangedShell", { buffer = b, callback = function () asked = true end })
+    vim.fn.delete("b.lua")
+    if opts.file then h.file("b.lua", opts.file) end
+    h.open("a.lua", A)
+    h.run("generate", "x", "@@ replace lines 9-9 of b.lua # one\nB9\n")
+    t.eq({ h.lines(b), asked, h.message(1) }, { FOUR, false, "✗ b.lua lines 9-9: lines 9-9 aren't all in b.lua" })
+  end)
+end
+
+t.test("lines a buffer that is out of date doesn't have ask for a reload", function ()
+  local b = h.open("b.lua", FOUR)
+  vim.bo[b].autoread = false
+  h.file("b.lua", { "b1", "theirs", "b3", "b4" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 2-2 of b.lua # one\nB2\n@@ replace lines 3-3 of b.lua # two\nB3\n")
+  t.eq(h.lines(b), { "b1", "b2", "B3", "b4" })
+  t.eq(h.message(1), "✗ b.lua lines 2-2: the buffer of b.lua is out of date there. Reload it with :edit and ask again")
+end)
+
+--- Runs `reply` once claude has read b.lua, with `change` made in between.
+---@param reply  string
+---@param change fun()
+---@param path?  string what claude reads it as
+local function after_reading(reply, change, path)
+  h.open("a.lua", A)
+  h.queue({ text = reply, pause = 4, tools = { { name = "Read", input = { file_path = vim.fn.fnamemodify(path or "b.lua", ":p") } } } })
+  h.start("generate")
+  h.answer("x")
+  h.await()
+  change()
+  h.resume()
+end
+
+t.test("a block goes by the lines claude read when the file changes before it lands", function ()
+  local b = h.open("b.lua", FOUR)
+  after_reading("@@ replace lines 2-2 of b.lua # one\nB2\n@@ replace lines 4-4 of b.lua # two\nB4\n", function ()
+    h.file("b.lua", { "new", "b1", "b2", "b3", "theirs" })
+  end)
+  t.eq(h.lines(b), { "new", "b1", "B2", "b3", "theirs" })
+  t.eq(h.message(1), "✗ b.lua lines 4-4: b.lua changed on disk there after claude read it. Ask again")
+end)
+
+t.test("a block goes by the lines claude read when the buffer has unsaved changes and the file changes too", function ()
+  local b = h.open("b.lua", FOUR)
+  vim.api.nvim_buf_set_lines(b, 0, 0, false, { "mine" })
+  after_reading("@@ replace lines 2-2 of b.lua # one\nB2\n", function () h.file("b.lua", { "new", unpack(FOUR) }) end)
+  t.eq({ h.lines(b), h.notified }, { { "mine", "b1", "B2", "b3", "b4" }, {} })
+end)
+
+t.test("a block refused in a buffer with unsaved changes doesn't make nvim ask about its file", function ()
+  local b = h.open("b.lua", FOUR)
+  vim.api.nvim_buf_set_lines(b, 1, 2, false, { "mine" })
+  local asked = false
+  vim.api.nvim_create_autocmd("FileChangedShell", { buffer = b, callback = function () asked = true end })
+  after_reading("@@ replace lines 2-2 of b.lua # one\nB2\n", function () h.file("b.lua", { "new", unpack(FOUR) }) end)
+  t.eq({ h.lines(b), asked, #h.notified }, { { "b1", "mine", "b3", "b4" }, false, 1 })
+end)
+
+t.test("the line break that ends a file isn't another line", function ()
+  t.eq(require("agent.generate.seen").map("b1\nb2\n", "utf-8", { "b1", "b2" }, "stale").count, 2)
+end)
+
+t.test("declining a block that replaced a file's one blank line leaves that line", function ()
+  local b = h.open("b.lua", { "" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 1-1 of b.lua # one\nB1\n")
+  t.eq(h.lines(b), { "B1" })
+  hunks.decline_all()
+  vim.api.nvim_buf_call(b, function () vim.cmd("silent write") end)
+  t.eq(vim.fn.getfsize("b.lua"), 1)
+end)
+
+t.test("a block goes by the lines claude read through a link to the file", function ()
+  local b = h.open("b.lua", FOUR)
+  vim.uv.fs_symlink(vim.fn.fnamemodify("b.lua", ":p"), "link.lua")
+  after_reading("@@ replace lines 2-2 of b.lua # one\nB2\n", function () h.file("b.lua", { "new", unpack(FOUR) }) end, "link.lua")
+  vim.fn.delete("link.lua")
+  t.eq({ h.lines(b), h.notified }, { { "new", "b1", "B2", "b3", "b4" }, {} })
+end)
+
+t.test("lines keep their numbers below one that holds a NUL", function ()
+  h.file("b.lua", { "b1", "x\ny", "b3", "b4" })
+  vim.cmd.edit("b.lua")
+  local b = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(b, 0, 0, false, { "mine" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 2-2 of b.lua # one\nB2\n@@ replace lines 4-4 of b.lua # two\nB4\n")
+  t.eq({ h.lines(b), h.notified }, { { "mine", "b1", "B2", "b3", "B4" }, {} })
+  t.ok(vim.tbl_contains(h.virt_lines(b), "x^@y"), "the replaced line isn't shown")
+end)
+
+t.test("a block lands on a line ending in a CR among ones that don't, whichever of the two has it", function ()
+  local b = h.open("b.lua", { "b1\r", "b2", "b3" })
+  vim.api.nvim_buf_set_lines(b, 1, 2, false, { "b2\r" })
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ replace lines 1-1 of b.lua # one\nB1\n@@ replace lines 2-2 of b.lua # two\nB2\n")
+  t.eq({ h.lines(b), h.notified }, { { "B1", "B2", "b3" }, {} })
+end)
+
+t.test("a named pipe isn't read", function ()
+  local path = vim.fn.fnamemodify("pipe", ":p")
+  vim.system({ "mkfifo", path }):wait()
+  local writer = vim.system({ "sh", "-c", 'echo x > "$0"', path }, { timeout = 5000 })
+  local got = require("agent.generate.seen").snapshot(path)
+  writer:kill("sigkill")
+  writer:wait()
+  vim.fn.delete(path)
+  t.eq(got, nil)
+end)
+
+for name, set in pairs({
+  ["with CRLF"] = "fileformat=dos",
+  ["in latin1"] = "fileencoding=latin1",
+  ["in UTF-16"] = "fileencoding=utf-16le bomb",
+  ["with a byte order mark"] = "bomb"
+}) do
+  t.test("a block lands in a file " .. name, function ()
+    local b = h.open("b.lua", { "é1", "é2" })
+    vim.cmd("setlocal " .. set)
+    vim.cmd("silent write | silent edit")
+    vim.api.nvim_buf_set_lines(b, 0, 0, false, { "mine" })
+    h.open("a.lua", A)
+    h.run("generate", "x", "@@ after line 1 of b.lua # one\nE\n@@ replace lines 2-2 of b.lua # two\nE2\n")
+    t.eq({ h.lines(b), h.notified }, { { "mine", "é1", "E", "E2" }, {} })
+  end)
+end
 
 t.test("our own writes to another file don't count as unsaved changes", function ()
   h.file("b.lua", B)

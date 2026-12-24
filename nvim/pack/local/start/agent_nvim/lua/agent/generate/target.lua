@@ -124,7 +124,7 @@ end
 ---@param ns    integer
 ---@param first integer 0-based
 ---@param last  integer 0-based, inclusive
----@return agent.gen.Target
+---@return agent.gen.ReplaceTarget
 local function replace_lines(buf, ns, first, last)
   return {
     kind = "replace",
@@ -136,6 +136,18 @@ local function replace_lines(buf, ns, first, last)
       strict = false
     })
   }
+end
+
+--- Lines put in right above the target's are inside its range until it starts
+--- further down.
+---@param buf   integer
+---@param ns    integer
+---@param t     agent.gen.ReplaceTarget
+---@param first integer 0-based
+function M.start_at(buf, ns, t, first)
+  local _, end_row = range_rows(buf, ns, t.range)
+  vim.api.nvim_buf_del_extmark(buf, ns, t.range)
+  t.range = replace_lines(buf, ns, first, end_row - 1).range
 end
 
 ---@return boolean

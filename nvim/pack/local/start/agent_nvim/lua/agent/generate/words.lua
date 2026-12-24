@@ -1,3 +1,5 @@
+local util = require("agent.generate.util")
+
 --- Which words changed between the lines a hunk replaced and the lines it
 --- holds. Pure: no buffers.
 ---@class AgentGenerateWords
@@ -7,8 +9,6 @@ local LINEMATCH = 60
 
 --- Byte ranges in a line, 0-based start, exclusive end.
 ---@alias agent.gen.Ranges { [1]: integer, [2]: integer }[]
-
----@alias agent.gen.DiffHunk [integer, integer, integer, integer] start_a, count_a, start_b, count_b
 
 --- Changed ranges by 1-based line index, for paired lines only.
 ---@class agent.gen.WordDiff
@@ -43,21 +43,6 @@ local function tokens(line)
   return out
 end
 
----@param list string[]
----@return string
-local function as_text(list)
-  if #list == 0 then return "" end
-  return table.concat(list, "\n") .. "\n"
-end
-
----@param a   string[]
----@param b   string[]
----@param opt? table extra vim.text.diff options
----@return agent.gen.DiffHunk[]
-local function indices(a, b, opt)
-  return vim.text.diff(as_text(a), as_text(b), vim.tbl_extend("force", { result_type = "indices" }, opt or {})) --[[@as agent.gen.DiffHunk[] ]]
-end
-
 ---@param line string
 ---@param toks agent.gen.Token[]
 ---@return string[]
@@ -81,7 +66,7 @@ end
 local function line(old, new)
   local ta, tb = tokens(old), tokens(new)
   local ra, rb = {}, {}
-  for _, h in ipairs(indices(texts(old, ta), texts(new, tb))) do
+  for _, h in ipairs(util.diff(texts(old, ta), texts(new, tb))) do
     table.insert(ra, span(ta, h[1], h[2]))
     table.insert(rb, span(tb, h[3], h[4]))
   end
@@ -103,7 +88,7 @@ end
 function M.diff(old, new)
   local out = { old = {}, new = {} }
   if #old == 0 or #new == 0 then return out end
-  for _, h in ipairs(indices(old, new, { linematch = LINEMATCH })) do
+  for _, h in ipairs(util.diff(old, new, { linematch = LINEMATCH })) do
     if h[2] == h[4] then
       for k = 0, h[2] - 1 do
         local a, b = h[1] + k, h[3] + k

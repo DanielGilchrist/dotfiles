@@ -14,8 +14,7 @@ local TOOLS = "Read,Grep,Glob"
 --- file Claude reads could steer it into copying secrets into the project.
 local SCOPED_TOOLS = "Read(./**),Grep(./**),Glob(./**)"
 local SUBJECT_CHARS = 60
----@type table<vim.diagnostic.Severity, string>
-local SEVERITY = { "error", "warn", "info", "hint" }
+local SEVERITY = vim.diagnostic.severity --[[@as table<vim.diagnostic.Severity, string>]]
 
 ---@class agent.gen.Window
 ---@field from integer 0-based
@@ -62,7 +61,7 @@ local function system_prompt(focus)
     "`@@ replace lines N-M`  replace lines N to M of the current file with the block (`replace lines N`: line N alone)",
     ("`@@ replace lines N-M of %s`  replace lines N to M of another existing file with the block"):format(EXAMPLE_PATH),
     ("`@@ end of %s`  append to another existing file"):format(EXAMPLE_PATH),
-    ("`@@ new file %s`  create a file, once: write all of a new file's code in one block"):format(EXAMPLE_PATH),
+    ("`@@ new file %s`  create a file that doesn't exist yet, once: write all of a new file's code in one block"):format(EXAMPLE_PATH),
     "A `replace lines N-M` block is only the new text for lines N to M. Lines above N and below M stay, so never"
       .. " repeat them, such as the header of the function the lines are in. To change that header too, start the"
       .. " range at its line. For example, given",
@@ -192,8 +191,7 @@ local function describe_diagnostic(d, line)
   local from = {}
   if d.source then table.insert(from, d.source) end
   if d.code then table.insert(from, tostring(d.code)) end
-  local severity = SEVERITY[d.severity] or "diagnostic"
-  local text = ("- line %d %s: %s"):format(line, severity, (d.message:gsub("\n", " ")))
+  local text = ("- line %d %s: %s"):format(line, SEVERITY[d.severity]:lower(), (d.message:gsub("\n", " ")))
   return #from > 0 and ("%s (%s)"):format(text, table.concat(from, " ")) or text
 end
 
@@ -283,8 +281,9 @@ end
 ---@param request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
 ---@return string?
 function M.subject(request)
-  if request.kind ~= "fix" then return nil end
-  local text = "fix: " .. vim.split(request.main.message, "\n", { plain = true })[1]
+  local main = request.kind == "fix" and (request.diagnostics[1] or request.context[1])
+  if not main then return nil end
+  local text = "fix: " .. vim.split(main.message, "\n", { plain = true })[1]
   if vim.fn.strchars(text) <= SUBJECT_CHARS then return text end
   return vim.fn.strcharpart(text, 0, SUBJECT_CHARS - 1) .. "…"
 end

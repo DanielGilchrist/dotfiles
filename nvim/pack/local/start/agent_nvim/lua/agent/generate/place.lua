@@ -1,4 +1,5 @@
 local hunks = require("agent.generate.hunks")
+local seen = require("agent.generate.seen")
 local target = require("agent.generate.target")
 local util = require("agent.generate.util")
 
@@ -6,25 +7,29 @@ local util = require("agent.generate.util")
 ---@class AgentGeneratePlace
 local M = {}
 
+--- What placing blocks takes of a run.
+---@class agent.gen.Placing
+---@field ns      integer
+---@field buf     integer
+---@field cwd     string
+---@field target  agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+---@field bufs    table<integer, agent.gen.BufState>
+---@field regions agent.gen.Region[] written blocks, in order
+---@field read    table<string, string?> the bytes of each file Claude read, by `seen.key`
+
 ---@class agent.gen.BufState
 ---@field buf      integer
 ---@field before   agent.gen.Before
 ---@field tick?    integer changedtick after our last edit: an edit made when it still matches joins our undo step
 ---@field seq?     integer undo sequence after our last edit, for when a write moved the tick
 ---@field lines    table<integer, integer> 1-based line number as Claude saw it -> extmark id over it, invalid once all of it is deleted
----@field replaced table<integer, agent.gen.Taker?> line numbers as Claude saw them that a block took: their marks now sit on the lines after them
+---@field apart?   agent.gen.Apart for another file, whose `lines` are only those it has as Claude read them
+---@field replaced table<integer, agent.gen.Region?> the block that took each line, numbered as Claude saw it: its mark now sits on the line after
 
 --- What a buffer held when this reply first touched it. `absent`: no file
 --- on disk and an empty buffer, so a block written there creates the file.
---- `made`: absent, in a buffer this reply made for it. `modified`: another
---- file with unsaved changes, so its lines aren't those Claude read on disk.
----@alias agent.gen.Before "made" | "absent" | "present" | "modified"
-
---- What took a line: a `replace lines` block of its own, or the selection,
---- which holds whatever the blocks written there left.
----@class agent.gen.Taker
----@field kind   "lines" | "selection"
----@field region agent.gen.Region the block that took it
+--- `made`: absent, in a buffer this reply made for it.
+---@alias agent.gen.Before "made" | "absent" | "present"
 
 --- The lines, as Claude saw them, a block replaces. A block that takes
 --- lines and writes nothing deletes them.
@@ -47,15 +52,10 @@ local M = {}
 ---@field buf   integer
 ---@field start integer extmark id, left gravity
 ---@field stop  integer extmark id, right gravity: where the next text goes
----@field dest  agent.gen.Dest where it landed: `new` on a file with content lands as `append`, `replace lines` over the selection as `here`
+---@field dest  agent.gen.Dest where it landed: `replace lines` over the selection as `here`
 ---@field takes agent.gen.TakesNothing | agent.gen.TakesLines | agent.gen.TakesSelection
 ---@field text  string what reached the buffer
 ---@field note? string why, from its header
-
---- A written block. `deleted`: a block that took lines and wrote no code,
---- leaving nothing in their place.
----@class agent.gen.Block : agent.gen.Region
----@field outcome "wrote" | "deleted"
 
 --- How a block gets a place to write.
 ---@alias agent.gen.Room agent.gen.InlineRoom | agent.gen.LinesRoom | agent.gen.SplitRoom
@@ -94,38 +94,39 @@ local function found_as(buf)
   return "present"
 end
 
----@param job    agent.gen.Job
+--- Marks the rows Claude's lines are at so `after line N` still finds line N
+--- after earlier blocks have shifted the buffer.
+---@param job    agent.gen.Placing
 ---@param buf    integer
----@param from   integer
----@param to     integer
+---@param rows   table<integer, integer> 0-based, by line number as Claude saw it
 ---@param before agent.gen.Before
+---@param apart? agent.gen.Apart
 ---@return agent.gen.BufState
-local function track_as(job, buf, from, to, before)
+local function track_as(job, buf, rows, before, apart)
   ---@type agent.gen.BufState
-  local st = { buf = buf, before = before, lines = {}, replaced = {} }
-  for row = from, to do
-    st.lines[row + 1] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, { end_row = row + 1, end_col = 0, invalidate = true, strict = false })
+  local st = { buf = buf, before = before, lines = {}, apart = apart, replaced = {} }
+  for line, row in pairs(rows) do
+    st.lines[line] = vim.api.nvim_buf_set_extmark(buf, job.ns, row, 0, { end_row = row + 1, end_col = 0, invalidate = true, strict = false })
   end
   job.bufs[buf] = st
   return st
 end
 
---- Marks rows `from`..`to` so `after line N` still finds line N after
---- earlier blocks have shifted the buffer.
----@param job  agent.gen.Job
----@param buf  integer
 ---@param from integer 0-based
 ---@param to   integer 0-based, inclusive
----@return agent.gen.BufState
-function M.track(job, buf, from, to)
-  return track_as(job, buf, from, to, found_as(buf))
+---@return table<integer, integer> rows of the lines when Claude saw the buffer as it is
+local function same_rows(from, to)
+  local rows = {}
+  for row = from, to do rows[row + 1] = row end
+  return rows
 end
 
----@param job agent.gen.Job
----@param buf integer
----@return agent.gen.BufState
-local function state_of(job, buf)
-  return job.bufs[buf] or M.track(job, buf, 0, vim.api.nvim_buf_line_count(buf) - 1)
+--- Before any block, with the rows Claude is sent of the run's own buffer.
+---@param job  agent.gen.Placing
+---@param from integer 0-based
+---@param to   integer 0-based, inclusive
+function M.track(job, from, to)
+  track_as(job, job.buf, same_rows(from, to), found_as(job.buf))
 end
 
 --- A write bumps changedtick without an edit, so a moved tick falls back to
@@ -194,7 +195,7 @@ local function placeholder(path)
   return vim.fs.basename(lower) == "path" or path:find("[<>]") ~= nil or vim.startswith(lower, "path/to/")
 end
 
----@param job  agent.gen.Job
+---@param job  agent.gen.Placing
 ---@param path string
 ---@return string? abs, string? err
 local function resolve(job, path)
@@ -243,74 +244,139 @@ local function load_file(abs, cwd)
   return buf
 end
 
---- A second `new file` for the same path would otherwise land as an append,
---- writing the file twice.
----@param job agent.gen.Job
----@param st  agent.gen.BufState
----@return boolean
-local function created_here(job, st)
-  for _, r in ipairs(job.regions) do
-    if r.buf == st.buf and (r.dest.kind == "new" or st.before == "made" or st.before == "absent") then return true end
-  end
-  return false
-end
-
 --- Buffer numbers only grow, so one above `newest` is new.
 ---@param buf    integer
 ---@param newest integer the highest buffer number before `buf` was loaded
 ---@return agent.gen.Before
 local function loaded_as(buf, newest)
-  if found_as(buf) == "absent" then return buf > newest and "made" or "absent" end
-  return vim.bo[buf].modified and "modified" or "present"
+  local found = found_as(buf)
+  return found == "absent" and buf > newest and "made" or found
 end
 
----@param job agent.gen.Job
+--- As Neovim would on the next focus. Hunks written into an older version of
+--- the file could only be saved over the newer one. An undo of the first of
+--- them leaves the newer version there.
+---@param buf integer
+---@param abs string
+local function reload_changed(buf, abs)
+  vim.api.nvim_buf_call(buf, function ()
+    if vim.bo.modified or not vim.o.autoread or not vim.uv.fs_stat(abs) then return end
+    vim.cmd("silent! checktime " .. buf)
+    vim.cmd("let &l:undolevels = &l:undolevels")
+  end)
+end
+
+--- Claude is about to read the file at `path`, whose line numbers its blocks
+--- then go by, whatever happens to the file before they land.
+---@param job  agent.gen.Placing
+---@param path string
+function M.reads(job, path)
+  local abs = resolve(job, path)
+  if not abs then return end
+  local key = seen.key(abs)
+  job.read[key] = seen.snapshot(abs)
+end
+
+---@param buf  integer
+---@param read string? what Claude read
+---@param disk string? the file now
+---@return agent.gen.ApartWhy
+local function why_apart(buf, read, disk)
+  if vim.bo[buf].modified then return #hunks.pending(buf) > 0 and "pending" or "unsaved" end
+  return read == disk and "stale" or "changed"
+end
+
+--- A file it didn't read, such as one it only searched, is taken as it is now.
+---@param job    agent.gen.Placing
+---@param buf    integer
+---@param abs    string
+---@param before agent.gen.Before
+---@return agent.gen.BufState
+local function track_file(job, buf, abs, before)
+  if before ~= "present" then return track_as(job, buf, same_rows(0, 0), before) end
+  reload_changed(buf, abs)
+  local disk = seen.snapshot(abs)
+  local read = job.read[seen.key(abs)] or disk
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local apart = seen.map(read, vim.bo[buf].fileencoding, lines, why_apart(buf, read, disk))
+  return track_as(job, buf, apart.rows, before, apart)
+end
+
+---@param job agent.gen.Placing
 ---@param abs string
 ---@return agent.gen.BufState
 local function file_state(job, abs)
   local newest = vim.fn.bufnr("$")
   local buf = load_file(abs, job.cwd)
-  return job.bufs[buf] or track_as(job, buf, 0, vim.api.nvim_buf_line_count(buf) - 1, loaded_as(buf, newest))
+  return job.bufs[buf] or track_file(job, buf, abs, loaded_as(buf, newest))
 end
 
----@param job  agent.gen.Job
+---@type table<agent.gen.ApartWhy, string>
+local LOST = {
+  unsaved = "%s has unsaved changes there, so those lines aren't the ones claude read. Save it and ask again",
+  pending = "%s has pending changes from an earlier reply, so those lines aren't the ones claude read. Accept or decline them and ask again",
+  changed = "%s changed on disk there after claude read it. Ask again",
+  stale = "the buffer of %s is out of date there. Reload it with :edit and ask again"
+}
+
+---@param job agent.gen.Placing
+---@param buf integer
+---@param abs string
+---@return string? why a `new file` block can't have it
+local function taken(job, buf, abs)
+  local stat = vim.uv.fs_stat(abs)
+  if stat and stat.size > 0 then return "already exists, so nothing was added to it" end
+  for _, r in ipairs(job.regions) do
+    if r.buf == buf then return "was already written by this reply" end
+  end
+  if util.is_empty(buf) then return nil end
+  if #hunks.pending(buf) > 0 then return "is still pending from an earlier reply. Accept or decline it first" end
+  return "is already open with text in it, so nothing was added to it"
+end
+
+---@param job  agent.gen.Placing
 ---@param dest agent.gen.Dest
 ---@return agent.gen.BufState? st, agent.gen.Dest? landed, string? err
 local function resolve_dest(job, dest)
   local path = dest.path
-  if not path then return state_of(job, job.buf), dest end
+  if not path then return job.bufs[job.buf], dest end
   local abs, err = resolve(job, path)
   if not abs then return nil, nil, err end
   local st = file_state(job, abs)
-  if st.before == "modified" and (dest.kind == "after_in" or dest.kind == "replace_in") then
-    return nil, nil, path .. " has unsaved changes, so its lines aren't the ones claude read. Save it and ask again"
-  end
+  local apart = st.apart
+  if apart and seen.lost(apart, dest) then return nil, nil, LOST[apart.why]:format(path) end
   if dest.kind ~= "new" then return st, dest end
-  if created_here(job, st) then return nil, nil, path .. " was already created by this reply" end
-  if not util.is_empty(st.buf) then return st, { kind = "append", path = path } end
+  local why = taken(job, st.buf, abs)
+  if why then return nil, nil, path .. " " .. why end
   return st, dest
 end
 
----@param job agent.gen.Job
----@return agent.gen.Block[] blocks written at the cursor or selection, in order
+---@param job agent.gen.Placing
+---@return agent.gen.Region[] blocks written at the cursor or selection, in order
 function M.here_regions(job)
   return vim.tbl_filter(function (r) return r.dest.kind == "here" end, job.regions)
 end
 
----@param job agent.gen.Job
----@return agent.gen.Block?
+---@param job agent.gen.Placing
+---@return agent.gen.Region?
 local function last_here(job)
   local here = M.here_regions(job)
   return here[#here]
 end
 
----@param job agent.gen.Job
+---@param region agent.gen.Region
+---@return boolean whether it took lines and wrote no code, leaving nothing in their place
+local function deletes(region)
+  return region.takes.kind ~= "nothing" and region.text == ""
+end
+
+---@param job agent.gen.Placing
 ---@param buf integer
 ---@param row integer
 ---@return integer row the row itself, or the last row of the block written over it
 local function past_regions(job, buf, row)
   for _, r in ipairs(job.regions) do
-    if r.buf == buf and r.outcome == "wrote" then
+    if r.buf == buf and not deletes(r) then
       local first, last = util.pos(buf, job.ns, r.start), util.pos(buf, job.ns, r.stop)
       if row >= first and row <= last then return last end
     end
@@ -318,26 +384,31 @@ local function past_regions(job, buf, row)
   return row
 end
 
----@param job  agent.gen.Job
----@param buf  integer
----@param line integer
----@return agent.gen.Region?
-local function last_after(job, buf, line)
-  for i = #job.regions, 1, -1 do
-    local r = job.regions[i]
-    local d = r.dest
-    if r.buf == buf and (d.kind == "after" or d.kind == "after_in") and d.line == line then return r end
-  end
+---@param dest agent.gen.Dest
+---@return integer?
+local function after_line(dest)
+  if dest.kind == "after" or dest.kind == "after_in" then return dest.line end
 end
 
----@param region agent.gen.Region
----@return boolean
-local function deletes(region)
-  return region.takes.kind ~= "nothing" and region.text == ""
+--- Lines one block took have only it to go after, so what went after an
+--- earlier one of them counts too.
+---@param job  agent.gen.Placing
+---@param st   agent.gen.BufState
+---@param line integer
+---@return agent.gen.Region? the block a new one after the line goes below
+local function last_after(job, st, line)
+  local taker = st.replaced[line]
+  local last, at = nil, 0 ---@type agent.gen.Region?, integer
+  for _, r in ipairs(job.regions) do
+    local d = r.dest
+    local l = r.buf == st.buf and after_line(d)
+    if l and at <= l and l <= line and (l == line or taker and st.replaced[l] == taker) then last, at = r, l end
+  end
+  return last
 end
 
 --- A region that deleted its lines left its start where they were.
----@param job    agent.gen.Job
+---@param job    agent.gen.Placing
 ---@param region agent.gen.Region
 ---@return integer row a line after the region goes at
 local function row_past(job, region)
@@ -345,15 +416,7 @@ local function row_past(job, region)
   return past_regions(job, region.buf, (util.text_pos(region.buf, job.ns, region.stop))) + 1
 end
 
----@param job   agent.gen.Job
----@param taker agent.gen.Taker
----@return agent.gen.Region
-local function holder(job, taker)
-  if taker.kind == "lines" then return taker.region end
-  return last_here(job) or taker.region
-end
-
----@param job  agent.gen.Job
+---@param job  agent.gen.Placing
 ---@param st   agent.gen.BufState
 ---@param line integer as Claude saw it
 ---@return integer? row nil when it isn't there, was deleted since, or is past the end after an undo past a reload
@@ -364,17 +427,17 @@ local function row_of(job, st, line)
   if details and not details.invalid and row < vim.api.nvim_buf_line_count(st.buf) then return row end
 end
 
----@param job  agent.gen.Job
+---@param job  agent.gen.Placing
 ---@param st   agent.gen.BufState
 ---@param line integer
 ---@return integer? row the new line goes at
 ---@return string? err
 local function row_after(job, st, line)
-  local prev = last_after(job, st.buf, line)
+  local prev = last_after(job, st, line)
   if prev then return row_past(job, prev) end
   if line <= 0 then return 0 end
   local taker = st.replaced[line]
-  if taker then return row_past(job, holder(job, taker)) end
+  if taker then return row_past(job, taker.takes.kind == "selection" and last_here(job) or taker) end
   local row = row_of(job, st, line)
   if not row then return nil, ("line %d isn't in %s"):format(line, vim.fs.basename(util.buf_name(st.buf))) end
   return past_regions(job, st.buf, row) + 1
@@ -397,10 +460,12 @@ local function replace_room(buf, first, last)
   }
 end
 
+--- The empty row of a buffer with no lines is written over.
 ---@param buf integer
 ---@param row integer new lines go before it, at the end when it is past that
 ---@return agent.gen.Room
 local function gap_room(buf, row)
+  if util.has_no_lines(buf) then return { kind = "inline", row = 0, col = 0 } end
   row = math.min(row, vim.api.nvim_buf_line_count(buf))
   return {
     kind = "lines",
@@ -420,14 +485,14 @@ local function cursor_room(buf, row, col)
   return { kind = "inline", row = row, col = col }
 end
 
----@param job   agent.gen.Job
+---@param job   agent.gen.Placing
 ---@param buf   integer
 ---@param first integer
 ---@param last  integer inclusive
----@return agent.gen.Block? the first written block on those rows
+---@return agent.gen.Region? the first written block on those rows
 local function written_on(job, buf, first, last)
   for _, r in ipairs(job.regions) do
-    if r.buf == buf and r.outcome == "wrote"
+    if r.buf == buf and not deletes(r)
       and first <= util.pos(buf, job.ns, r.stop) and util.pos(buf, job.ns, r.start) <= last then
       return r
     end
@@ -437,44 +502,28 @@ end
 ---@param st   agent.gen.BufState
 ---@param from integer
 ---@param to   integer inclusive
----@return agent.gen.Taker? the selection when it took any of them
+---@return agent.gen.Region? the block on the selection when it took any of them
 local function taken_by(st, from, to)
   local found
-  for line = from, to do
-    local taker = st.replaced[line]
-    if taker and taker.kind == "selection" then return taker end
-    found = found or taker
+  for line, taker in pairs(st.replaced) do
+    if from <= line and line <= to then
+      if taker.takes.kind == "selection" then return taker end
+      found = taker
+    end
   end
   return found
 end
 
---- Where code a block can't overlap is.
----@alias agent.gen.Conflict "selection" | "elsewhere"
-
----@param job agent.gen.Job
----@param at  agent.gen.Conflict
+---@param job   agent.gen.Placing
+---@param block agent.gen.Region? nil when lines moved
 ---@return string why lines overlapping it are refused
-local function conflict(job, at)
-  if at == "selection" then return "overlap the selection, which an earlier block already replaced" end
-  if target.here_label(job.target) == "selection" then return "overlap code this reply already wrote outside the selection" end
-  return "overlap code this reply already wrote"
+local function conflict(job, block)
+  if target.here_label(job.target) ~= "selection" then return "overlap code this reply already wrote" end
+  if block and block.dest.kind == "here" then return "overlap the selection, which an earlier block already replaced" end
+  return "overlap code this reply already wrote outside the selection"
 end
 
----@param job   agent.gen.Job
----@param block agent.gen.Block
----@return agent.gen.Conflict
-local function written_at(job, block)
-  if block.dest.kind == "here" and target.here_label(job.target) == "selection" then return "selection" end
-  return "elsewhere"
-end
-
----@param taker agent.gen.Taker
----@return agent.gen.Conflict
-local function taken_at(taker)
-  return taker.kind == "selection" and "selection" or "elsewhere"
-end
-
----@param job   agent.gen.Job
+---@param job   agent.gen.Placing
 ---@param st    agent.gen.BufState
 ---@param first integer
 ---@param last  integer inclusive
@@ -489,7 +538,7 @@ local function untaken_in(job, st, first, last)
 end
 
 --- The selection's rows, until a block has replaced them.
----@param job agent.gen.Job
+---@param job agent.gen.Placing
 ---@param buf integer
 ---@return { first: integer, last: integer }?
 local function open_selection(job, buf)
@@ -505,7 +554,7 @@ local NOTHING = { kind = "nothing" }
 local HERE = { kind = "here" }
 
 --- Rows `first`..`last` hold the selection, and may reach past it.
----@param job   agent.gen.Job
+---@param job   agent.gen.Placing
 ---@param st    agent.gen.BufState
 ---@param first integer
 ---@param last  integer inclusive
@@ -513,7 +562,7 @@ local HERE = { kind = "here" }
 ---@return agent.gen.Placement? placement, string? err
 local function replace_selection(job, st, first, last, label)
   local written = written_on(job, st.buf, first, last)
-  if written then return nil, ("%s %s"):format(label, conflict(job, written_at(job, written))) end
+  if written then return nil, ("%s %s"):format(label, conflict(job, written)) end
   return {
     room = replace_room(st.buf, first, last),
     landed = HERE,
@@ -522,18 +571,17 @@ local function replace_selection(job, st, first, last, label)
 end
 
 --- A block after one that deleted the selection goes where it was.
----@param job  agent.gen.Job
----@param prev agent.gen.Block
+---@param job  agent.gen.Placing
+---@param prev agent.gen.Region
 ---@return agent.gen.Room
 local function after_here(job, prev)
   local buf = job.buf
-  if prev.outcome == "deleted" and util.is_empty(buf) then return { kind = "inline", row = 0, col = 0 } end
-  if prev.outcome == "deleted" then return gap_room(buf, (util.pos(buf, job.ns, prev.start))) end
+  if deletes(prev) then return gap_room(buf, row_past(job, prev)) end
   local r, c = util.text_pos(buf, job.ns, prev.stop)
   return { kind = "split", row = r, col = c, after = prev.stop }
 end
 
----@param job agent.gen.Job
+---@param job agent.gen.Placing
 ---@param st  agent.gen.BufState
 ---@return agent.gen.Placement? placement, string? err
 local function place_here(job, st)
@@ -548,7 +596,7 @@ end
 
 --- A range over the selection replaces it, together with the range's lines
 --- outside it, as `@@ selection` would.
----@param job    agent.gen.Job
+---@param job    agent.gen.Placing
 ---@param st     agent.gen.BufState
 ---@param landed agent.gen.Dest
 ---@param from   integer 1-based line number as Claude saw it
@@ -558,20 +606,20 @@ local function replace_lines(job, st, landed, from, to)
   local lines = ("lines %d-%d"):format(from, to)
   if from > to then return nil, lines .. " are backwards" end
   local taker = taken_by(st, from, to)
-  if taker then return nil, ("%s %s"):format(lines, conflict(job, taken_at(taker))) end
+  if taker then return nil, ("%s %s"):format(lines, conflict(job, taker)) end
   local first, last = row_of(job, st, from), row_of(job, st, to)
   if not (first and last) then return nil, ("%s aren't all in %s"):format(lines, vim.fs.basename(util.buf_name(st.buf))) end
-  if last < first then return nil, ("%s %s"):format(lines, conflict(job, "elsewhere")) end
+  if last < first then return nil, ("%s %s"):format(lines, conflict(job)) end
   local sel = open_selection(job, st.buf)
   if sel and first <= sel.last and sel.first <= last then
     return replace_selection(job, st, math.min(first, sel.first), math.max(last, sel.last), lines)
   end
   local written = written_on(job, st.buf, first, last)
-  if written then return nil, ("%s %s"):format(lines, conflict(job, written_at(job, written))) end
+  if written then return nil, ("%s %s"):format(lines, conflict(job, written)) end
   return { room = replace_room(st.buf, first, last), landed = landed, takes = { kind = "lines", first = from, last = to } }
 end
 
----@param job    agent.gen.Job
+---@param job    agent.gen.Placing
 ---@param st     agent.gen.BufState
 ---@param landed agent.gen.HereDest | agent.gen.AfterDest | agent.gen.AfterInDest | agent.gen.AppendDest | agent.gen.NewDest | agent.gen.ReplaceDest | agent.gen.ReplaceInDest
 ---@return agent.gen.Placement? placement, string? err
@@ -600,7 +648,7 @@ local function provenance(st, landed)
 end
 
 --- The split row joins the hunk of the block before it.
----@param job       agent.gen.Job
+---@param job       agent.gen.Placing
 ---@param st        agent.gen.BufState
 ---@param placement agent.gen.Placement
 ---@param note?     string
@@ -633,9 +681,9 @@ end
 local function claim_lines(st, region)
   local takes = region.takes
   if takes.kind == "lines" then
-    for line = takes.first, takes.last do st.replaced[line] = { kind = "lines", region = region } end
+    for line = takes.first, takes.last do st.replaced[line] = region end
   elseif takes.kind == "selection" then
-    for _, line in ipairs(takes.lines) do st.replaced[line] = { kind = "selection", region = region } end
+    for _, line in ipairs(takes.lines) do st.replaced[line] = region end
   end
 end
 
@@ -645,12 +693,36 @@ end
 local function give_back_lines(st, region)
   region.takes = NOTHING
   for line, taker in pairs(st.replaced) do
-    if taker.region == region then st.replaced[line] = nil end
+    if taker == region then st.replaced[line] = nil end
   end
 end
 
---- `new` lands as `append` on a file that has content.
----@param job   agent.gen.Job
+--- A new mark, as giving the old one another gravity where it is breaks
+--- Neovim's order of the marks there.
+---@param job    agent.gen.Placing
+---@param region agent.gen.Region
+---@param row    integer
+---@param col    integer
+---@param right  boolean its gravity: whether lines put in right above the block push it down
+local function move_start(job, region, row, col, right)
+  vim.api.nvim_buf_del_extmark(region.buf, job.ns, region.start)
+  region.start = vim.api.nvim_buf_set_extmark(region.buf, job.ns, row, col, { right_gravity = right, strict = false })
+end
+
+--- Lines deleted from right below `line` go below what is written after it.
+---@param job  agent.gen.Placing
+---@param st   agent.gen.BufState
+---@param line integer as Claude saw it
+---@param row  integer where that is written
+local function push_deleted(job, st, line, row)
+  for l, taker in pairs(st.replaced) do
+    if l > line and taker ~= st.replaced[line] and deletes(taker) and util.pos(st.buf, job.ns, taker.start) == row then
+      move_start(job, taker, row + 1, 0, false)
+    end
+  end
+end
+
+---@param job   agent.gen.Placing
 ---@param dest  agent.gen.Dest
 ---@param note? string
 ---@return agent.gen.Region? region, agent.gen.Hunk? hunk, string? err
@@ -665,6 +737,8 @@ function M.open_block(job, dest, note)
   if not hunk then return nil, nil, err end
   local buf = st.buf
   local row, col = writes_at(placement.room)
+  local line = after_line(placement.landed)
+  if line then push_deleted(job, st, line, row) end
   ---@type agent.gen.Region
   local region = {
     buf = buf,
@@ -679,7 +753,7 @@ function M.open_block(job, dest, note)
   return region, hunk
 end
 
----@param job    agent.gen.Job
+---@param job    agent.gen.Placing
 ---@param region agent.gen.Region
 ---@param hunk   agent.gen.Hunk
 ---@param text   string
@@ -701,25 +775,45 @@ end
 
 --- A block that took lines and wrote nothing deletes them, so the empty
 --- row left for it goes too.
----@param job    agent.gen.Job
+---@param job    agent.gen.Placing
 ---@param region agent.gen.Region
 ---@param hunk   agent.gen.Hunk
-function M.close(job, region, hunk)
-  ---@type agent.gen.Block
-  local block = vim.tbl_extend("error", region, {
-    outcome = deletes(region) and "deleted" or "wrote"
-  })
-  table.insert(job.regions, block)
-  if not vim.api.nvim_buf_is_loaded(block.buf) then return end
-  if block.outcome == "wrote" then
+local function settle(job, region, hunk)
+  local buf = region.buf
+  if not deletes(region) then
     hunks.settle(hunk)
     return
   end
   hunks.settle_removed(hunk, function ()
-    local row = util.pos(block.buf, job.ns, block.start)
-    if not hunks.has_row(hunk, row) or util.line(block.buf, row) ~= "" then return end
-    edit(job.bufs[block.buf], function () vim.api.nvim_buf_set_lines(block.buf, row, row + 1, false, {}) end)
+    local row = util.pos(buf, job.ns, region.start)
+    if not hunks.has_row(hunk, row) or util.line(buf, row) ~= "" then return end
+    edit(job.bufs[buf], function () vim.api.nvim_buf_set_lines(buf, row, row + 1, false, {}) end)
   end)
+end
+
+--- A block written right above the selection isn't part of it.
+---@param job    agent.gen.Placing
+---@param region agent.gen.Region
+local function keep_out_of_selection(job, region)
+  local t = job.target
+  local sel = open_selection(job, region.buf)
+  if t.kind ~= "replace" or not (sel and after_line(region.dest)) then return end
+  if util.pos(region.buf, job.ns, region.start) ~= sel.first then return end
+  target.start_at(region.buf, job.ns, t, row_past(job, region))
+end
+
+---@param job    agent.gen.Placing
+---@param region agent.gen.Region
+---@param hunk   agent.gen.Hunk
+function M.close(job, region, hunk)
+  local buf = region.buf
+  table.insert(job.regions, region)
+  if not vim.api.nvim_buf_is_loaded(buf) then return end
+  settle(job, region, hunk)
+  if deletes(region) then return end
+  local row, col = util.pos(buf, job.ns, region.start)
+  move_start(job, region, row, col, true)
+  keep_out_of_selection(job, region)
 end
 
 return M

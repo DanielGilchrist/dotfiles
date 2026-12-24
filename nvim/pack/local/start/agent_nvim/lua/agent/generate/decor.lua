@@ -17,14 +17,14 @@ local SIGN = "▎"
 ---@alias agent.gen.Chunk { [1]: string, [2]: string }
 
 --- Tabs become the spaces they take up from display column `col`, as
---- virtual lines show a tab as a single cell.
+--- virtual lines show a tab as a single cell, and a NUL what a buffer shows.
 ---@param text string
 ---@param col  integer
 ---@param ts   integer
 ---@return string text, integer col where it ends
 local function expand(text, col, ts)
   local out = {}
-  for piece, tab in text:gmatch("([^\t]*)(\t?)") do
+  for piece, tab in text:gsub("%z", "^@"):gmatch("([^\t]*)(\t?)") do
     table.insert(out, piece)
     col = col + vim.fn.strdisplaywidth(piece)
     if tab ~= "" then
