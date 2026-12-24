@@ -27,38 +27,47 @@ function M.wrap(text, width)
   return out
 end
 
----@param comment agent.review.Comment
+---@class agent.review.Located
+---@field comment agent.review.Comment
+---@field place   agent.review.Place
+
+---@param path  string
+---@param place agent.review.Place
 ---@return string
-function M.location(comment)
-  local anchor = comment.anchor
-  if anchor.kind == "file" then return comment.path .. " (whole file)" end
-  if #anchor.code < 2 then return ("%s:%d"):format(comment.path, anchor.lnum) end
-  return ("%s:%d-%d"):format(comment.path, anchor.lnum, anchor.lnum + #anchor.code - 1)
+function M.location(path, place)
+  if place.kind == "file" then return path .. " (whole file)" end
+  local lines = place.last > place.lnum and ("%d-%d"):format(place.lnum, place.last) or place.lnum
+  return ("%s:%s%s"):format(path, lines, place.kind == "outdated" and " (outdated)" or "")
 end
 
----@param comment agent.review.Comment
+---@param located agent.review.Located
 ---@return string
-function M.body(comment)
+function M.body(located)
+  local comment = located.comment
   local anchor = comment.anchor
   if anchor.kind == "file" then return comment.text end
   local lines = { "```" .. comment.ft }
+  if located.place.kind == "outdated" then
+    table.insert(lines, 1, "This code has changed or is gone since the comment, so its line number is a guess. It was:\n")
+  end
   vim.list_extend(lines, anchor.code)
   vim.list_extend(lines, { "```", "", comment.text })
   return table.concat(lines, "\n")
 end
 
 --- What the agent reads, cut into pages.
----@param notes agent.review.Notes
+---@param comments agent.review.Located[]
+---@param message  string?
 ---@return string[]
-function M.pages(notes)
+function M.pages(comments, message)
   local intro = M.HEADING .. "\n\n"
-  if notes.message then intro = intro .. "## Overview\n\n" .. notes.message .. "\n\n" end
+  if message then intro = intro .. "## Overview\n\n" .. message .. "\n\n" end
   intro = intro .. "Notes on your recent changes. Please work through each one.\n"
   local pages = {}
-  for i, comment in ipairs(notes.comments) do
-    pages[i] = ("## %d. %s\n\n%s\n"):format(i, M.location(comment), M.body(comment))
+  for i, located in ipairs(comments) do
+    pages[i] = ("## %d. %s\n\n%s\n"):format(i, M.location(located.comment.path, located.place), M.body(located))
   end
-  if notes.message or #pages == 0 then return vim.list_extend({ intro }, pages) end
+  if message or #pages == 0 then return vim.list_extend({ intro }, pages) end
   pages[1] = M.join({ intro, pages[1] })
   return pages
 end

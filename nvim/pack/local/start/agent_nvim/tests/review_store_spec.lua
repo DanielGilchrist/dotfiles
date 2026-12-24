@@ -56,9 +56,22 @@ local SAVED = {
   comments = {
     { path = "ü.txt", ft = "", text = "why?", anchor = { kind = "file" } },
     { path = "a.lua", ft = "lua", text = "x\ny", anchor = { kind = "lines", lnum = 3, code = { "\tone \"1\"", "", "\255\n" } } },
-    { path = "..a", ft = "lua", text = "x", anchor = { kind = "lines", lnum = 1, code = { "" } } }
+    { path = "..a", ft = "lua", text = "x", anchor = { kind = "lines", lnum = 1, code = { "" } } },
+    {
+      path = "b.lua",
+      ft = "lua",
+      text = "x",
+      anchor = { kind = "lines", lnum = 2, code = { "b" }, around = { before = { "\ta" }, after = {}, alone = true } }
+    }
   }
 }
+
+---@param fields table
+---@return string
+local function with(fields)
+  local saved = { base = { kind = "working" }, reviewed = {}, comments = {} }
+  return vim.json.encode(vim.tbl_extend("force", saved, fields))
+end
 
 test("what is saved is read back the same", function ()
   t.eq({ store.write(ROOT, SAVED) }, { true })
@@ -72,10 +85,10 @@ end)
 
 test("a review is found until it is cleared", function (path)
   t.eq(store.read(ROOT), { kind = "none" })
-  t.eq({ store.clear(ROOT) }, { true })
+  t.eq({ store.clear(ROOT) }, { {} })
   store.write(ROOT, SAVED)
   t.eq(beside(path), { "%some%repo.json" })
-  t.eq({ store.clear(ROOT) }, { true })
+  t.eq({ store.clear(ROOT) }, { {} })
   t.eq(store.read(ROOT), { kind = "none" })
 end)
 
@@ -155,7 +168,7 @@ test("a review is moved to the new format, its old file kept out of the way", fu
   t.eq(beside(path), { "%some%repo.json" })
   t.eq(beside(unversioned_path), { "kept", "v2" })
   t.eq(text_in(kept(unversioned_path)), before)
-  t.eq({ store.clear(ROOT) }, { true })
+  t.eq({ store.clear(ROOT) }, { {} })
   t.eq(store.read(ROOT), { kind = "none" })
 end)
 
@@ -175,9 +188,111 @@ test("what an older version saves later is neither read nor deleted, and mention
   t.eq(store.read(ROOT), { kind = "saved", saved = SAVED })
   store.write(ROOT, { base = { kind = "working" }, reviewed = {}, comments = {} })
   t.eq(text_in(unversioned_path), late)
-  t.eq({ store.clear(ROOT) }, { true, kept(unversioned_path) })
+  t.eq({ store.clear(ROOT) }, { { older = kept(unversioned_path) } })
   t.eq(store.read(ROOT), { kind = "none" })
   t.eq(text_in(kept(unversioned_path)), late)
+end)
+
+---@param message string
+---@param lnum?   integer
+---@return agent.review.Saved
+local function saying(message, lnum)
+  return {
+    base = { kind = "working" },
+    reviewed = {},
+    message = message,
+    comments = { { path = "a.lua", ft = "lua", text = "x", anchor = { kind = "lines", lnum = lnum or 1, code = { "x" } } } }
+  }
+end
+
+test("what another Neovim saved meanwhile is moved aside, and mentioned", function (path)
+  store.read(ROOT)
+  t.eq({ store.write(ROOT, SAVED) }, { true })
+  local theirs = with({ message = "theirs" })
+  put(path, theirs)
+  local mine = saying("mine")
+  t.eq({ store.write(ROOT, mine) }, { true, kept(path) })
+  t.eq(text_in(kept(path)), theirs)
+  t.eq(store.read(ROOT), { kind = "saved", saved = mine })
+  t.eq({ store.write(ROOT, mine) }, { true })
+end)
+
+test("what another Neovim saved meanwhile isn't deleted", function (path)
+  store.write(ROOT, SAVED)
+  local theirs = with({ message = "theirs" })
+  put(path, theirs)
+  t.eq({ store.clear(ROOT) }, { { others = path } })
+  t.eq(text_in(path), theirs)
+end)
+
+--- The store of another Neovim.
+---@return AgentReviewStore
+local function another()
+  return dofile(vim.api.nvim_get_runtime_file("lua/agent/review/store.lua", false)[1])
+end
+
+test("Neovims saving in turn keep the last save of each", function (path)
+  local stores = { store, another(), another() }
+  for turn = 1, 4 do
+    for i, each in ipairs(stores) do t.eq(each.write(ROOT, saying(i .. " in turn " .. turn)), true) end
+  end
+  local kept_messages = {}
+  for name in vim.fs.dir(vim.fs.dirname(path)) do
+    local file = vim.fs.dirname(path) .. "/" .. name .. "/" .. vim.fs.basename(path)
+    if vim.startswith(name, "kept") then table.insert(kept_messages, vim.json.decode(text_in(file)).message) end
+  end
+  table.sort(kept_messages)
+  t.eq(kept_messages, { "1 in turn 4", "2 in turn 4", "3 in turn 3" })
+  t.eq(store.read(ROOT), { kind = "saved", saved = saying("3 in turn 4") })
+end)
+
+test("a save that only says where the comments are now isn't another review", function (path)
+  store.write(ROOT, saying("same", 1))
+  local theirs = another()
+  theirs.read(ROOT)
+  t.eq({ theirs.write(ROOT, saying("same", 5)) }, { true })
+  t.eq({ store.write(ROOT, saying("same", 9)) }, { true })
+  t.eq(beside(path), { "%some%repo.json" })
+  t.eq({ theirs.clear(ROOT) }, { {} })
+end)
+
+test("a review another Neovim ended is saved again only with something new in it", function (path)
+  store.write(ROOT, saying("mine"))
+  another().read(ROOT)
+  vim.fn.delete(path)
+  t.eq({ store.write(ROOT, saying("mine", 7)) }, { true })
+  t.eq(store.read(ROOT), { kind = "none" })
+  store.write(ROOT, saying("mine"))
+  vim.fn.delete(path)
+  store.write(ROOT, saying("mine, and more"))
+  t.eq(store.read(ROOT), { kind = "saved", saved = saying("mine, and more") })
+end)
+
+test("a review another Neovim changed is saved over only with something new in it", function (path)
+  store.write(ROOT, saying("mine"))
+  local theirs = another()
+  theirs.read(ROOT)
+  theirs.write(ROOT, saying("theirs"))
+  t.eq({ store.write(ROOT, saying("mine", 7)) }, { true })
+  t.eq(beside(path), { "%some%repo.json" })
+  t.eq(store.read(ROOT), { kind = "saved", saved = saying("theirs") })
+  theirs.write(ROOT, saying("theirs again"))
+  t.eq({ store.write(ROOT, saying("mine, and more")) }, { true, h.must(vim.fn.glob(vim.fs.dirname(path) .. "/kept*/*", false, true)[1], "nothing is kept") })
+  t.eq(store.read(ROOT), { kind = "saved", saved = saying("mine, and more") })
+end)
+
+test("the same review can be started again after it was cleared", function ()
+  store.write(ROOT, SAVED)
+  store.clear(ROOT)
+  store.write(ROOT, SAVED)
+  t.eq(store.read(ROOT), { kind = "saved", saved = SAVED })
+end)
+
+test("a save by a Neovim with a strange name is kept beside the others", function (path)
+  local theirs = with({ by = "../../x" })
+  put(path, theirs)
+  t.eq({ store.write(ROOT, SAVED) }, { true, kept(path) })
+  t.eq(text_in(kept(path)), theirs)
 end)
 
 for _, length in ipairs({ 241, 250 }) do
@@ -187,18 +302,11 @@ for _, length in ipairs({ 241, 250 }) do
     t.eq(store.read(root), { kind = "saved", saved = SAVED })
     local late = vim.fs.dirname(unversioned_path) .. "/" .. root:gsub("/", "%%") .. ".json"
     put(late, "late")
-    t.eq({ store.clear(root) }, { true, kept(late) })
+    t.eq({ store.clear(root) }, { { older = kept(late) } })
   end)
 end
 
 local COMMENT = { path = "a", ft = "", text = "x", anchor = { kind = "lines", lnum = 1, code = { "x" } } }
-
----@param fields table
----@return string
-local function with(fields)
-  local saved = { base = { kind = "working" }, reviewed = {}, comments = {} }
-  return vim.json.encode(vim.tbl_extend("force", saved, fields))
-end
 
 ---@param fields table
 ---@return string
@@ -219,6 +327,7 @@ for _, case in ipairs({
   { with_comment({ anchor = { kind = "lines", lnum = 0, code = { "x" } } }), "comments[2].anchor.lnum isn't a line number" },
   { with_comment({ anchor = { kind = "lines", lnum = 1.5, code = { "x" } } }), "comments[2].anchor.lnum isn't a line number" },
   { with_comment({ anchor = { kind = "lines", lnum = 1, code = { 1 } } }), "comments[2].anchor.code[1] isn't a string" },
+  { with_comment({ anchor = { kind = "lines", lnum = 1, code = { "x" }, around = { before = {} } } }), "comments[2].anchor.around.after isn't a table" },
   { "[]", "base isn't a table" },
   { with({}):sub(1, 40) },
   { "" }

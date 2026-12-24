@@ -65,6 +65,15 @@ local function git_line(root, ...)
   return nil, why
 end
 
+--- The toplevel of the repository `dir` is in.
+---@async
+---@param dir string
+---@return_overload string
+---@return_overload nil, string
+function M.root(dir)
+  return git_line(dir, "rev-parse", "--show-toplevel")
+end
+
 ---@param out string
 ---@return string[] ordered with "origin" first
 local function parse_remotes(out)

@@ -24,10 +24,16 @@ local M = {}
 ---@class agent.review.WholeFile
 ---@field kind "file"
 
+---@class agent.review.Around
+---@field before string[] The nearest lines above
+---@field after  string[] The nearest lines below
+---@field alone? boolean  Whether there were no other lines like the code, nil when saved before it was kept
+
 ---@class agent.review.Lines
----@field kind "lines"
----@field lnum integer
----@field code string[] The lines as they were when commented on
+---@field kind    "lines"
+---@field lnum    integer
+---@field code    string[] The lines as they were when commented on
+---@field around? agent.review.Around Nil when saved before it was kept
 
 ---@class agent.review.Comment
 ---@field path   string Relative to the repository
@@ -124,6 +130,19 @@ end
 
 ---@param value unknown
 ---@param what  string
+---@return agent.review.Around?
+local function around_in(value, what)
+  if value == nil then return nil end
+  local raw = table_in(value, what)
+  return {
+    before = list_in(raw.before, what .. ".before", string_in),
+    after = list_in(raw.after, what .. ".after", string_in),
+    alone = raw.alone == true or nil
+  }
+end
+
+---@param value unknown
+---@param what  string
 ---@return agent.review.WholeFile | agent.review.Lines
 local function anchor_in(value, what)
   local raw = table_in(value, what)
@@ -132,7 +151,8 @@ local function anchor_in(value, what)
   return {
     kind = "lines",
     lnum = line_in(raw.lnum, what .. ".lnum"),
-    code = list_in(raw.code, what .. ".code", string_in)
+    code = list_in(raw.code, what .. ".code", string_in),
+    around = around_in(raw.around, what .. ".around")
   }
 end
 
@@ -221,14 +241,33 @@ local function unversioned_format(raw)
   }
 end
 
+--- Tells the saves of this Neovim from those of others.
+local OWN = ("%d-%d"):format(vim.uv.os_getpid(), vim.uv.hrtime())
+
 ---@param saved agent.review.Saved
 ---@return string
 local function encode(saved)
   return vim.json.encode({
+    by = OWN,
     base = saved.base,
     reviewed = saved.reviewed,
     comments = saved.comments,
     message = saved.message
+  }, { sort_keys = true })
+end
+
+--- What the user put in a review. Where its comments are now is left out,
+--- since each Neovim finds that out by itself.
+---@param saved agent.review.Saved
+---@return string
+local function written_in(saved)
+  return vim.json.encode({
+    base = saved.base,
+    reviewed = saved.reviewed,
+    message = saved.message,
+    comments = vim.tbl_map(function (comment)
+      return { comment.path, comment.text, comment.anchor.code or comment.anchor.kind }
+    end, saved.comments)
   }, { sort_keys = true })
 end
 
@@ -256,23 +295,35 @@ end
 ---@param path   string
 ---@param format fun(raw: table): agent.review.Saved
 ---@return agent.review.NotFound | agent.review.Readable | agent.review.Unreadable found
----@return string? text
+---@return string? by The Neovim that saved it
 local function load(path, format)
   local text, why = contents(path)
   if not text then
     if not why then return { kind = "none" } end
     return { kind = "unreadable", path = path, why = why }
   end
-  local ok, saved = pcall(function () return format(table_in(vim.json.decode(text), "the review")) end)
-  if not ok then return { kind = "unreadable", path = path, why = tostring(saved) }, text end
-  return { kind = "saved", saved = saved }, text
+  ---@type string?
+  local by
+  local ok, saved = pcall(function ()
+    local raw = table_in(vim.json.decode(text), "the review")
+    if is.string(raw.by) then by = raw.by:match("^[%d-]+$") end
+    return format(raw)
+  end)
+  if not ok then return { kind = "unreadable", path = path, why = tostring(saved) } end
+  return { kind = "saved", saved = saved }, by
 end
+
+--- What was written in each review when this Neovim last read or saved it, to
+--- notice when another Neovim reviewing the same repository changes it.
+---@type table<string, string?>
+local known = {}
 
 ---@param root string
 ---@return agent.review.NotFound | agent.review.Readable | agent.review.Unreadable
 function M.read(root)
   local path, unversioned = paths_of(root)
   local found = load(path, current_format)
+  known[path] = found.kind == "saved" and written_in(found.saved) or nil
   if found.kind ~= "none" then return found end
   return (load(unversioned, unversioned_format))
 end
@@ -286,15 +337,17 @@ local function make_directory(path)
   return false, tostring(why)
 end
 
---- Moves a file into a directory beside it, where nothing reads or replaces it.
+--- Moves a file into a directory beside it, where nothing reads it. Only a
+--- later save by the same Neovim replaces it there.
 ---@param path string
+---@param by?  string The Neovim that saved it
 ---@return_overload true, string? target Nil when there was no file
 ---@return_overload false, string
-local function set_aside(path)
+local function set_aside(path, by)
   if not vim.uv.fs_lstat(path) then return true end
   local dir, name = vim.fs.dirname(path) .. "/kept", vim.fs.basename(path)
-  local target, n = dir .. "/" .. name, 1
-  while vim.uv.fs_lstat(target) do
+  local target, n = ("%s%s/%s"):format(dir, by and "-" .. by or "", name), 1
+  while not by and vim.uv.fs_lstat(target) do
     n = n + 1
     target = ("%s%d/%s"):format(dir, n, name)
   end
@@ -329,35 +382,64 @@ local function replace(path, text)
   return false, why
 end
 
+--- Saves a review, unless another Neovim ended or changed it and nothing was
+--- written in it here since.
 ---@param root  string
 ---@param saved agent.review.Saved
----@return_overload true
+---@return_overload true, string? kept Where a review another Neovim saved meanwhile went
 ---@return_overload false, string
 function M.write(root, saved)
   local path, unversioned = paths_of(root)
-  local text = encode(saved)
-  local found, before = load(path, current_format)
-  if before == text then return true end
-  if found.kind == "unreadable" then
-    local moved, why = set_aside(path)
-    if not moved then return false, why end
+  local text, written = encode(saved), written_in(saved)
+  local found, by = load(path, current_format)
+  local theirs = found.kind == "saved" and written_in(found.saved)
+  if known[path] == written and (found.kind == "none" or theirs and theirs ~= written) then return true end
+  if found.kind == "saved" and encode(found.saved) == text then
+    known[path] = written
+    return true
+  end
+  local others = theirs and theirs ~= known[path] and theirs ~= written
+  ---@type string?
+  local kept
+  if others or found.kind == "unreadable" then
+    local moved, where = set_aside(path, by)
+    if not moved then return false, where end
+    if others then kept = where end
   end
   local made, unmade = make_directory(vim.fs.dirname(path))
   if not made then return false, unmade end
   local replaced, why = replace(path, text)
   if not replaced then return false, why end
+  known[path] = written
   if found.kind == "none" then set_aside(unversioned) end
-  return true
+  return true, kept
 end
 
+---@class agent.review.Left Reviews that others saved, by where they are now
+---@field older?  string By an older version of this plugin
+---@field others? string By another Neovim
+
+--- Deletes the saved review, unless another Neovim has saved its own there.
 ---@param root string
----@return_overload true, string? kept Where a review saved by an older version went
----@return_overload false, string
+---@return_overload agent.review.Left
+---@return_overload nil, string
 function M.clear(root)
   local path, unversioned = paths_of(root)
-  local gone, why, code = vim.uv.fs_unlink(path)
-  if not gone and code ~= "ENOENT" then return false, why end
-  return set_aside(unversioned)
+  ---@type agent.review.Left
+  local left = {}
+  local found = load(path, current_format)
+  local own = found.kind == "saved" and written_in(found.saved) == known[path]
+  known[path] = nil
+  if found.kind ~= "none" and not own then
+    left.others = path
+  else
+    local gone, why, code = vim.uv.fs_unlink(path)
+    if not gone and code ~= "ENOENT" then return nil, why end
+  end
+  local moved, where = set_aside(unversioned)
+  if not moved then return nil, where end
+  left.older = where
+  return left
 end
 
 return M

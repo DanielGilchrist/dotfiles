@@ -1,6 +1,8 @@
 local t = require("t")
 local h = require("helpers")
 local repos = require("review_repo")
+local unified = require("review_unified")
+local file_utils = require("utils.file")
 
 local notes = vim.api.nvim_create_namespace("agent_review")
 
@@ -10,7 +12,6 @@ local notes = vim.api.nvim_create_namespace("agent_review")
 ---@field saved_at string Where a review is saved
 ---@field saved_at_before string Where one was before the format had a version
 ---@field pickers  table[]
----@field unified  string[] The arguments of each :Unified
 ---@field sent     string[]
 ---@field outcome  { value: agent.Outcome }
 ---@field choose   table<string, string> What to pick at a question, by its prompt's start
@@ -42,6 +43,7 @@ end
 --- Reads the modules again, as a new Neovim would.
 ---@return AgentReview
 local function load_review()
+  package.loaded["agent.review.store"] = nil
   package.loaded["agent.review.delivery"] = nil
   package.loaded["agent.review"] = nil
   return require("agent.review")
@@ -72,7 +74,6 @@ local function test(what, make, fn)
       saved_at = data .. "/agent_review/v2/" .. repo.root:gsub("/", "%%") .. ".json",
       saved_at_before = data .. "/agent_review/" .. repo.root:gsub("/", "%%") .. ".json",
       pickers = {},
-      unified = {},
       sent = sent,
       outcome = outcome,
       choose = {},
@@ -87,8 +88,7 @@ local function test(what, make, fn)
       end,
       preview = { cmd = function (cmd) a.preview = cmd end }
     })
-    vim.api.nvim_create_user_command("Unified", function (opts) table.insert(a.unified, opts.args) end, { nargs = "*", force = true })
-    h.replace(package.loaded, "unified.diff", { show = function () return false end })
+    h.replace(vim.api, "nvim_echo", function () end)
     h.replace(vim.ui, "select", function (items, opts, on_choice)
       local options = vim.tbl_map(opts.format_item or tostring, items)
       table.insert(a.asked, { prompt = opts.prompt, options = options })
@@ -123,12 +123,17 @@ local function comment(a, first, last, text)
   answer(text)
 end
 
+---@param a tests.Review
+local function started(a)
+  eventually("no review started", function () return a.review.status() ~= "" end)
+end
+
 ---@param a    tests.Review
 ---@param mode string
 local function start(a, mode)
   a.choose["Review mode:"] = mode
   a.review.start()
-  t.ok(a.review.status() ~= "", "no review started: " .. vim.inspect(h.notified))
+  started(a)
 end
 
 ---@param a    tests.Review
@@ -155,6 +160,14 @@ end
 ---@return string[]
 local function messages()
   return vim.tbl_map(function (note) return note.level .. ": " .. note.msg end, h.notified)
+end
+
+--- Presses the key that starts a review, up to its `n`th question.
+---@param a tests.Review
+---@param n integer
+local function start_asking(a, n)
+  a.review.start()
+  eventually("never asked", function () return #a.asked == n end)
 end
 
 ---@param message string
@@ -279,12 +292,13 @@ test("a branch is compared with where it left main, and trunk isn't offered that
       options = { "Branch (all commits since main)", "Working tree (uncommitted changes)", "Since a commit…" }
     }
   })
-  t.eq(a.unified, { fork })
+  t.eq(unified.base(), fork)
   told(("info: reviewing vs main (%s)"):format(fork:sub(1, 8)))
   t.eq(changed(a), { "  src/b.lua  +1 -0" })
   a.review.reset()
   a.repo:git("checkout", "-q", "main")
-  a.review.start()
+  a.choose = {}
+  start_asking(a, 2)
   t.eq(h.must(a.asked[2], "not asked").options, { "Working tree (uncommitted changes)", "Since a commit…" })
 end)
 
@@ -296,8 +310,7 @@ test("a commit can be picked to compare with", on_a_branch, function (a)
   t.eq(#opts.items, 2)
   t.ok(opts.items[1].text:match("^%x+ two$"), opts.items[1].text)
   opts.confirm({ close = function () end }, opts.items[2])
-  h.flush()
-  t.ok(a.review.status() ~= "", "no review started")
+  started(a)
   t.eq(changed(a), { "  src/b.lua  +1 -0" })
 end)
 
@@ -358,6 +371,7 @@ test("a review saved by the version before resumes with everything in it", on_a_
   open(a, "src/a.lua")
   a.choose["Resume"] = "resume"
   a.review.start()
+  started(a)
   t.eq(h.must(a.asked[1], "not asked").prompt, "Resume review? 3 comment(s), 1 file(s) marked")
   told("info: resumed review (3 comment(s))")
   t.eq(changed(a), { "✓ src/b.lua  +1 -0" })
@@ -376,7 +390,7 @@ local function resume_after_kill(a)
   vim.cmd.edit(vim.fn.fnameescape(path))
   a.choose["Resume"] = "resume"
   a.review.start()
-  t.ok(a.review.status() ~= "", "nothing to resume")
+  started(a)
 end
 
 ---@param a tests.Review
@@ -461,7 +475,7 @@ test("a saved review that can't be read is reported and kept", ten_lines, functi
   saved_before(a, { comments = { broken, OLD_COMMENTS[2] } })
   local before = vim.fn.readfile(a.saved_at_before)
   open(a, "src/a.lua")
-  a.review.start()
+  start_asking(a, 1)
   t.eq(messages(), {
     "warn: the saved review can't be read: comments[1].lnum isn't a line number. A new one moves it to a directory beside it called kept:\n" .. a.saved_at_before
   })
@@ -474,9 +488,10 @@ test("a saved review outlives choosing to start fresh, until there is a new one"
   saved_before(a, { comments = OLD_COMMENTS })
   open(a, "src/a.lua")
   a.choose["Resume"] = "start fresh"
-  a.review.start()
+  start_asking(a, 2)
   a.choose["Resume"] = "resume"
   a.review.start()
+  started(a)
   t.eq(#listed(a), 3)
 end)
 
@@ -484,36 +499,28 @@ test("a review whose base is gone keeps its comments and asks for another", ten_
   saved_before(a, { base = ("deadbeef"):rep(5), comments = OLD_COMMENTS, message = "look at\nthis" })
   open(a, "src/a.lua")
   a.choose["Resume"] = "resume"
-  a.review.start()
+  start_asking(a, 2)
   t.eq(a.review.status(), "")
   told("warn: can't compare with deadbeef any more, pick something else. 3 comment(s) are kept.\nfatal: Needed a single revision")
-  a.choose["Review mode:"] = "Working tree"
-  a.review.start()
-  t.eq(a.unified, { "HEAD" })
+  start(a, "Working tree")
+  t.eq(unified.base(), "HEAD")
   t.eq(#listed(a), 3)
   send(a)
   t.eq(read_by_agent(a), MARKDOWN)
 end)
 
 test("a branch that is rebased is compared with where it leaves main now", on_a_branch, function (a)
-  local refreshed = {}
-  h.replace(package.loaded, "unified.diff", { show = function () return true end })
-  h.replace(package.loaded, "unified.state", { set_commit_base = function (rev) table.insert(refreshed, "base " .. rev) end })
-  h.replace(package.loaded, "unified.utils.async", { run = function (fn) fn() end })
-  h.replace(package.loaded, "unified.git", {
-    show_git_diff_against_commit = function (rev) table.insert(refreshed, "diff " .. rev) end
-  })
   open(a, "src/a.lua")
   start(a, "Branch")
   t.eq(changed(a), { "  src/b.lua  +1 -0" })
   a.repo:git("checkout", "-q", "main")
-  a.repo:write("src/c.lua", "c\n")
+  a.repo:write("src/a.lua", "line 0\n" .. table.concat(vim.fn.readfile(a.repo.root .. "/src/a.lua"), "\n") .. "\n")
   local main = a.repo:commit("three")
   a.repo:git("checkout", "-q", "topic")
   a.repo:git("rebase", "-q", "main")
   a.review.changed_files()
-  eventually("not compared again", function () return #refreshed == 2 end)
-  t.eq(refreshed, { "base " .. main, "diff " .. main })
+  eventually("not compared again", function () return unified.base() == main end)
+  eventually("not shown again", function () return unified.marks(0) > 0 end)
   t.eq(changed(a), { "  src/b.lua  +1 -0" })
 end)
 
@@ -630,4 +637,586 @@ test("saving an empty message clears it", ten_lines, function (a)
   resume_after_kill(a)
   a.review.set_message()
   t.eq(h.lines(0), { "" })
+end)
+
+local written = 0
+
+--- What an agent does to a file while it is open.
+---@param a     tests.Review
+---@param lines string[]
+local function rewrite(a, lines)
+  a.repo:write("src/a.lua", table.concat(lines, "\n") .. "\n")
+  written = written + 1
+  local later = os.time() + 5 * written
+  vim.uv.fs_utime(a.repo.root .. "/src/a.lua", later, later)
+end
+
+local function reload()
+  h.replace(vim.o, "autoread", true)
+  vim.cmd("silent checktime")
+end
+
+---@param a     tests.Review
+---@param first integer
+---@param last  integer
+---@param new   string[]
+---@return string[] lines of the file with those replaced
+local function with(a, first, last, new)
+  local lines = vim.fn.readfile(a.repo.root .. "/src/a.lua")
+  local out = vim.list_slice(lines, 1, first - 1)
+  vim.list_extend(out, new)
+  return vim.list_extend(out, lines, last + 1)
+end
+
+---@param a tests.Review
+---@return integer lnum of the first comment, as saved
+local function saved_lnum(a)
+  return vim.json.decode(table.concat(vim.fn.readfile(a.saved_at))).comments[1].anchor.lnum
+end
+
+---@return string the first line of the first comment shown in the current buffer
+local function shown()
+  local mark = h.must(h.extmarks(0, notes)[1], "no comment is shown")
+  local line = h.must(h.must(mark[4].virt_lines, "no text is shown")[1], "no text is shown")
+  return h.must(line[1], "no text is shown")[1]
+end
+
+test("a comment follows its code when an agent writes above it", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 8, "rename")
+  rewrite(a, with(a, 1, 1, { "new", "newer", "newest" }))
+  reload()
+  t.eq(marked(), { 9 })
+  t.eq(saved_lnum(a), 9)
+  rewrite(a, with(a, 1, 5, {}))
+  reload()
+  t.eq(listed(a), { "src/a.lua:4-5  rename" })
+  send(a)
+  t.ok(read_by_agent(a):find("## 1. src/a.lua:4-5\n\n```\nline 7\nline 8\n```", 1, true), read_by_agent(a))
+end)
+
+test("a comment whose code an agent changes says so, to the agent too", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  rewrite(a, with(a, 1, 7, { "new", "line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "changed" }))
+  reload()
+  t.eq(shown(), "  ▌ (outdated) rename")
+  t.eq(listed(a), { "src/a.lua:8 (outdated)  rename" })
+  h.cursor(8)
+  a.review.edit_comment()
+  answer("drop")
+  a.review.submit()
+  local page = h.must(previewed()[1], "no page")
+  vim.cmd("close")
+  t.ok(page:find("## 1. src/a.lua:8 (outdated)\n\nThis code has changed or is gone since the comment, so its line number is a guess. It was:\n\n```\nline 7\n```\n\ndrop", 1, true), page)
+  rewrite(a, with(a, 8, 8, { "line 7" }))
+  reload()
+  t.eq(shown(), "  ▌ drop")
+end)
+
+test("a comment on a file that isn't open is sent where its code is", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.cmd("bdelete")
+  rewrite(a, with(a, 1, 1, { "new", "newer" }))
+  t.eq(listed(a), { "src/a.lua:8  rename" })
+  vim.fn.delete(a.repo.root .. "/src/a.lua")
+  t.eq(listed(a), { "src/a.lua:8 (outdated)  rename" })
+end)
+
+test("a review resumes on code that moved meanwhile", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  rewrite(a, with(a, 1, 1, { "new", "newer" }))
+  resume_after_kill(a)
+  t.eq(marked(), { 8 })
+  t.eq(saved_lnum(a), 8)
+end)
+
+---@return tests.Repo repo with twelve items that only differ by a name, of which there are three
+local function repetitive()
+  local repo = repos.new()
+  local lines = {}
+  for i = 1, 12 do vim.list_extend(lines, { "- name: item" .. i % 3, "  enabled: true", "  retries: 3", "  tags:", "    - a", "" }) end
+  repo:write("src/a.lua", table.concat(lines, "\n") .. "\n")
+  repo:commit("one")
+  return repo
+end
+
+test("a comment whose block an agent deletes isn't moved to the next one", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 27, 27, "too few")
+  local before = vim.fn.readfile(a.saved_at)
+  local lines = vim.fn.readfile(a.repo.root .. "/src/a.lua")
+  rewrite(a, with(a, 25, 30, {}))
+  reload()
+  t.eq(shown(), "  ▌ (outdated) too few")
+  a.review.toggle_reviewed()
+  a.review.toggle_reviewed()
+  t.eq(vim.fn.readfile(a.saved_at), before)
+  rewrite(a, lines)
+  reload()
+  t.eq(listed(a), { "src/a.lua:27  too few" })
+end)
+
+test("a comment is where it was after another branch was checked out for a while", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 27, 27, "too few")
+  local lines = vim.fn.readfile(a.repo.root .. "/src/a.lua")
+  rewrite(a, { "# rewritten", "- name: only", "  retries: 3", "" })
+  reload()
+  t.eq(listed(a), { "src/a.lua:3 (outdated)  too few" })
+  rewrite(a, lines)
+  reload()
+  t.eq(listed(a), { "src/a.lua:27  too few" })
+end)
+
+test("a comment is where it was in unsaved lines after they were deleted for a while", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 9, 9, "too few")
+  local function changed_text() vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 }) end
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, vim.api.nvim_buf_get_lines(0, 0, 18, false))
+  changed_text()
+  t.eq(marked(), { 27 })
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, {})
+  changed_text()
+  t.eq(shown(), "  ▌ (outdated) too few")
+  vim.cmd("silent undo")
+  changed_text()
+  t.eq(shown(), "  ▌ too few")
+  t.eq(marked(), { 27 })
+end)
+
+test("a comment is where it is in the file after its buffer is wiped out unsaved", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 9, 9, "too few")
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, vim.api.nvim_buf_get_lines(0, 0, 18, false))
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+  t.eq(marked(), { 27 })
+  vim.cmd("silent bwipeout!")
+  open(a, "src/a.lua")
+  t.eq(marked(), { 9 })
+end)
+
+test("a guess is still a guess after the next change", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 27, 27, "too few")
+  vim.api.nvim_buf_set_lines(0, 18, 30, false, {})
+  for _ = 1, 3 do
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+    t.eq(shown(), "  ▌ (outdated) too few")
+  end
+end)
+
+local TWINS = {
+  "function M.first(list)",
+  "  local size = #list",
+  "  if size == 0 then",
+  "    return nil",
+  "  end",
+  "  return list[1]",
+  "end",
+  "",
+  "function M.find(list, wanted)",
+  "  local found = list[wanted]",
+  "  if not found then",
+  "    return nil",
+  "  end",
+  "  return found.value",
+  "end"
+}
+
+---@return tests.Repo repo with two functions that both return nil
+local function twins()
+  local repo = repos.new()
+  repo:write("src/a.lua", table.concat(TWINS, "\n") .. "\n")
+  repo:commit("one")
+  return repo
+end
+
+test("a comment on a line with an equal one follows it when an agent writes above and beside it", twins, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 12, 12, "raise")
+  rewrite(a, with(a, 12, 11, { "    log(wanted)", "    count()" }))
+  reload()
+  t.eq({ shown(), marked() }, { "  ▌ raise", { 14 } })
+  vim.cmd("bdelete")
+  rewrite(a, with(a, 1, 0, { "local M = {}", "" }))
+  t.eq(listed(a), { "src/a.lua:16  raise" })
+  rewrite(a, with(a, 16, 15, { "    more()" }))
+  t.eq(listed(a), { "src/a.lua:17  raise" })
+end)
+
+test("a comment on a line with an equal one follows it through one change after another", twins, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 12, 12, "raise")
+  rewrite(a, with(a, 11, 11, { "  if found == nil then" }))
+  reload()
+  rewrite(a, with(a, 13, 15, { "  else", "    return found.value", "  end", "end" }))
+  reload()
+  t.eq({ shown(), marked() }, { "  ▌ raise", { 12 } })
+end)
+
+test("a comment on a line with an equal one follows it while lines are typed beside it", twins, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 12, 12, "raise")
+  for lnum = 13, 15 do
+    vim.api.nvim_buf_set_lines(0, 11, 11, false, { "    log(wanted)" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+    t.eq({ shown(), marked() }, { "  ▌ raise", { lnum } })
+  end
+end)
+
+test("a comment whose code is changed and moved is found again where it would be", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 1, 1, "why?")
+  comment(a, 27, 27, "too few")
+  rewrite(a, with(a, 27, 27, { "  retries: 5" }))
+  reload()
+  t.eq(listed(a), { "src/a.lua:1  why?", "src/a.lua:27 (outdated)  too few" })
+  rewrite(a, with(a, 7, 6, { "# one", "# two" }))
+  reload()
+  rewrite(a, with(a, 29, 29, { "  retries: 3" }))
+  reload()
+  t.eq(listed(a), { "src/a.lua:1  why?", "src/a.lua:29  too few" })
+end)
+
+test("a comment isn't on the only copy left of code that was deleted", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "drop this")
+  rewrite(a, { "x", "line 7", "y", "line 7", "z" })
+  reload()
+  t.eq(vim.json.decode(table.concat(vim.fn.readfile(a.saved_at))).comments[1].anchor.around.alone, nil)
+  rewrite(a, { "x", "line 7", "y", "z" })
+  reload()
+  t.eq(shown(), "  ▌ (outdated) drop this")
+end)
+
+test("the sign is where the list says when every line was replaced", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 27, 27, "too few")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.list_extend({ "# new" }, h.lines(0)))
+  t.eq(listed(a), { "src/a.lua:28  too few" })
+  t.eq({ shown(), marked() }, { "  ▌ too few", { 28 } })
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "x", "  retries: 3" })
+  t.eq(listed(a), { "src/a.lua:2 (outdated)  too few" })
+  t.eq({ shown(), marked() }, { "  ▌ (outdated) too few", { 2 } })
+end)
+
+test("lines that only move with what was typed aren't saved as moved", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, { "new" })
+  vim.cmd("hide enew")
+  open(a, "src/a.lua")
+  a.review.toggle_reviewed()
+  t.eq(marked(), { 8 })
+  t.eq(saved_lnum(a), 7)
+end)
+
+test("what a comment is recognised by stays as it was when only its code is", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  local lines = vim.fn.readfile(a.repo.root .. "/src/a.lua")
+  local before = vim.json.decode(table.concat(vim.fn.readfile(a.saved_at))).comments[1].anchor.around
+  rewrite(a, { "x", "line 7", "y" })
+  reload()
+  t.eq(marked(), { 2 })
+  t.eq(vim.json.decode(table.concat(vim.fn.readfile(a.saved_at))).comments[1].anchor.around, before)
+  rewrite(a, lines)
+  reload()
+  t.eq(marked(), { 7 })
+end)
+
+test("a file with many comments is read once at a time", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  for i = 1, 5 do comment(a, i, i, "x") end
+  local reads = 0
+  local get_lines, read = vim.api.nvim_buf_get_lines, file_utils.read
+  h.replace(vim.api, "nvim_buf_get_lines", function (...)
+    reads = reads + 1
+    return get_lines(...)
+  end)
+  h.replace(file_utils, "read", function (path)
+    reads = reads + 1
+    return read(path)
+  end)
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+  t.eq(reads, 1)
+  a.review.list()
+  t.eq(reads, 2)
+  vim.cmd("bdelete")
+  reads = 0
+  a.review.list()
+  t.eq(reads, 1)
+end)
+
+test("undoing a reload and saving keeps a comment on its code", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  rewrite(a, with(a, 1, 1, { "new", "newer", "newest" }))
+  vim.cmd("silent edit!")
+  t.eq(marked(), { 9 })
+  vim.cmd("silent undo")
+  vim.cmd("silent write!")
+  t.eq(marked(), { 7 })
+  t.eq(saved_lnum(a), 7)
+end)
+
+test("a formatter that replaces every line keeps a comment on its code", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    buffer = 0,
+    once = true,
+    callback = function ()
+      local lines = vim.tbl_map(function (line) return "  " .. line end, h.lines(0))
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.list_extend({ "do" }, lines))
+    end
+  })
+  vim.cmd("silent write")
+  t.eq(marked(), { 8 })
+  t.eq(saved_lnum(a), 8)
+end)
+
+test("a buffer saved under another name leaves its comments to the file", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.cmd("silent file " .. vim.fn.fnameescape(a.repo.root .. "/src/other.lua"))
+  t.eq(marked(), {})
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, { "new" })
+  vim.cmd("silent write")
+  t.eq(marked(), {})
+  t.eq(listed(a), { "src/a.lua:7  rename" })
+  open(a, "src/a.lua")
+  t.eq(marked(), { 7 })
+end)
+
+test("a comment is outdated while its code is edited away", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 5, 7, "rename")
+  vim.cmd("6delete")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+  t.eq(shown(), "  ▌ (outdated) rename")
+  t.eq(listed(a), { "src/a.lua:5-6 (outdated)  rename" })
+  vim.cmd("silent undo")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+  t.eq(shown(), "  ▌ rename")
+  t.eq(listed(a), { "src/a.lua:5-7  rename" })
+end)
+
+test("starting a review never waits for git", on_a_branch, function (a)
+  open(a, "src/b.lua")
+  local waited = {}
+  local system = vim.system
+  h.replace(vim, "system", function (cmd, opts, on_exit)
+    if not on_exit then waited[#waited + 1] = table.concat(cmd, " ") end
+    return system(cmd, opts, on_exit)
+  end)
+  start(a, "Branch")
+  eventually("no changes shown", function () return unified.marks(0) > 0 end)
+  t.eq(waited, {})
+end)
+
+test("starting a review twice asks once and starts one", ten_lines, function (a)
+  open(a, "src/a.lua")
+  a.choose["Review mode:"] = "Working tree"
+  a.review.start()
+  a.review.start()
+  started(a)
+  vim.wait(200)
+  t.eq(#a.asked, 1)
+  t.eq(messages(), { "info: reviewing vs working tree (HEAD)" })
+end)
+
+test("a question left open is dropped when a review is started anew", ten_lines, function (a)
+  open(a, "src/a.lua")
+  local select = vim.ui.select
+  ---@type fun()?
+  local answer_late
+  h.replace(vim.ui, "select", function (items, opts, on_choice)
+    table.insert(a.asked, { prompt = opts.prompt, options = {} })
+    answer_late = function () on_choice(items[1]) end
+  end)
+  start_asking(a, 1)
+  h.replace(vim.ui, "select", select)
+  start(a, "Working tree")
+  comment(a, 1, 1, "x")
+  h.must(answer_late, "never asked")()
+  vim.wait(200)
+  t.eq(listed(a), { "src/a.lua:1  x" })
+end)
+
+test("a review starts from a picker that never says it closed", ten_lines, function (a)
+  local select = vim.ui.select
+  h.replace(vim.ui, "select", function (items, opts, on_choice)
+    vim.schedule(function () select(items, opts, on_choice) end)
+    return { close = function () end, is_closing = function () return false end }
+  end)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+end)
+
+test("a user who moved on before git answered isn't asked anything", ten_lines, function (a)
+  open(a, "src/a.lua")
+  a.review.start()
+  vim.cmd("split")
+  told("info: didn't open the review, since you moved on. <leader>arr asks again")
+  t.eq(a.asked, {})
+  t.eq(a.review.status(), "")
+end)
+
+--- Calls `fn` when git is asked for the revision to compare with.
+---@param fn fun()
+local function on_resolve(fn)
+  local system = vim.system
+  h.replace(vim, "system", function (cmd, opts, on_exit)
+    if vim.list_contains(cmd, "--revs-only") then fn() end
+    return system(cmd, opts, on_exit)
+  end)
+end
+
+test("a user who moved on after the last question gets no review", ten_lines, function (a)
+  open(a, "src/a.lua")
+  a.choose["Review mode:"] = "Working tree"
+  on_resolve(function () vim.cmd("split") end)
+  a.review.start()
+  told("info: didn't open the review, since you moved on. <leader>arr asks again")
+  vim.wait(100)
+  t.eq(a.review.status(), "")
+end)
+
+test("a review is reset before git answered", ten_lines, function (a)
+  open(a, "src/a.lua")
+  a.choose["Review mode:"] = "Working tree"
+  on_resolve(function () vim.schedule(a.review.reset) end)
+  a.review.start()
+  told("info: review not started")
+  vim.wait(200)
+  t.eq(a.review.status(), "")
+  a.review.reset()
+  t.eq(messages()[#h.notified], "warn: no active review (start one with <leader>arr)")
+end)
+
+test("starting a review asks git once what to compare with", ten_lines, function (a)
+  local asked = 0
+  on_resolve(function () asked = asked + 1 end)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  eventually("the changes were never listed", function () return a.review.status() == "review 0/0" end)
+  t.eq(asked, 1)
+end)
+
+test("a buffer without a file is reviewed in the current directory", ten_lines, function (a)
+  local before = vim.fn.getcwd()
+  vim.cmd("enew")
+  vim.cmd.cd(vim.fn.fnameescape(a.repo.root .. "/src"))
+  start(a, "Working tree")
+  vim.cmd.cd(vim.fn.fnameescape(before))
+  a.repo:write("new.txt", "x\n")
+  t.eq(changed(a), { "  new.txt  +1 -0" })
+end)
+
+local function quit()
+  vim.api.nvim_exec_autocmds("VimLeavePre", {})
+end
+
+test("a review another Neovim ends isn't brought back by this one", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.fn.delete(a.saved_at)
+  quit()
+  t.eq(vim.fn.filereadable(a.saved_at), 0)
+  rewrite(a, with(a, 1, 1, { "new", "newer" }))
+  reload()
+  t.eq(marked(), { 8 })
+  t.eq(vim.fn.filereadable(a.saved_at), 0)
+  comment(a, 1, 1, "why?")
+  quit()
+  resume_after_kill(a)
+  t.eq(listed(a), { "src/a.lua:8  rename", "src/a.lua:1  why?" })
+end)
+
+test("quitting with nothing new leaves what another Neovim saved", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  local theirs = vim.json.encode({ base = { kind = "working" }, reviewed = {}, comments = {}, message = "theirs" })
+  vim.fn.writefile({ theirs }, a.saved_at)
+  quit()
+  t.eq(vim.fn.readfile(a.saved_at), { theirs })
+  t.eq(vim.fn.isdirectory(vim.fs.dirname(a.saved_at) .. "/kept"), 0)
+end)
+
+test("ending a review leaves the one another Neovim saved", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  local theirs = vim.json.encode({ base = { kind = "working" }, reviewed = {}, comments = {}, message = "theirs" })
+  vim.fn.writefile({ theirs }, a.saved_at)
+  a.review.reset()
+  told("warn: another Neovim saved its own review of this repo, that one is still there")
+  t.eq(vim.fn.readfile(a.saved_at), { theirs })
+end)
+
+test("saving over what another Neovim saved keeps that too", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  local theirs = vim.json.encode({ base = { kind = "working" }, reviewed = {}, comments = {}, message = "theirs" })
+  vim.fn.writefile({ theirs }, a.saved_at)
+  comment(a, 7, 7, "rename")
+  local kept = vim.fs.dirname(a.saved_at) .. "/kept/" .. vim.fs.basename(a.saved_at)
+  told("warn: another Neovim reviews this repo too. What it saved is kept in\n" .. kept)
+  t.eq(vim.fn.readfile(kept), { theirs })
+end)
+
+test("quitting saves a review whose file became unreadable", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 7, 7, "rename")
+  vim.fn.writefile({ "garbage{" }, a.saved_at)
+  quit()
+  resume_after_kill(a)
+  t.eq(listed(a), { "src/a.lua:7  rename" })
+end)
+
+test("a new comment stays on its line among identical blocks while another is outdated", function ()
+  local repo = repos.new()
+  local lines = { "version: 1", "" }
+  for _ = 1, 8 do vim.list_extend(lines, { "- case", "  input", "  expect", "    ok", "    rows", "" }) end
+  repo:write("src/a.lua", table.concat(lines, "\n") .. "\n")
+  repo:commit("one")
+  return repo
+end, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 1, 1, "why?")
+  local lines = with(a, 1, 1, { "version: 2", "", "- case", "  input", "  expect", "    ok", "    rows" })
+  rewrite(a, lines)
+  reload()
+  comment(a, 19, 19, "rows")
+  t.eq(listed(a), { "src/a.lua:1 (outdated)  why?", "src/a.lua:19  rows" })
 end)

@@ -1,12 +1,14 @@
 local config = require("agent.config")
 local recipient = require("agent.recipient")
+local anchors = require("agent.review.anchor")
 local delivery = require("agent.review.delivery")
+local diff = require("agent.review.diff")
 local format = require("agent.review.format")
 local git = require("agent.review.git")
 local store = require("agent.review.store")
 local ui = require("agent.ui")
-local agent_session = require("agent.session")
 local buf_utils = require("utils.buf")
+local file_utils = require("utils.file")
 local is = require("utils.is")
 local ui_utils = require("utils.ui")
 local notify = require("utils.notify").with_title("agent review")
@@ -14,7 +16,8 @@ local notify = require("utils.notify").with_title("agent review")
 ---@class agent.review.Placed
 ---@field id    integer Its extmark, wherever it is shown
 ---@field bufnr integer?
----@field saved agent.review.Comment
+---@field place agent.review.Place Where it was when last looked for, and is shown
+---@field saved agent.review.Comment With the lines where they are in the file, or were
 
 ---@class agent.review.CommentItem: snacks.picker.finder.Item
 ---@field file    string
@@ -33,7 +36,7 @@ local notify = require("utils.notify").with_title("agent review")
 ---@field message  string?
 ---@field reviewed table<string, true?> By path relative to `root`
 ---@field comments agent.review.Placed[]
----@field timers   table<integer, uv.uv_timer_t?>
+---@field texts    table<string, string[]?> The files that have comments, as the saved lines of those are in them
 ---@field refresh  vim.async.Task<nil>
 ---@field sending  vim.async.Task<agent.Outcome? ...>?
 
@@ -43,19 +46,25 @@ local M = {}
 ---@type agent.review.Active?
 local active
 
+--- The questions before a review starts, since git and the user take a while.
+---@type vim.async.Task<nil>?
+local starting
+
 local ns = vim.api.nvim_create_namespace("agent_review")
+--- Where the code of comments is while its buffer changes, when that is known.
+local code_ns = vim.api.nvim_create_namespace("agent_review_code")
 local edit_ns = vim.api.nvim_create_namespace("agent_review_editing")
 local active_group = vim.api.nvim_create_augroup("agent_review_active", { clear = true })
 
 local next_comment_id = 1
 
---- Runs `fn` to its end while the editor waits.
----@generic T, R
----@param fn  async fun(...: T...): R...
----@param ... T...
----@return R...
-local function wait(fn, ...)
-  return vim.async.run(fn, ...):wait()
+--- Raises what goes wrong in `task`, unless it was closed because nobody
+--- wants its answer any more.
+---@param task vim.async.Task<nil>
+local function raise_unless_closed(task)
+  task:on_complete(function (err)
+    if err ~= nil and err ~= "closed" then error(task:traceback(err), 0) end
+  end)
 end
 
 ---@param review agent.review.Active
@@ -112,85 +121,72 @@ local function editable(review)
 end
 
 ---@param c agent.review.Placed
----@return integer? row zero-based
-local function extmark_row(c)
-  if not (c.bufnr and vim.api.nvim_buf_is_valid(c.bufnr)) then return nil end
-  return vim.api.nvim_buf_get_extmark_by_id(c.bufnr, ns, c.id, {})[1]
-end
-
---- The comment, at the lines its mark is on now.
----@param c agent.review.Placed
----@return agent.review.Comment
-local function current(c)
-  local saved, row = c.saved, extmark_row(c)
-  local anchor = saved.anchor
-  if not row or anchor.kind == "file" then return saved end
-  return {
-    path = saved.path,
-    ft = saved.ft,
-    text = saved.text,
-    anchor = { kind = "lines", lnum = row + 1, code = anchor.code }
-  }
-end
-
---- The comment, at its lines in the file. Unsaved changes may have moved its
---- mark, and may yet be thrown away.
----@param c agent.review.Placed
----@return agent.review.Comment
-local function on_disk(c)
+---@return integer? buf the one showing its file, when it is loaded
+local function shown_in(c)
   local buf = c.bufnr
-  if buf and vim.api.nvim_buf_is_valid(buf) and not vim.bo[buf].modified then c.saved = current(c) end
-  return c.saved
+  if buf and vim.api.nvim_buf_is_loaded(buf) then return buf end
 end
 
----@param c agent.review.Placed
----@return integer first, integer last
-local function lines_of(c)
-  local anchor = current(c).anchor
-  if anchor.kind == "lines" then return anchor.lnum, anchor.lnum + math.max(#anchor.code, 1) - 1 end
-  local line = (extmark_row(c) or 0) + 1
-  return line, line
+---@param root string
+---@param path string
+---@return string[] lines none when the file is gone
+local function read_lines(root, path)
+  local text = file_utils.read(root .. "/" .. path)
+  return text and vim.split((text:gsub("\n$", "")), "\n", { plain = true }) or {}
 end
+
+---@param buf integer
+---@return agent.review.Text
+local function text_of(buf)
+  return anchors.text(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+end
+
+---@type agent.review.Place
+local WHOLE_FILE = { kind = "file", lnum = 1, last = 1 }
 
 ---@param review agent.review.Active
----@param place  fun(c: agent.review.Placed): agent.review.Comment
 ---@return agent.review.Saved
-local function snapshot(review, place)
+local function snapshot(review)
   local reviewed = vim.tbl_keys(review.reviewed)
   table.sort(reviewed)
   return {
     base = review.base,
     reviewed = reviewed,
-    comments = vim.tbl_map(place, review.comments),
+    comments = vim.tbl_map(function (c) return c.saved end, review.comments),
     message = review.message
   }
 end
 
 ---@param review agent.review.Active
 local function save(review)
-  local saved, why = store.write(review.root, snapshot(review, on_disk))
-  if not saved then notify.error("couldn't save the review: " .. why) end
+  local saved, note = store.write(review.root, snapshot(review))
+  if not saved then
+    notify.error("couldn't save the review: " .. note)
+  elseif note then
+    notify.warn("another Neovim reviews this repo too. What it saved is kept in\n" .. note)
+  end
 end
 
----@param c agent.review.Placed
-local function render(c)
-  if not (c.bufnr and vim.api.nvim_buf_is_valid(c.bufnr)) then return end
+---@param buf integer
+---@param c   agent.review.Placed
+local function render(buf, c)
+  local place = c.place
   local cfg = config.review
   local prefix = "  " .. cfg.icon .. " "
   local indent = "    "
 
-  local win = vim.fn.bufwinid(c.bufnr)
+  local win = vim.fn.bufwinid(buf)
   local width = vim.o.columns
   if win ~= -1 then
     local info = vim.fn.getwininfo(win)[1]
     if info then width = info.width - (info.textoff or 0) end
   end
 
-  local whole_file = c.saved.anchor.kind == "file"
-  local text = whole_file and ("(file) " .. c.saved.text) or c.saved.text
+  local whole_file = place.kind == "file"
+  local label = whole_file and "(file) " or place.kind == "outdated" and "(outdated) " or ""
   ---@type [string, string][][]
   local virt = {}
-  for i, line in ipairs(format.wrap(text, width - #indent - 2)) do
+  for i, line in ipairs(format.wrap(label .. c.saved.text, width - #indent - 2)) do
     virt[#virt + 1] = { { (i == 1 and prefix or indent) .. line, cfg.virt_hl } }
   end
 
@@ -204,19 +200,18 @@ local function render(c)
   }
   local row = 0
   if not whole_file then
-    local first, stop = lines_of(c)
-    local last = vim.api.nvim_buf_line_count(c.bufnr) - 1
-    row = math.min(first - 1, last)
-    mark.end_row = math.min(stop - 1, last)
+    row = place.lnum - 1
+    mark.end_row = place.last - 1
     mark.hl_group = cfg.range_hl
   end
-  vim.api.nvim_buf_set_extmark(c.bufnr, ns, row, 0, mark)
+  vim.api.nvim_buf_set_extmark(buf, ns, row, 0, mark)
 end
 
 ---@param c agent.review.Placed
 local function forget(c)
   if c.bufnr and vim.api.nvim_buf_is_valid(c.bufnr) then
     vim.api.nvim_buf_del_extmark(c.bufnr, ns, c.id)
+    vim.api.nvim_buf_del_extmark(c.bufnr, code_ns, c.id)
   end
 end
 
@@ -225,7 +220,95 @@ end
 local function placed(saved)
   local id = next_comment_id
   next_comment_id = id + 1
-  return { id = id, saved = saved }
+  local anchor = saved.anchor
+  ---@type agent.review.Place
+  local place = WHOLE_FILE
+  if anchor.kind == "lines" then
+    place = { kind = "found", lnum = anchor.lnum, last = anchor.lnum + math.max(#anchor.code - 1, 0) }
+  end
+  return { id = id, place = place, saved = saved }
+end
+
+---@param c     agent.review.Placed
+---@param buf   integer
+---@return integer? lnum nil when its lines were deleted there, or never found
+local function followed(c, buf)
+  local mark = vim.api.nvim_buf_get_extmark_by_id(buf, code_ns, c.id, { details = true })
+  if mark[1] and not (mark[3] and mark[3].invalid) then return mark[1] + 1 end
+end
+
+---@param c   agent.review.Placed
+---@param buf integer
+local function follow_in(c, buf)
+  vim.api.nvim_buf_set_extmark(buf, code_ns, c.place.lnum - 1, 0, {
+    id = c.id,
+    end_row = c.place.last,
+    end_col = 0,
+    strict = false,
+    invalidate = true
+  })
+end
+
+--- Finds the comments on a file where they are now, and shows them there. Where
+--- they are in the file, rather than in unsaved changes, is what is saved.
+---@param review agent.review.Active
+---@param path   string
+local function look(review, path)
+  local comments = vim.tbl_filter(function (c) return c.saved.path == path end, review.comments)
+  local buf = comments[1] and shown_in(comments[1])
+  local text = buf and text_of(buf) or anchors.text(read_lines(review.root, path))
+  local before = review.texts[path]
+  local same = before ~= nil and vim.deep_equal(before, text.lines)
+  ---@type (fun(lnum: integer): integer)?
+  local follow
+  ---@param lnum integer
+  ---@return integer
+  local function now(lnum)
+    if not before or same or #text.lines == 0 then return lnum end
+    follow = follow or anchors.follow(before, text.lines)
+    return follow(lnum)
+  end
+
+  ---@type agent.review.Lines[]
+  local lost = {}
+  local unsaved = buf ~= nil and vim.bo[buf].modified
+  local found = false
+  for _, c in ipairs(comments) do
+    local anchor = c.saved.anchor
+    if anchor.kind == "lines" then
+      local place, certain = anchors.locate(anchor, text, buf and followed(c, buf) or now(anchor.lnum))
+      if not certain then anchors.note_copies(anchor, text) end
+      c.place = place
+      if place.kind == "outdated" then
+        lost[#lost + 1] = anchor
+      else
+        if buf then follow_in(c, buf) end
+        if not unsaved then
+          found = true
+          anchor.lnum = place.lnum
+          if certain and not same then anchor.around = anchors.around(text, place.lnum, #anchor.code) end
+        end
+      end
+    end
+    if buf then render(buf, c) end
+  end
+  if not found then return end
+  for _, anchor in ipairs(lost) do anchor.lnum = now(anchor.lnum) end
+  review.texts[path] = text.lines
+end
+
+---@param review agent.review.Active
+local function look_everywhere(review)
+  local paths = {}
+  for _, c in ipairs(review.comments) do paths[c.saved.path] = true end
+  for path in pairs(paths) do look(review, path) end
+end
+
+---@param review agent.review.Active
+---@return string[]
+local function pages_of(review)
+  look_everywhere(review)
+  return format.pages(vim.tbl_map(function (c) return { comment = c.saved, place = c.place } end, review.comments), review.message)
 end
 
 --- Shows the comments on the file in `buf`.
@@ -233,61 +316,30 @@ end
 ---@param buf    integer
 ---@return boolean whether it has any
 local function show_comments(review, buf)
-  local file, any = buf_utils.file_path(buf), false
+  local file = buf_utils.file_path(buf)
+  ---@type string?
+  local path
   for _, c in ipairs(review.comments) do
     if review.root .. "/" .. c.saved.path == file then
-      any = true
-      if not (c.bufnr == buf and extmark_row(c)) then
-        c.bufnr = buf
-        render(c)
-      end
+      c.bufnr = buf
+      path = c.saved.path
     end
   end
-  return any
+  if path then look(review, path) end
+  return path ~= nil
 end
 
+--- Shows the comments anew in a buffer that has other lines or another name.
 ---@param review agent.review.Active
 ---@param buf    integer
-local function watch(review, buf)
-  local timer = assert(vim.uv.new_timer())
-  review.timers[buf] = timer
-  local running, pending = false, false
-
-  local function run()
-    if timer:is_closing() then return end
-    if running then
-      pending = true
-      return
+local function replace_comments(review, buf)
+  for _, c in ipairs(review.comments) do
+    if c.bufnr == buf then
+      forget(c)
+      c.bufnr = nil
     end
-    running = true
-    require("unified.utils.async").run(function ()
-      pcall(require("unified.git").show_git_diff_against_commit, review.rev, buf)
-      running = false
-      if pending then
-        pending = false
-        run()
-      end
-    end)
   end
-
-  vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "BufWritePost", "FileChangedShellPost" }, {
-    group = active_group,
-    buffer = buf,
-    callback = function ()
-      timer:start(300, 0, vim.schedule_wrap(run))
-    end
-  })
-end
-
----@param review agent.review.Active
----@param buf    integer
-local function ensure_diff(review, buf)
-  if review.timers[buf] then return end
-  local file = buf_utils.file_path(buf)
-  if not (file and vim.fs.relpath(review.root, file)) then return end
-  local ok, shown = pcall(require("unified.diff").show, review.rev, buf)
-  if not (ok and shown) then return end
-  watch(review, buf)
+  if show_comments(review, buf) then save(review) end
 end
 
 ---@param review agent.review.Active
@@ -296,7 +348,7 @@ end
 local function open_in_diff(review, file, pos)
   if not is_current(review) then return end
   vim.cmd.edit({ args = { file }, magic = { file = false, bar = false } })
-  ensure_diff(review, vim.api.nvim_get_current_buf())
+  diff.attach(vim.api.nvim_get_current_buf())
   if pos then pcall(vim.api.nvim_win_set_cursor, 0, pos) end
 end
 
@@ -305,41 +357,28 @@ local function start_tracking(review)
   vim.api.nvim_create_autocmd("BufWinEnter", {
     group = active_group,
     callback = function (args)
-      ensure_diff(review, args.buf)
+      diff.attach(args.buf)
       show_comments(review, args.buf)
     end
   })
-  vim.api.nvim_create_autocmd("BufReadPost", {
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufFilePost" }, {
     group = active_group,
-    callback = function (args)
-      for _, c in ipairs(review.comments) do
-        if c.bufnr == args.buf then forget(c) end
-      end
-      show_comments(review, args.buf)
-    end
+    callback = function (args) replace_comments(review, args.buf) end
+  })
+  vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
+    group = active_group,
+    callback = function (args) show_comments(review, args.buf) end
   })
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = active_group,
     callback = function (args)
-      for _, c in ipairs(review.comments) do
-        if c.bufnr == args.buf then
-          save(review)
-          return
-        end
-      end
+      if show_comments(review, args.buf) then save(review) end
     end
   })
-end
-
---- Compares the buffers with what the base is now, after it moved.
----@param review agent.review.Active
-local function repaint(review)
-  require("unified.state").set_commit_base(review.rev)
-  for buf in pairs(review.timers) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      vim.api.nvim_exec_autocmds("TextChanged", { group = active_group, buffer = buf })
-    end
-  end
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = active_group,
+    callback = function () save(review) end
+  })
 end
 
 ---@param review agent.review.Active
@@ -349,16 +388,18 @@ local function update(review, rev, files)
   review.changed = files
   if rev == review.rev then return end
   review.rev = rev
-  repaint(review)
+  diff.compare_with(rev)
 end
 
 ---@param root     string
 ---@param base     agent.review.WorkingTree | agent.review.Branch | agent.review.Commit
+---@param known    string? What `base` is, when git just said so
 ---@param on_files fun(rev: string, files: (agent.review.Changed | agent.review.Renamed | agent.review.Untracked)[])
 ---@return vim.async.Task<nil>
-local function refresh(root, base, on_files)
+local function refresh(root, base, known, on_files)
   local task = vim.async.run(function ()
-    local rev, unresolved = git.resolve(root, base)
+    local rev, unresolved = known, nil
+    if not rev then rev, unresolved = git.resolve(root, base) end
     if not rev then
       notify.error(("can't compare with %s: %s"):format(git.label(base), unresolved))
       return
@@ -369,35 +410,28 @@ local function refresh(root, base, on_files)
       return
     end
     on_files(rev, files)
-  end)
-  task:on_complete(function (err)
-    if err ~= nil and err ~= "closed" then error(task:traceback(err), 0) end
-  end)
+  end):detach()
+  raise_unless_closed(task)
   return task
 end
 
 ---@param review agent.review.Active
-local function close(review)
+local function finish(review)
   review.refresh:close()
-  for _, timer in pairs(review.timers) do
-    timer:close()
-  end
   vim.api.nvim_clear_autocmds({ group = active_group })
-  vim.cmd("Unified reset")
+  diff.close()
   for _, c in ipairs(review.comments) do
     forget(c)
   end
-end
-
----@param review agent.review.Active
-local function finish(review)
-  close(review)
   active = nil
-  local cleared, kept = store.clear(review.root)
-  if not cleared then
-    notify.error("couldn't delete the saved review: " .. kept)
-  elseif kept then
-    notify.warn("a review of this repo saved by an older version is kept in\n" .. kept)
+  local left, why = store.clear(review.root)
+  if not left then
+    notify.error("couldn't delete the saved review: " .. why)
+  else
+    if left.others then notify.warn("another Neovim saved its own review of this repo, that one is still there") end
+    if left.older then
+      notify.warn("a review of this repo saved by an older version is kept in\n" .. left.older)
+    end
   end
   notify.info("review ended")
 end
@@ -407,7 +441,6 @@ end
 ---@param saved agent.review.Saved
 ---@return agent.review.Active
 local function begin(root, rev, saved)
-  if active then close(active) end
   ---@type table<string, true?>
   local reviewed = {}
   for _, path in ipairs(saved.reviewed) do reviewed[path] = true end
@@ -420,17 +453,16 @@ local function begin(root, rev, saved)
     message = saved.message,
     reviewed = reviewed,
     comments = vim.tbl_map(placed, saved.comments),
-    timers = {},
-    refresh = refresh(root, saved.base, function (now, files) update(review, now, files) end)
+    texts = {},
+    refresh = refresh(root, saved.base, rev, function (now, files) update(review, now, files) end)
   }
   active = review
-  save(review)
   start_tracking(review)
-  vim.cmd("Unified " .. rev)
-  ensure_diff(review, vim.api.nvim_get_current_buf())
+  diff.open(root, rev)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and show_comments(review, buf) then ensure_diff(review, buf) end
+    if vim.api.nvim_buf_is_loaded(buf) and show_comments(review, buf) then diff.attach(buf) end
   end
+  save(review)
   return review
 end
 
@@ -451,100 +483,153 @@ function M.status()
 end
 
 function M.next_hunk()
-  if active then require("unified.navigation").next_hunk() end
+  if active then diff.next_hunk() end
 end
 
 function M.prev_hunk()
-  if active then require("unified.navigation").previous_hunk() end
+  if active then diff.prev_hunk() end
 end
 
----@param root    string
----@param on_pick fun(base: agent.review.Commit)
-local function pick_commit(root, on_pick)
-  local commits, why = wait(git.commits, root)
+--- Returns nothing to `await` from the callback, which would wait for a picker
+--- to report that it closed.
+---@async
+---@generic T
+---@param items T[]
+---@param opts  vim.ui.select.Opts
+---@return T?
+local function select(items, opts)
+  return (vim.async.await(1, function (done) vim.ui.select(items, opts, done) end))
+end
+
+--- Whether the user went elsewhere while git answered.
+---@param origin agent.Origin
+---@return boolean
+local function left(origin)
+  return ui.left(origin, "the review", "<leader>arr")
+end
+
+---@async
+---@param root   string
+---@param origin agent.Origin
+---@return agent.review.Commit?
+local function pick_commit(root, origin)
+  local commits, why = git.commits(root)
   if not commits then
     notify.warn("no commits to pick: " .. why)
     return
   end
+  if left(origin) then return end
 
-  Snacks.picker.pick({
-    source = "agent_review_commits",
-    title = "review since commit",
-    items = commits,
-    format = function (item) return { { item.text } } end,
-    preview = function (ctx)
-      Snacks.picker.preview.cmd(git.show_cmd(root, ctx.item.sha), ctx, { ft = "git" })
-    end,
-    confirm = function (picker, item)
-      picker:close()
-      if item then vim.schedule(function () on_pick({ kind = "commit", sha = item.sha }) end) end
-    end
-  })
+  return (vim.async.await(1, function (done)
+    Snacks.picker.pick({
+      source = "agent_review_commits",
+      title = "review since commit",
+      items = commits,
+      format = function (item) return { { item.text } } end,
+      preview = function (ctx)
+        Snacks.picker.preview.cmd(git.show_cmd(root, ctx.item.sha), ctx, { ft = "git" })
+      end,
+      confirm = function (picker, item)
+        picker:close()
+        if item then vim.schedule(function () done({ kind = "commit", sha = item.sha }) end) end
+      end
+    })
+  end))
 end
 
----@param root    string
----@param on_pick fun(base: agent.review.WorkingTree | agent.review.Branch | agent.review.Commit)
-local function pick_base(root, on_pick)
-  local branch = wait(git.branch, root)
-  local options = {
-    { text = "Working tree (uncommitted changes)", run = function () on_pick({ kind = "working" }) end },
-    { text = "Since a commit…", run = function () pick_commit(root, on_pick) end }
+---@class agent.review.Mode
+---@field text string
+---@field base (agent.review.WorkingTree | agent.review.Branch)? Nil when a commit is still to be picked
+
+---@async
+---@param root   string
+---@param origin agent.Origin
+---@return (agent.review.WorkingTree | agent.review.Branch | agent.review.Commit)?
+local function pick_base(root, origin)
+  local branch = git.branch(root)
+  if left(origin) then return end
+  ---@type agent.review.Mode[]
+  local modes = {
+    { text = "Working tree (uncommitted changes)", base = { kind = "working" } },
+    { text = "Since a commit…" }
   }
   if branch then
-    table.insert(options, config.review.base == "head" and 2 or 1, {
+    table.insert(modes, config.review.base == "head" and 2 or 1, {
       text = ("Branch (all commits since %s)"):format(git.label(branch)),
-      run = function () on_pick(branch) end
+      base = branch
     })
   end
 
-  vim.ui.select(
-    options,
-    {
-      prompt = "Review mode:",
-      format_item = function (item) return item.text end
-    },
-    function (choice)
-      if choice then choice.run() end
-    end
-  )
+  local mode = select(modes, {
+    prompt = "Review mode:",
+    format_item = function (item) return item.text end
+  })
+  if mode then return mode.base or pick_commit(root, origin) end
 end
 
---- Starts a review of `notes` against `base`, or against another when that is
---- gone.
----@param root     string
----@param base     agent.review.WorkingTree | agent.review.Branch | agent.review.Commit
----@param notes    agent.review.Notes
----@param on_begun fun(review: agent.review.Active)
-local function open_review(root, base, notes, on_begun)
-  local rev, why = wait(git.resolve, root, base)
+--- Starts a review of `notes` against `base`, or against another when there is
+--- none or it is gone.
+---@async
+---@param root   string
+---@param base   (agent.review.WorkingTree | agent.review.Branch | agent.review.Commit)?
+---@param notes  agent.review.Notes
+---@param origin agent.Origin
+---@return agent.review.Active? review nil when the user picked nothing or went elsewhere
+local function open_review(root, base, notes, origin)
+  base = base or pick_base(root, origin)
+  if not base then return end
+  local rev, why = git.resolve(root, base)
+  if left(origin) then return end
   if rev then
-    on_begun(begin(root, rev, {
+    return begin(root, rev, {
       base = base,
       reviewed = notes.reviewed,
       comments = notes.comments,
       message = notes.message
-    }))
-    return
+    })
   end
   notify.warn(("can't compare with %s any more, pick something else. %d comment(s) are kept.\n%s"):format(git.label(base), #notes.comments, why))
-  pick_base(root, function (other) open_review(root, other, notes, on_begun) end)
+  return open_review(root, nil, notes, origin)
 end
 
----@param root string
-local function start_fresh(root)
-  pick_base(root, function (base)
-    open_review(root, base, { reviewed = {}, comments = {} }, function (review)
-      notify.info(("reviewing vs %s (%s)"):format(git.label(review.base), short_rev(review)))
-    end)
-  end)
+---@async
+---@param root   string
+---@param origin agent.Origin
+local function start_fresh(root, origin)
+  local review = open_review(root, nil, { reviewed = {}, comments = {} }, origin)
+  if review then notify.info(("reviewing vs %s (%s)"):format(git.label(review.base), short_rev(review))) end
 end
 
----@param root  string
----@param saved agent.review.Saved
-local function resume(root, saved)
-  open_review(root, saved.base, saved, function (review)
-    notify.info(("resumed review (%d comment(s))"):format(#review.comments))
-  end)
+---@async
+---@param dir    string
+---@param origin agent.Origin
+local function start_in(dir, origin)
+  local root = git.root(dir)
+  if not root then
+    notify.warn("not in a git repo")
+    return
+  end
+  if left(origin) then return end
+
+  local found = store.read(root)
+  if found.kind == "saved" then
+    local saved = found.saved
+    local choice = select({ "resume", "start fresh" }, {
+      prompt = ("Resume review? %d comment(s), %d file(s) marked"):format(#saved.comments, #saved.reviewed)
+    })
+    if choice == "start fresh" then
+      start_fresh(root, origin)
+    elseif choice == "resume" then
+      local review = open_review(root, saved.base, saved, origin)
+      if review then notify.info(("resumed review (%d comment(s))"):format(#review.comments)) end
+    end
+    return
+  end
+
+  if found.kind == "unreadable" then
+    notify.warn(("the saved review can't be read: %s. A new one moves it to a directory beside it called kept:\n%s"):format(found.why, found.path))
+  end
+  start_fresh(root, origin)
 end
 
 ---@param review agent.review.Active
@@ -554,6 +639,14 @@ local function contents(review)
   if #review.comments > 0 then parts[1] = ("%d pending comment(s)"):format(#review.comments) end
   if review.message then parts[#parts + 1] = "the message" end
   if #parts > 0 then return table.concat(parts, " and ") end
+end
+
+---@return string? path of the directory the current buffer is or is in
+local function open_directory()
+  local path = buf_utils.file_path(0)
+  if not path or is.directory(path) then return path end
+  local parent = vim.fs.dirname(path)
+  if is.directory(parent) then return parent end
 end
 
 function M.start()
@@ -571,35 +664,10 @@ function M.start()
     return
   end
 
-  local root = agent_session.repo_root(vim.api.nvim_buf_get_name(0))
-  if not root then
-    notify.warn("not in a git repo")
-    return
-  end
-
-  local found = store.read(root)
-  if found.kind == "saved" then
-    local saved = found.saved
-    vim.ui.select(
-      { "resume", "start fresh" },
-      {
-        prompt = ("Resume review? %d comment(s), %d file(s) marked"):format(#saved.comments, #saved.reviewed)
-      },
-      function (choice)
-        if choice == "resume" then
-          resume(root, saved)
-        elseif choice == "start fresh" then
-          start_fresh(root)
-        end
-      end
-    )
-    return
-  end
-
-  if found.kind == "unreadable" then
-    notify.warn(("the saved review can't be read: %s. A new one moves it to a directory beside it called kept:\n%s"):format(found.why, found.path))
-  end
-  start_fresh(root)
+  if starting then starting:close() end
+  local origin = ui.here()
+  starting = vim.async.run(start_in, open_directory() or origin.cwd, origin)
+  raise_unless_closed(starting)
 end
 
 ---@param review agent.review.Active
@@ -688,7 +756,7 @@ function M.changed_files()
   local picker = cached and #cached > 0 and pick_changed(review, cached) or nil
   if cached and not picker then no_changes() end
   review.refresh:close()
-  review.refresh = refresh(review.root, review.base, function (rev, files)
+  review.refresh = refresh(review.root, review.base, nil, function (rev, files)
     update(review, rev, files)
     if picker then
       if not picker.closed then
@@ -751,8 +819,8 @@ function M.add_comment(opts)
     return
   end
 
-  ---@type agent.review.WholeFile | agent.review.Lines
-  local anchor = { kind = "file" }
+  ---@type agent.review.WholeFile | agent.review.Lines, agent.review.Place
+  local anchor, place = { kind = "file" }, WHOLE_FILE
   if opts.file_level ~= true then
     local s, e
     if opts.range then
@@ -763,7 +831,10 @@ function M.add_comment(opts)
     if vim.bo[buf].modified then vim.cmd("silent! update") end
     e = math.min(e, vim.api.nvim_buf_line_count(buf))
     s = math.min(s, e)
-    anchor = { kind = "lines", lnum = s, code = vim.api.nvim_buf_get_lines(buf, s - 1, e, false) }
+    local text = text_of(buf)
+    local code = vim.list_slice(text.lines, s, e)
+    anchor = { kind = "lines", lnum = s, code = code, around = anchors.around(text, s, #code) }
+    place = { kind = "found", lnum = s, last = e }
     highlight_range(buf, s, e)
   end
 
@@ -773,14 +844,16 @@ function M.add_comment(opts)
     comment.text = vim.trim(text)
     if is.empty(comment.text) or not (is_current(review) and editable(review)) then return end
     local c = placed(comment)
-    c.bufnr = buf
     review.comments[#review.comments + 1] = c
-    render(c)
+    if vim.api.nvim_buf_is_loaded(buf) then
+      if anchor.kind == "lines" then follow_in(c, buf) end
+      show_comments(review, buf)
+    end
     save(review)
     notify.info(("comment added (%d pending)"):format(#review.comments))
   end,
     {
-      title = (" review: %s   (<C-s> submit, q cancel) "):format(format.location(comment)),
+      title = (" review: %s   (<C-s> submit, q cancel) "):format(format.location(path, place)),
       split = true,
       on_close = function () clear_highlight(buf) end
     })
@@ -812,11 +885,9 @@ end
 local function comment_at_cursor(review)
   local buf = vim.api.nvim_get_current_buf()
   local line = vim.fn.line(".")
+  show_comments(review, buf)
   for i, c in ipairs(review.comments) do
-    if c.bufnr == buf then
-      local first, last = lines_of(c)
-      if line >= first and line <= last then return c, i end
-    end
+    if c.bufnr == buf and line >= c.place.lnum and line <= c.place.last then return c, i end
   end
   notify.info("no comment under cursor")
   return nil
@@ -839,12 +910,12 @@ function M.edit_comment()
   local c = comment_at_cursor(review)
   if not c then return end
   local buf = vim.api.nvim_get_current_buf()
-  highlight_range(buf, lines_of(c))
+  highlight_range(buf, c.place.lnum, c.place.last)
   ui.new_prompt(function (text)
     text = vim.trim(text)
     if is.empty(text) or not (is_current(review) and editable(review)) then return end
     c.saved.text = text
-    render(c)
+    if shown_in(c) == buf then render(buf, c) end
     save(review)
     notify.info("comment updated")
   end,
@@ -867,12 +938,14 @@ function M.list()
 
   ---@type agent.review.CommentItem[]
   local items = {}
+  look_everywhere(review)
   for _, c in ipairs(comments) do
     local first = vim.split(c.saved.text, "\n", { plain = true })[1]
+    local place = c.place
     items[#items + 1] = {
-      text = vim.fn.strtrans(format.location(current(c))) .. "  " .. first,
+      text = vim.fn.strtrans(format.location(c.saved.path, place)) .. "  " .. first,
       file = review.root .. "/" .. c.saved.path,
-      pos = { (lines_of(c)), 0 },
+      pos = { place.lnum, 0 },
       comment = c
     }
   end
@@ -883,10 +956,11 @@ function M.list()
     items = items,
     format = function (item) return { { item.text } } end,
     preview = function (ctx)
-      local comment = current(ctx.item.comment)
-      local text = ("# %s\n\n%s"):format(format.location(comment), format.body(comment))
+      local comment, place = ctx.item.comment.saved, ctx.item.comment.place
+      local path = comment.path
+      local text = ("# %s\n\n%s"):format(format.location(path, place), format.body({ comment = comment, place = place }))
       ctx.preview:set_lines(vim.split(text, "\n", { plain = true }))
-      ctx.preview:set_title(vim.fn.strtrans(comment.path))
+      ctx.preview:set_title(vim.fn.strtrans(path))
     end,
     confirm = function (picker, item)
       ---@cast item agent.review.CommentItem?
@@ -917,7 +991,7 @@ end
 ---@param review agent.review.Active
 ---@param to     string
 local function preview_send(review, to)
-  local pages = format.pages(snapshot(review, current))
+  local pages = pages_of(review)
   local total = #pages
 
   local buf = vim.api.nvim_create_buf(false, true)
@@ -970,7 +1044,7 @@ local function preview_send(review, to)
   local function send()
     close_preview()
     if not (is_current(review) and editable(review)) then return end
-    if vim.deep_equal(pages, format.pages(snapshot(review, current))) then
+    if vim.deep_equal(pages, pages_of(review)) then
       deliver(review, format.join(pages), to)
     else
       notify.warn("the review changed while you looked at it. This is how it is now")
@@ -1008,6 +1082,11 @@ function M.submit()
 end
 
 function M.reset()
+  if not active and starting and not starting:completed() then
+    starting:close()
+    notify.info("review not started")
+    return
+  end
   local review = editable(require_review())
   if review then finish(review) end
 end
