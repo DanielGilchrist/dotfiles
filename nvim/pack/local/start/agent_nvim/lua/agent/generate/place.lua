@@ -270,17 +270,12 @@ local function loaded_as(buf, newest)
   return found == "absent" and buf > newest and "made" or found
 end
 
---- As Neovim would on the next focus. Hunks written into an older version of
---- the file could only be saved over the newer one. An undo of the first of
---- them leaves the newer version there.
+--- Hunks written into an older version of the file could only be saved over
+--- the newer one. An undo of the first of them leaves the newer version there.
 ---@param buf integer
----@param abs string
-local function reload_changed(buf, abs)
-  vim.api.nvim_buf_call(buf, function ()
-    if vim.bo.modified or not vim.o.autoread or not vim.uv.fs_stat(abs) then return end
-    vim.cmd("silent! checktime " .. buf)
-    vim.cmd("let &l:undolevels = &l:undolevels")
-  end)
+local function catch_up(buf)
+  hunks.reload_changed(buf)
+  vim.api.nvim_buf_call(buf, function () vim.cmd("let &l:undolevels = &l:undolevels") end)
 end
 
 --- Claude is about to read the file at `path`, whose line numbers its blocks
@@ -311,7 +306,7 @@ end
 ---@return agent.gen.BufState
 local function track_file(job, buf, abs, before)
   if before ~= "present" then return track_as(job, buf, same_rows(0, 0), before) end
-  reload_changed(buf, abs)
+  catch_up(buf)
   local disk = seen.snapshot(abs)
   local read = job.read[seen.key(abs)] or disk
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)

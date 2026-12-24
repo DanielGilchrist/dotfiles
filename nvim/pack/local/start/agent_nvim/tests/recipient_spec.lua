@@ -120,7 +120,7 @@ at.test("a prompt refused after :w still counts as unsaved", elsewhere, function
   a.cli.answers["prompt fix -- hi"] = fake_agent.REFUSED
   require("agent.composer").show()
   write("hi")
-  vim.cmd("write")
+  press(":w<CR>")
   at.told(REFUSED)
   t.eq(vim.bo.modified, true)
 end)
@@ -212,7 +212,7 @@ at.test(":w in the composer sends, also after coming back to it", elsewhere, fun
   local win = vim.api.nvim_get_current_win()
   vim.cmd("wincmd k")
   vim.api.nvim_set_current_win(win)
-  vim.cmd("write")
+  press(":w<CR>")
   t.eq(last_call(a), "prompt fix -- hi")
   at.eventually("the text stayed", function () return text() == "" end)
 end)
@@ -220,9 +220,45 @@ end)
 at.test(":wq in the composer sends and closes it", elsewhere, function (a)
   draft(a)
   local win = vim.api.nvim_get_current_win()
-  vim.cmd("wq")
+  press(":wq<CR>")
   t.eq(last_call(a), "prompt fix -- hi")
   t.eq(vim.api.nvim_win_is_valid(win), false)
+end)
+
+for _, keys in ipairs({ ":w!<CR>", ":%w<CR>", ":silent w<CR>", ":w | wincmd k<CR>", ":up<CR>", ":x<CR>", "ZZ", "<C-s>" }) do
+  at.test(keys .. " in the composer sends", elsewhere, function (a)
+    draft(a)
+    local buf = vim.api.nvim_get_current_buf()
+    press(keys)
+    t.eq(last_call(a), "prompt fix -- hi")
+    at.eventually("the text stayed", function () return h.lines(buf)[1] == "" end)
+    t.eq(at.messages(), {})
+  end)
+end
+
+for _, keys in ipairs({ ":!true<CR>", ":make<CR>", ":wa<CR>", ":w other.txt<CR>", ":w<C-c>:!true<CR>", ":w ++nope<CR>:wa<CR>" }) do
+  at.test(keys .. " in the composer keeps the prompt unsent", elsewhere, function (a)
+    vim.o.autowrite, vim.o.makeprg = true, "true"
+    draft(a)
+    local calls = #a.cli.calls
+    pcall(press, keys)
+    h.flush()
+    vim.o.autowrite = false
+    vim.cmd("set makeprg&")
+    t.eq(#a.cli.calls, calls)
+    t.eq({ text(), vim.bo.modified, at.messages() }, { "hi", true, { KEPT } })
+  end)
+end
+
+at.test("autowrite right after :w in an empty composer doesn't send what is typed next", elsewhere, function (a)
+  draft(a)
+  local calls = #a.cli.calls
+  write("")
+  press(":w<CR>")
+  h.flush()
+  write("hi")
+  vim.cmd("silent wall")
+  t.eq({ #a.cli.calls, text() }, { calls, "hi" })
 end)
 
 ---@param root string

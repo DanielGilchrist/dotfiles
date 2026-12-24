@@ -1,3 +1,4 @@
+local hunks = require("agent.generate.hunks")
 local target = require("agent.generate.target")
 local util = require("agent.generate.util")
 
@@ -234,9 +235,32 @@ function M.fix_task(fix, anchor)
   return table.concat(lines, "\n")
 end
 
+---@param window     agent.gen.Window
+---@param line_count integer
+---@return string? nil when the whole file is shown
+local function shown_part(window, line_count)
+  if window.from == 0 and window.to == line_count - 1 then return nil end
+  return ("Only lines %d-%d of the file's %d are shown, and blocks for this file can only go in those lines."):format(
+    window.from + 1, window.to + 1, line_count)
+end
+
+---@param buf integer the current file's
+---@return string? nil when no other file has any
+local function unsaved_blocks(buf)
+  local paths = vim.iter(hunks.all())
+    :map(function (t) return t.hunk.buf end)
+    :filter(function (b) return b ~= buf and vim.bo[b].modified end)
+    :unique()
+    :map(util.buf_name)
+    :join(", ")
+  if paths == "" then return nil end
+  return ("Your earlier blocks in %s aren't saved, so Read and Grep show those files without them. What they define exists."):format(paths)
+end
+
 ---@param request agent.gen.AskRequest | agent.gen.FixRequest | agent.gen.FollowUpRequest
+---@param buf     integer the current file's
 ---@return string[]
-local function earlier_turns(request)
+local function earlier_turns(request, buf)
   if request.kind ~= "follow_up" then return {} end
   local out = {}
   for _, turn in ipairs(request.turns) do
@@ -244,6 +268,7 @@ local function earlier_turns(request)
     table.insert(out, "You replied with these edit blocks:")
     table.insert(out, turn.reply)
   end
+  table.insert(out, unsaved_blocks(buf))
   return out
 end
 
@@ -257,6 +282,7 @@ function M.user_message(m)
     file_text(m.buf, m.anchor, m.window, m.focus),
     "</file>"
   }
+  table.insert(parts, shown_part(m.window, vim.api.nvim_buf_line_count(m.buf)))
   local cursor = cursor_line(m.buf, m.anchor, m.focus)
   if cursor then table.insert(parts, cursor) end
   local diags = m.request.kind ~= "fix" and diagnostics_near(m.buf, (target.rows(m.anchor))) or {}
@@ -270,7 +296,7 @@ function M.user_message(m)
       table.insert(parts, "<hover>\n" .. h .. "\n</hover>")
     end
   end
-  vim.list_extend(parts, earlier_turns(m.request))
+  vim.list_extend(parts, earlier_turns(m.request, m.buf))
   if m.request.kind == "follow_up" and m.anchor.kind == "replace" then
     table.insert(parts, "The lines between <selection> and </selection> are the code this task reworks.")
   end

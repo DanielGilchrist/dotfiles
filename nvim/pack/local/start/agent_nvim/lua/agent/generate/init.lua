@@ -685,6 +685,12 @@ local function start(request)
     notify.warn("buffer isn't modifiable")
     return
   end
+  local before = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  hunks.reload_changed(buf)
+  if not vim.deep_equal(before, vim.api.nvim_buf_get_lines(buf, 0, -1, false)) then
+    notify.warn(("%s changed on disk and was reloaded. Ask again"):format(util.buf_name(buf)))
+    return
+  end
   job_count = job_count + 1
   local ns = vim.api.nvim_create_namespace("agent_generate_" .. job_count)
   local at, cwd = target.for_request(buf, ns, request), vim.fn.getcwd()

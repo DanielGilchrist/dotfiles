@@ -3,6 +3,7 @@ local decor = require("agent.generate.decor")
 local spans = require("agent.generate.spans")
 local timeline = require("agent.generate.timeline")
 local util = require("agent.generate.util")
+local buf_utils = require("utils.buf")
 local notify = require("utils.notify").with_title("agent")
 
 --- Code Claude wrote that the user hasn't accepted or declined yet, per
@@ -205,9 +206,16 @@ function M.pending(buf)
 end
 
 ---@param buf integer
----@return boolean whether a reply is still writing into it
-function M.is_writing(buf)
-  return vim.iter(open_in(buf)):any(function (t) return t.hunk.state == "writing" end)
+---@return boolean whether it has hunks, pending or being written
+function M.any(buf)
+  return #open_in(buf) > 0
+end
+
+--- Reloads a buffer whose file changed on disk, unless it has hunks, as a
+--- reload drops those.
+---@param buf integer
+function M.reload_changed(buf)
+  if not M.any(buf) then buf_utils.reload_changed(buf) end
 end
 
 ---@return integer pending hunks in loaded buffers

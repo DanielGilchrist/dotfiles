@@ -545,7 +545,7 @@ function M.add_comment(opts)
     else
       s, e = target_range()
     end
-    if vim.bo[buf].modified and not require("agent.generate.hunks").is_writing(buf) then vim.cmd("silent! update") end
+    if vim.bo[buf].modified and not require("agent.generate.hunks").any(buf) then vim.cmd("silent! update") end
     e = math.min(e, vim.api.nvim_buf_line_count(buf))
     s = math.min(s, e)
     range = { s, e }

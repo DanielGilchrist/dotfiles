@@ -11,12 +11,22 @@ local M = {}
 ---@class agent.Composer
 ---@field buf      integer
 ---@field to?      string The agent its window names, and the one that gets the text
----@field entered  boolean Whether the cursor is in it, which it isn't when `:wa` elsewhere writes it
 ---@field sending? vim.async.Task<agent.Outcome ...>
 ---@field kept?    integer The changedtick of the text last said to be kept
 
 ---@type agent.Composer?
 local composer
+
+local WRITES = { write = true, wq = true, xit = true, exit = true, update = true }
+
+--- Whether a typed command line writes the buffer it is typed in, and not
+--- some other file.
+---@param line string
+---@return boolean
+local function is_write(line)
+  local ok, cmd = pcall(vim.api.nvim_parse_cmd, line, {})
+  return ok and WRITES[cmd.cmd] == true and #cmd.args == 0
+end
 
 ---@param c agent.Composer
 ---@return boolean
@@ -105,18 +115,33 @@ local function ensure()
   vim.bo[buf].swapfile = false
   pcall(vim.api.nvim_buf_set_name, buf, "agent-composer")
   ---@type agent.Composer
-  local c = { buf = buf, entered = false }
+  local c = { buf = buf }
   composer = c
+  local asked = false
 
   vim.keymap.set("n", "<C-s>", function () submit(c, true) end, { buffer = buf, silent = true, desc = "agent: submit" })
   vim.keymap.set("i", "<C-s>", "<Esc><C-s>", { buffer = buf, silent = true, remap = true, desc = "agent: submit" })
+  vim.keymap.set("n", "ZZ", function () submit(c, true) end, { buffer = buf, silent = true, desc = "agent: submit" })
   vim.keymap.set("n", "q", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
   vim.keymap.set("n", "<Esc><Esc>", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
+
+  local group = vim.api.nvim_create_augroup("agent_nvim_composer", { clear = true })
+
+  vim.api.nvim_create_autocmd("CmdlineLeave", {
+    group = group,
+    pattern = ":",
+    desc = "Tells a :w in the composer from 'autowrite' and :wa, which write it too",
+    callback = function ()
+      if vim.v.event.abort or vim.api.nvim_get_current_buf() ~= buf then return end
+      asked = is_write(vim.fn.getcmdline())
+      vim.schedule(function () asked = false end)
+    end
+  })
 
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     buffer = buf,
     callback = function ()
-      if not (c.entered or sending(c)) and is.not_empty(vim.trim(buf_utils.text(buf))) then
+      if not (asked or sending(c)) and is.not_empty(vim.trim(buf_utils.text(buf))) then
         local tick = vim.api.nvim_buf_get_changedtick(buf)
         if c.kept == tick then return end
         c.kept = tick
@@ -129,22 +154,14 @@ local function ensure()
   })
 
   vim.api.nvim_create_autocmd("QuitPre", {
-    group = vim.api.nvim_create_augroup("agent_nvim_composer", { clear = true }),
+    group = group,
     desc = "Has a :wqa that the text stops say so again",
     callback = function () c.kept = nil end
   })
 
   vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
     buffer = buf,
-    callback = function ()
-      c.entered = true
-      address(c)
-    end
-  })
-
-  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
-    buffer = buf,
-    callback = function () c.entered = false end
+    callback = function () address(c) end
   })
 
   return c

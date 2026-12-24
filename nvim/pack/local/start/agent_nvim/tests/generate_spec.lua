@@ -249,6 +249,90 @@ t.test("the cursor is tagged in the file and stated after it", function ()
   t.ok(sent:find('\nCursor: line 2, column 7 (before "x = 1")\n', 1, true), "cursor line missing")
 end)
 
+t.test("a file too long to send whole says which lines are shown", function ()
+  local long = {}
+  for i = 1, 4000 do long[i] = "line " .. i end
+  h.open("long.lua", long)
+  h.cursor(3000)
+  h.run("generate", "x", "@@ cursor # x\ny")
+  local part = "\n4000\tline 4000\n</file>\nOnly lines 1500-4000 of the file's 4000 are shown, and blocks for this file can only go in those lines.\nCursor: "
+  t.ok(h.sent[#h.sent]:find(part, 1, true), "the part isn't stated")
+  h.open("a.lua", A)
+  h.run("generate", "x", "@@ cursor # x\ny")
+  t.ok(h.sent[#h.sent]:find("\n</file>\nCursor: ", 1, true), "a whole file is said to be a part")
+end)
+
+local UNSAVED = "\nYour earlier blocks in b.lua, n.lua aren't saved, so Read and Grep show those files without them. What they define exists.\n"
+
+t.test("a follow-up says which other files hold blocks that aren't saved", function ()
+  h.file("b.lua", B)
+  h.open("a.lua", A)
+  local reply = "@@ replace lines 2-2 # one\nlocal y = 1\n@@ after line 1 of b.lua # two\nb\n@@ end of b.lua # three\nb\n@@ new file n.lua # four\nN1\n"
+  h.run("generate", "x", reply)
+  h.run("follow_up", "y", "@@ cursor # x\ny")
+  t.ok(h.sent[#h.sent]:find(UNSAVED, 1, true), h.sent[#h.sent])
+  h.run("generate", "y", "@@ cursor # x\ny")
+  t.ok(not h.sent[#h.sent]:find("aren't saved", 1, true), "said without a follow-up")
+  vim.api.nvim_buf_call(vim.fn.bufnr("n.lua"), function () vim.cmd("silent write") end)
+  hunks.accept_all()
+  h.run("follow_up", "z", "@@ cursor # x\ny")
+  vim.fn.delete("n.lua")
+  t.ok(not h.sent[#h.sent]:find("aren't saved", 1, true), "saved blocks are said not to be")
+end)
+
+for what, ask in pairs({
+  ["an ask"] = function () generate.generate() end,
+  ["a visual ask"] = function ()
+    h.select(2, 3)
+    generate.generate()
+  end,
+  ["a follow-up"] = function () generate.follow_up() end
+}) do
+  t.test(what .. " in a file that changed on disk reloads it and stops", function ()
+    local a = h.open("a.lua", A)
+    h.run("generate", "x", "@@ replace lines 2-2 # one\nlocal y = 1\n")
+    hunks.accept_all()
+    local started = #h.argv
+    h.file("a.lua", { "new", unpack(A) })
+    ask()
+    t.eq({ h.lines(a), #h.argv, h.notified }, {
+      { "new", unpack(A) }, started, { { level = "warn", msg = "a.lua changed on disk and was reloaded. Ask again" } }
+    })
+    t.eq(require("agent.generate.box").current(), nil)
+    ask()
+    t.ok(require("agent.generate.box").current(), "asking again opened no box")
+  end)
+end
+
+t.test("an ask in a file written again with the same text opens", function ()
+  local a = h.open("a.lua", A)
+  local later = os.time() + 10
+  vim.uv.fs_utime("a.lua", later, later)
+  h.start("generate")
+  t.ok(require("agent.generate.box").current(), "no box opened")
+  t.eq({ h.lines(a), h.notified }, { A, {} })
+end)
+
+t.test("changes that aren't accepted yet outlive the file changing on disk", function ()
+  local b = h.open("b.lua", B)
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nreturn 3\n")
+  vim.cmd("silent write")
+  h.file("b.lua", { "new", unpack(B) })
+  h.start("generate")
+  t.ok(require("agent.generate.box").current(), "no box opened")
+  t.eq({ h.lines(b), h.notified }, { { B[1], "return 3" }, {} })
+  t.eq(#hunks.pending(b), 1)
+end)
+
+t.test("an ask in a buffer with unsaved changes opens though its file changed", function ()
+  local a = h.open("a.lua", A)
+  vim.api.nvim_buf_set_lines(a, 0, 1, false, { "mine" })
+  h.file("a.lua", { "new", unpack(A) })
+  h.start("generate")
+  t.ok(require("agent.generate.box").current(), "no box opened")
+  t.eq({ h.lines(a)[1], h.notified }, { "mine", {} })
+end)
+
 t.test("the stated cursor column counts characters, not bytes", function ()
   h.open("m.lua", { 'local s = "héllo" .. x' })
   h.cursor(1, 22)

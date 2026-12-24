@@ -152,6 +152,11 @@ local function settle(attached, status)
   notify.warn(("attach %s exited with %d"):format(name, status))
 end
 
+local function reload_files()
+  local hunks = require("agent.generate.hunks")
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do hunks.reload_changed(buf) end
+end
+
 ---@param what agent.Attachable
 local function run(what)
   local name = what.name
@@ -178,6 +183,11 @@ local function run(what)
     buffer = buf,
     desc = "agent: edit scrollback",
     silent = true
+  })
+  vim.api.nvim_create_autocmd("WinLeave", {
+    buffer = buf,
+    nested = true,
+    callback = reload_files
   })
   vim.api.nvim_create_autocmd("TermClose", {
     buffer = buf,
