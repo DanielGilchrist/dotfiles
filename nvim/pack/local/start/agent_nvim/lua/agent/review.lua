@@ -220,14 +220,11 @@ local function finish(review)
   diff.close()
   places.hide(review)
   active = nil
-  local left, why = store.clear(review.root)
-  if not left then
+  local cleared, why = store.clear(review.root)
+  if not cleared then
     notify.error("couldn't delete the saved review: " .. why)
-  else
-    if left.others then notify.warn("another Neovim saved its own review of this repo, that one is still there") end
-    if left.older then
-      notify.warn("a review of this repo saved by an older version is kept in\n" .. left.older)
-    end
+  elseif cleared == "others" then
+    notify.warn("another Neovim saved its own review of this repo, that one is still there")
   end
   notify.info("review ended")
 end

@@ -3,10 +3,8 @@ local is = require("utils.is")
 --- Keeps the unfinished review of each repository on disk. A save replaces the
 --- one before it whole or not at all, and never one that can't be read.
 ---
---- Each format has a directory of its own, since a Neovim started before an
---- update goes on saving the way it did. The unversioned one is only read when
---- there is no newer save, and only ever renamed: it is moved out of the way
---- once it is saved anew, so one found beside a newer save was written since.
+--- The directory is named after the format, since a Neovim started before an
+--- update goes on saving the way it did.
 ---@class AgentReviewStore
 local M = {}
 
@@ -183,62 +181,11 @@ end
 
 ---@param raw table
 ---@return agent.review.Saved
-local function current_format(raw)
+local function saved_in(raw)
   return {
     base = base_in(raw.base),
     reviewed = list_in(raw.reviewed, "reviewed", path_in),
     comments = list_in(raw.comments, "comments", comment_in),
-    message = message_in(raw.message)
-  }
-end
-
-local ESCAPES = { a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v" }
-
---- The unversioned format kept the names git printed quoted as they were.
----@param value unknown
----@param what  string
----@return string
-local function quoted_path_in(value, what)
-  local path = string_in(value, what)
-  local quoted = path:match('^"(.*)"$')
-  if not quoted then return path_in(path, what) end
-  return path_in((quoted:gsub("\\(.)([0-7]?[0-7]?)", function (escape, rest)
-    local byte = #rest == 2 and tonumber(escape .. rest, 8)
-    if byte then return string.char(byte) end
-    return (ESCAPES[escape] or escape) .. rest
-  end)), what)
-end
-
----@param value unknown
----@param what  string
----@return agent.review.Comment
-local function unversioned_comment_in(value, what)
-  local raw = table_in(value, what)
-  ---@type agent.review.WholeFile | agent.review.Lines
-  local anchor = { kind = "file" }
-  if raw.file_level ~= true then
-    anchor = {
-      kind = "lines",
-      lnum = line_in(raw.lnum, what .. ".lnum"),
-      code = list_in(raw.code, what .. ".code", string_in)
-    }
-  end
-  return {
-    path = path_in(raw.relpath, what .. ".relpath"),
-    ft = string_in(raw.ft, what .. ".ft"),
-    text = string_in(raw.text, what .. ".text"),
-    anchor = anchor
-  }
-end
-
----@param raw table
----@return agent.review.Saved
-local function unversioned_format(raw)
-  local base = string_in(raw.base, "base")
-  return {
-    base = base == "HEAD" and { kind = "working" } or { kind = "commit", sha = base },
-    reviewed = list_in(raw.reviewed, "reviewed", quoted_path_in),
-    comments = list_in(raw.comments, "comments", unversioned_comment_in),
     message = message_in(raw.message)
   }
 end
@@ -274,11 +221,9 @@ local function written_in(saved)
 end
 
 ---@param root string
----@return string path, string unversioned
-local function paths_of(root)
-  local dir = vim.fn.stdpath("data") .. "/agent_review/"
-  local name = root:gsub("[/\\]", "%%") .. ".json"
-  return dir .. "v2/" .. name, dir .. name
+---@return string
+local function path_of(root)
+  return vim.fn.stdpath("data") .. "/agent_review/v2/" .. root:gsub("[/\\]", "%%") .. ".json"
 end
 
 ---@param path string
@@ -294,11 +239,10 @@ local function contents(path)
   return text, unread
 end
 
----@param path   string
----@param format fun(raw: table): agent.review.Saved
+---@param path string
 ---@return agent.review.NotFound | agent.review.Readable | agent.review.Unreadable found
 ---@return string? by The Neovim that saved it
-local function load(path, format)
+local function load(path)
   local text, why = contents(path)
   if not text then
     if not why then return { kind = "none" } end
@@ -309,7 +253,7 @@ local function load(path, format)
   local ok, saved = pcall(function ()
     local raw = table_in(vim.json.decode(text), "the review")
     if is.string(raw.by) then by = raw.by:match("^[%d-]+$") end
-    return format(raw)
+    return saved_in(raw)
   end)
   if not ok then return { kind = "unreadable", path = path, why = tostring(saved) } end
   return { kind = "saved", saved = saved }, by
@@ -323,11 +267,10 @@ local known = {}
 ---@param root string
 ---@return agent.review.NotFound | agent.review.Readable | agent.review.Unreadable
 function M.read(root)
-  local path, unversioned = paths_of(root)
-  local found = load(path, current_format)
+  local path = path_of(root)
+  local found = load(path)
   known[path] = found.kind == "saved" and written_in(found.saved) or nil
-  if found.kind ~= "none" then return found end
-  return (load(unversioned, unversioned_format))
+  return found
 end
 
 ---@param path string
@@ -391,9 +334,9 @@ end
 ---@return_overload true, string? kept Where a review another Neovim saved meanwhile went
 ---@return_overload false, string
 function M.write(root, saved)
-  local path, unversioned = paths_of(root)
+  local path = path_of(root)
   local text, written = encode(saved), written_in(saved)
-  local found, by = load(path, current_format)
+  local found, by = load(path)
   local theirs = found.kind == "saved" and written_in(found.saved)
   if known[path] == written and (found.kind == "none" or theirs and theirs ~= written) then return true end
   if found.kind == "saved" and encode(found.saved) == text then
@@ -413,35 +356,22 @@ function M.write(root, saved)
   local replaced, why = replace(path, text)
   if not replaced then return false, why end
   known[path] = written
-  if found.kind == "none" then set_aside(unversioned) end
   return true, kept
 end
 
----@class agent.review.Left Reviews that others saved, by where they are now
----@field older?  string By an older version of this plugin
----@field others? string By another Neovim
-
 --- Deletes the saved review, unless another Neovim has saved its own there.
 ---@param root string
----@return_overload agent.review.Left
+---@return_overload "deleted" | "others"
 ---@return_overload nil, string
 function M.clear(root)
-  local path, unversioned = paths_of(root)
-  ---@type agent.review.Left
-  local left = {}
-  local found = load(path, current_format)
+  local path = path_of(root)
+  local found = load(path)
   local own = found.kind == "saved" and written_in(found.saved) == known[path]
   known[path] = nil
-  if found.kind ~= "none" and not own then
-    left.others = path
-  else
-    local gone, why, code = vim.uv.fs_unlink(path)
-    if not gone and code ~= "ENOENT" then return nil, why end
-  end
-  local moved, where = set_aside(unversioned)
-  if not moved then return nil, where end
-  left.older = where
-  return left
+  if found.kind ~= "none" and not own then return "others" end
+  local gone, why, code = vim.uv.fs_unlink(path)
+  if not gone and code ~= "ENOENT" then return nil, why end
+  return "deleted"
 end
 
 return M

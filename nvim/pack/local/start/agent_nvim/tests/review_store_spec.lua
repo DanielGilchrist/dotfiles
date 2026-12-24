@@ -6,12 +6,12 @@ local ROOT = "/some/repo"
 
 --- Runs `fn` with an empty place to save in.
 ---@param what string
----@param fn   fun(path: string, unversioned: string) Gets where the review of `ROOT` is saved now, and where it was
+---@param fn   fun(path: string) Gets where the review of `ROOT` is saved
 local function test(what, fn)
   t.test(what, function ()
     local data = vim.fn.tempname()
     h.replace(vim.fn, "stdpath", function () return data end)
-    fn(data .. "/agent_review/v2/%some%repo.json", data .. "/agent_review/%some%repo.json")
+    fn(data .. "/agent_review/v2/%some%repo.json")
   end)
 end
 
@@ -86,10 +86,10 @@ end)
 
 test("a review is found until it is cleared", function (path)
   t.eq(store.read(ROOT), { kind = "none" })
-  t.eq({ store.clear(ROOT) }, { {} })
+  t.eq({ store.clear(ROOT) }, { "deleted" })
   store.write(ROOT, SAVED)
   t.eq(beside(path), { "%some%repo.json" })
-  t.eq({ store.clear(ROOT) }, { {} })
+  t.eq({ store.clear(ROOT) }, { "deleted" })
   t.eq(store.read(ROOT), { kind = "none" })
 end)
 
@@ -128,72 +128,6 @@ test("a review can't be saved where a directory can't be made", function (path)
   t.ok(h.must(why, "no reason") ~= "", "no reason")
 end)
 
----@param fields? table
----@return table
-local function unversioned(fields)
-  return vim.tbl_extend("force", { base = "HEAD", reviewed = vim.empty_dict(), comments = vim.empty_dict() }, fields or {})
-end
-
-test("the unversioned format is read whole", function (_, unversioned_path)
-  put(unversioned_path, vim.json.encode(unversioned({
-    base = "ad50fa4e",
-    reviewed = { "a.lua", "a b.lua", [["\303\274\t\"\\303.txt"]] },
-    message = " look\n",
-    comments = {
-      { relpath = "a.lua", ft = "lua", lnum = 5, nlines = 2, code = { "x", "y" }, text = "why?" },
-      { relpath = "a.lua", ft = "lua", lnum = 7, nlines = 3, code = { "x" }, text = "formatted since" },
-      { relpath = "a.lua", ft = "lua", lnum = 1, nlines = 1, code = vim.empty_dict(), text = "split", file_level = true }
-    }
-  })))
-  t.eq(store.read(ROOT), {
-    kind = "saved",
-    saved = {
-      base = { kind = "commit", sha = "ad50fa4e" },
-      reviewed = { "a.lua", "a b.lua", "ü\t\"\\303.txt" },
-      message = "look",
-      comments = {
-        { path = "a.lua", ft = "lua", text = "why?", anchor = { kind = "lines", lnum = 5, code = { "x", "y" } } },
-        { path = "a.lua", ft = "lua", text = "formatted since", anchor = { kind = "lines", lnum = 7, code = { "x" } } },
-        { path = "a.lua", ft = "lua", text = "split", anchor = { kind = "file" } }
-      }
-    }
-  })
-  put(unversioned_path, vim.json.encode(unversioned()))
-  t.eq(store.read(ROOT), { kind = "saved", saved = { base = { kind = "working" }, reviewed = {}, comments = {} } })
-end)
-
-test("a review is moved to the new format, its old file kept out of the way", function (path, unversioned_path)
-  local before = vim.json.encode(unversioned({ message = "before" }))
-  put(unversioned_path, before)
-  t.eq({ store.write(ROOT, SAVED) }, { true })
-  t.eq(beside(path), { "%some%repo.json" })
-  t.eq(beside(unversioned_path), { "kept", "v2" })
-  t.eq(text_in(kept(unversioned_path)), before)
-  t.eq({ store.clear(ROOT) }, { {} })
-  t.eq(store.read(ROOT), { kind = "none" })
-end)
-
-test("the old file stays where it is until the new one is written", function (path, unversioned_path)
-  local before = vim.json.encode(unversioned({ message = "before" }))
-  put(unversioned_path, before)
-  h.replace(vim.uv, "fs_rename", function () return nil, "EIO: i/o error", "EIO" end)
-  t.eq({ store.write(ROOT, SAVED) }, { false, "EIO: i/o error" })
-  t.eq(text_in(unversioned_path), before)
-  t.eq(beside(path), {})
-end)
-
-test("what an older version saves later is neither read nor deleted, and mentioned at the end", function (_, unversioned_path)
-  store.write(ROOT, SAVED)
-  local late = vim.json.encode(unversioned({ message = "late" }))
-  put(unversioned_path, late)
-  t.eq(store.read(ROOT), { kind = "saved", saved = SAVED })
-  store.write(ROOT, { base = { kind = "working" }, reviewed = {}, comments = {} })
-  t.eq(text_in(unversioned_path), late)
-  t.eq({ store.clear(ROOT) }, { { older = kept(unversioned_path) } })
-  t.eq(store.read(ROOT), { kind = "none" })
-  t.eq(text_in(kept(unversioned_path)), late)
-end)
-
 ---@param message string
 ---@param lnum?   integer
 ---@return agent.review.Saved
@@ -222,7 +156,7 @@ test("what another Neovim saved meanwhile isn't deleted", function (path)
   store.write(ROOT, SAVED)
   local theirs = with({ message = "theirs" })
   put(path, theirs)
-  t.eq({ store.clear(ROOT) }, { { others = path } })
+  t.eq({ store.clear(ROOT) }, { "others" })
   t.eq(text_in(path), theirs)
 end)
 
@@ -254,7 +188,7 @@ test("a save that only says where the comments are now isn't another review", fu
   t.eq({ theirs.write(ROOT, saying("same", 5)) }, { true })
   t.eq({ store.write(ROOT, saying("same", 9)) }, { true })
   t.eq(beside(path), { "%some%repo.json" })
-  t.eq({ theirs.clear(ROOT) }, { {} })
+  t.eq({ theirs.clear(ROOT) }, { "deleted" })
 end)
 
 test("a review another Neovim ended is saved again only with something new in it", function (path)
@@ -297,13 +231,14 @@ test("a save by a Neovim with a strange name is kept beside the others", functio
 end)
 
 for _, length in ipairs({ 241, 250 }) do
-  test(("the review of a repo with a path of %d bytes is saved and kept"):format(length), function (_, unversioned_path)
+  test(("the review of a repo with a path of %d bytes is saved and kept"):format(length), function (path)
     local root = "/" .. ("d"):rep(length - 1)
     t.eq({ store.write(root, SAVED) }, { true })
     t.eq(store.read(root), { kind = "saved", saved = SAVED })
-    local late = vim.fs.dirname(unversioned_path) .. "/" .. root:gsub("/", "%%") .. ".json"
-    put(late, "late")
-    t.eq({ store.clear(root) }, { { older = kept(late) } })
+    local saved_at = vim.fs.dirname(path) .. "/" .. root:gsub("/", "%%") .. ".json"
+    put(saved_at, "theirs")
+    t.eq({ store.write(root, SAVED) }, { true })
+    t.eq(text_in(kept(saved_at)), "theirs")
   end)
 end
 
@@ -347,15 +282,6 @@ for _, case in ipairs({
     t.eq(text_in(kept(path)), text)
   end)
 end
-
-test("an unversioned review that can't be read is kept by the next save", function (path, unversioned_path)
-  local text = vim.json.encode(unversioned({ comments = { { relpath = "a", ft = "", text = "x", lnum = "50", code = {} } } }))
-  put(unversioned_path, text)
-  t.eq(store.read(ROOT), { kind = "unreadable", path = unversioned_path, why = "comments[1].lnum isn't a line number" })
-  t.eq({ store.write(ROOT, SAVED) }, { true })
-  t.eq(text_in(kept(unversioned_path)), text)
-  t.eq(beside(path), { "%some%repo.json" })
-end)
 
 test("each review that can't be read is kept", function (path)
   for _, text in ipairs({ "one", "two" }) do

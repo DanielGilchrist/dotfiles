@@ -10,7 +10,6 @@ local notes = vim.api.nvim_create_namespace("agent_review")
 ---@field repo     tests.Repo
 ---@field review   AgentReview
 ---@field saved_at string Where a review is saved
----@field saved_at_before string Where one was before the format had a version
 ---@field pickers  table[]
 ---@field sent     string[]
 ---@field outcome  { value: agent.Outcome }
@@ -72,7 +71,6 @@ local function test(what, make, fn)
       repo = repo,
       review = load_review(),
       saved_at = data .. "/agent_review/v2/" .. repo.root:gsub("/", "%%") .. ".json",
-      saved_at_before = data .. "/agent_review/" .. repo.root:gsub("/", "%%") .. ".json",
       pickers = {},
       sent = sent,
       outcome = outcome,
@@ -348,25 +346,24 @@ test("ending a review with comments asks first", ten_lines, function (a)
   t.eq(a.review.status(), "")
 end)
 
---- The format reviews were saved in before it had a version.
 ---@param a      tests.Review
 ---@param fields table
 local function saved_before(a, fields)
-  vim.fn.mkdir(vim.fs.dirname(a.saved_at_before), "p")
-  vim.fn.writefile({ vim.json.encode(vim.tbl_extend("keep", fields, { base = "HEAD", reviewed = {}, comments = {} })) }, a.saved_at_before)
+  vim.fn.mkdir(vim.fs.dirname(a.saved_at), "p")
+  vim.fn.writefile({ vim.json.encode(vim.tbl_extend("keep", fields, { base = { kind = "working" }, reviewed = {}, comments = {} })) }, a.saved_at)
 end
 
-local OLD_COMMENTS = {
-  { relpath = "src/a.lua", ft = "lua", lnum = 2, nlines = 2, code = { "line 2", "line 3" }, text = "rename\nthese" },
-  { relpath = "src/a.lua", ft = "lua", lnum = 5, nlines = 1, code = { "line 5" }, text = "why?" },
-  { relpath = "src/a.lua", ft = "lua", lnum = 1, nlines = 1, code = {}, text = "split it", file_level = true }
+local COMMENTS = {
+  { path = "src/a.lua", ft = "lua", text = "rename\nthese", anchor = { kind = "lines", lnum = 2, code = { "line 2", "line 3" } } },
+  { path = "src/a.lua", ft = "lua", text = "why?", anchor = { kind = "lines", lnum = 5, code = { "line 5" } } },
+  { path = "src/a.lua", ft = "lua", text = "split it", anchor = { kind = "file" } }
 }
 
-test("a review saved by the version before resumes with everything in it", on_a_branch, function (a)
+test("a saved review resumes with everything in it", on_a_branch, function (a)
   saved_before(a, {
-    base = a.repo:git("rev-parse", "main"),
+    base = { kind = "commit", sha = a.repo:git("rev-parse", "main") },
     reviewed = { "src/b.lua" },
-    comments = OLD_COMMENTS,
+    comments = COMMENTS,
     message = "look at\nthis"
   })
   open(a, "src/a.lua")
@@ -455,14 +452,6 @@ test("a saved comment is where it is in the file, whatever was typed and thrown 
   t.eq(listed(a), { "src/a.lua:2-3  rename" })
 end)
 
-test("a review an older version saves meanwhile is mentioned when this one ends", ten_lines, function (a)
-  open(a, "src/a.lua")
-  start(a, "Working tree")
-  saved_before(a, { comments = OLD_COMMENTS })
-  a.review.reset()
-  told("warn: a review of this repo saved by an older version is kept in\n" .. vim.fs.dirname(a.saved_at_before) .. "/kept/" .. vim.fs.basename(a.saved_at_before))
-end)
-
 test("a review that can't be saved says so", ten_lines, function (a)
   open(a, "src/a.lua")
   start(a, "Working tree")
@@ -472,21 +461,21 @@ test("a review that can't be saved says so", ten_lines, function (a)
 end)
 
 test("a saved review that can't be read is reported and kept", ten_lines, function (a)
-  local broken = vim.tbl_extend("force", h.must(OLD_COMMENTS[1], "no comment"), { lnum = "50" })
-  saved_before(a, { comments = { broken, OLD_COMMENTS[2] } })
-  local before = vim.fn.readfile(a.saved_at_before)
+  local broken = vim.tbl_deep_extend("force", h.must(COMMENTS[1], "no comment"), { anchor = { lnum = "50" } })
+  saved_before(a, { comments = { broken, COMMENTS[2] } })
+  local before = vim.fn.readfile(a.saved_at)
   open(a, "src/a.lua")
   start_asking(a, 1)
   t.eq(messages(), {
-    "warn: the saved review can't be read: comments[1].lnum isn't a line number. A new one moves it to a directory beside it called kept:\n" .. a.saved_at_before
+    "warn: the saved review can't be read: comments[1].anchor.lnum isn't a line number. A new one moves it to a directory beside it called kept:\n" .. a.saved_at
   })
-  t.eq(vim.fn.readfile(a.saved_at_before), before)
+  t.eq(vim.fn.readfile(a.saved_at), before)
   start(a, "Working tree")
-  t.eq(vim.fn.readfile(vim.fs.dirname(a.saved_at_before) .. "/kept/" .. vim.fs.basename(a.saved_at_before)), before)
+  t.eq(vim.fn.readfile(vim.fs.dirname(a.saved_at) .. "/kept/" .. vim.fs.basename(a.saved_at)), before)
 end)
 
 test("a saved review outlives choosing to start fresh, until there is a new one", ten_lines, function (a)
-  saved_before(a, { comments = OLD_COMMENTS })
+  saved_before(a, { comments = COMMENTS })
   open(a, "src/a.lua")
   a.choose["Resume"] = "start fresh"
   start_asking(a, 2)
@@ -497,7 +486,7 @@ test("a saved review outlives choosing to start fresh, until there is a new one"
 end)
 
 test("a review whose base is gone keeps its comments and asks for another", ten_lines, function (a)
-  saved_before(a, { base = ("deadbeef"):rep(5), comments = OLD_COMMENTS, message = "look at\nthis" })
+  saved_before(a, { base = { kind = "commit", sha = ("deadbeef"):rep(5) }, comments = COMMENTS, message = "look at\nthis" })
   open(a, "src/a.lua")
   a.choose["Resume"] = "resume"
   start_asking(a, 2)
