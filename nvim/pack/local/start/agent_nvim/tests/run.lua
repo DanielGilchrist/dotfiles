@@ -1,10 +1,7 @@
 local root = vim.fn.getcwd()
+vim.opt.runtimepath:prepend(vim.fs.normalize(root .. "/../../../.."))
 vim.opt.runtimepath:prepend(root)
-package.path = table.concat({
-  root .. "/tests/?.lua",
-  vim.fs.normalize(root .. "/../../../../lua") .. "/?.lua",
-  package.path
-}, ";")
+package.path = root .. "/tests/?.lua;" .. package.path
 
 vim.o.showmode = false
 require("helpers").install()

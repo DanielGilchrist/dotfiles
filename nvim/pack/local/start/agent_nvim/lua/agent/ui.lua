@@ -47,7 +47,6 @@ local function name_problem(name)
   if name == "" then return nil end
   if #name > NAME_MAX then return "too long (" .. #name .. "/" .. NAME_MAX .. ")" end
   if not name:match("^%w[%w._-]*$") then return NAME_RULE end
-  if name == "agents" then return "'agents' is reserved" end
   return nil
 end
 
@@ -106,8 +105,29 @@ function M.agent_name(prompt, on_confirm, default)
   )
 end
 
----@param on_submit fun(text: string)
----@param opts?     { title?: string, initial?: string, split?: boolean, on_close?: fun() }
+--- Shows `buf` in the window for writing a prompt, below everything else.
+---@param buf integer
+---@return integer win
+function M.prompt_split(buf)
+  vim.cmd("botright 10split")
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  return win
+end
+
+---@class agent.PromptOpts
+---@field title?       string
+---@field initial?     string
+---@field split?       boolean Below everything else, instead of floating
+---@field allow_empty? boolean Whether an empty text is submitted, instead of only closing the prompt
+---@field on_close?    fun() Runs once, however the prompt closes, before a text is submitted
+
+---@param on_submit fun(text: string) Gets the text without the space around it
+---@param opts?     agent.PromptOpts
 function M.new_prompt(on_submit, opts)
   opts = opts or {}
   local title = opts.title or " new agent prompt: <C-s> submit, q/<C-c> cancel "
@@ -119,53 +139,38 @@ function M.new_prompt(on_submit, opts)
   if is.not_empty(opts.initial) then
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.initial)
   end
-
-  ---@type integer | nil
-  local win_id
-  local closed = false
-
-  local function close()
-    if closed then return end
-    closed = true
-    if win_id and vim.api.nvim_win_is_valid(win_id) then
-      vim.api.nvim_win_close(win_id, true)
-    end
-    win_id = nil
-    if opts.on_close then opts.on_close() end
+  local on_close = opts.on_close
+  if on_close then
+    vim.api.nvim_buf_attach(buf, false, { on_detach = function () on_close() end })
   end
+
+  local function close() vim.api.nvim_buf_delete(buf, { force = true }) end
 
   local function submit()
     local text = vim.trim(buf_utils.text(buf))
     close()
-    if is.not_empty(text) then on_submit(text) end
+    if opts.allow_empty or is.not_empty(text) then on_submit(text) end
   end
 
   if opts.split then
-    vim.cmd("botright 10split")
-    win_id = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(win_id, buf)
-    vim.wo[win_id].winbar = title
-    vim.wo[win_id].wrap = true
-    vim.wo[win_id].linebreak = true
-    vim.wo[win_id].number = false
-    vim.wo[win_id].relativenumber = false
+    vim.wo[M.prompt_split(buf)].winbar = title
   else
-    win_id = Snacks.win({
+    Snacks.win({
       buf = buf,
       title = title,
       width = 0.7,
       height = 0.5,
       border = "rounded",
-      keys = { q = function () close() end },
-      bo = { filetype = "markdown" },
       wo = { wrap = true, linebreak = true, breakindent = true }
-    }).win
+    })
   end
 
   local map_opts = { buffer = buf, nowait = true, silent = true }
-  vim.keymap.set({ "n", "i" }, "<C-s>", submit, map_opts)
+  vim.keymap.set("n", "<C-s>", submit, map_opts)
   vim.keymap.set("n", "q", close, map_opts)
-  vim.keymap.set("i", "<C-c>", close, map_opts)
+  local remap_opts = { buffer = buf, nowait = true, silent = true, remap = true }
+  vim.keymap.set("i", "<C-s>", "<Esc><C-s>", remap_opts)
+  vim.keymap.set("i", "<C-c>", "<Esc>q", remap_opts)
   vim.cmd("startinsert")
 end
 

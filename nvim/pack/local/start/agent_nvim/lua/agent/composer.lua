@@ -1,4 +1,5 @@
 local recipient = require("agent.recipient")
+local ui = require("agent.ui")
 local buf_utils = require("utils.buf")
 local is = require("utils.is")
 local notify = require("utils.notify").with_title("agent")
@@ -107,8 +108,8 @@ local function ensure()
   local c = { buf = buf, entered = false }
   composer = c
 
-  vim.keymap.set({ "n", "i" }, "<C-s>", function () submit(c, true) end,
-    { buffer = buf, silent = true, desc = "agent: submit" })
+  vim.keymap.set("n", "<C-s>", function () submit(c, true) end, { buffer = buf, silent = true, desc = "agent: submit" })
+  vim.keymap.set("i", "<C-s>", "<Esc><C-s>", { buffer = buf, silent = true, remap = true, desc = "agent: submit" })
   vim.keymap.set("n", "q", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
   vim.keymap.set("n", "<Esc><Esc>", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
 
@@ -169,9 +170,7 @@ function M.show()
     address(c)
     return
   end
-  vim.cmd("botright 10split")
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  local win = ui.prompt_split(buf)
   vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
 end
 

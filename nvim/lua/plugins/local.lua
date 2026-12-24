@@ -11,48 +11,7 @@ local function local_plugin(name, opts)
 end
 
 return {
-  local_plugin("agent_nvim", {
-    keys = {
-      { "<leader>a", desc = "+agent" },
-      { "<leader>an", desc = "new (worktree)" },
-      { "<leader>as", desc = "new (repo cwd)" },
-      { "<leader>ao", desc = "open/pick" },
-      { "<leader>av", mode = "x", desc = "comment on selection" },
-      { "<leader>ap", desc = "prompt" },
-      { "<leader>ag", mode = { "n", "x" }, desc = "generate at cursor / rewrite selection" },
-      { "<leader>aG", mode = { "n", "x" }, desc = "follow up on hunk under cursor / last generation" },
-      { "<leader>af", desc = "fix diagnostics on line" },
-      { "<leader>ah", desc = "pending hunks" },
-      { "<leader>ay", desc = "accept all pending changes" },
-      { "<leader>ax", desc = "decline all pending changes" },
-      { "<leader>al", desc = "last generation log" },
-      { "<leader>ak", desc = "kill agent" },
-      { "<leader>ar", desc = "+review" },
-      { "<leader>arr", desc = "review: start / stop" },
-      { "<leader>arf", desc = "review: file picker" },
-      { "<leader>arm", desc = "review: mark file reviewed" },
-      { "<leader>arc", mode = { "n", "x" }, desc = "review: comment" },
-      { "<leader>arC", desc = "review: comment on whole file" },
-      { "<leader>arg", desc = "review: overview message" },
-      { "<leader>arl", desc = "review: jump to comment" },
-      { "<leader>are", desc = "review: edit comment" },
-      { "<leader>ard", desc = "review: delete comment" },
-      { "<leader>ars", desc = "review: send to agent" },
-      { "<C-.>", mode = { "n", "i", "t", "x" }, desc = "agent: toggle" }
-    },
-    cmd = {
-      "AgentNew",
-      "AgentNewSession",
-      "AgentOpen",
-      "AgentPrompt",
-      "AgentKill",
-      "AgentReview",
-      "AgentReviewComment",
-      "AgentReviewList",
-      "AgentReviewSend",
-      "AgentReviewReset"
-    }
-  }),
+  local_plugin("agent_nvim", { lazy = false }),
   local_plugin("arduino_cli", { ft = "arduino" }),
   local_plugin("bundle_open", { cmd = "BundleOpen" }),
   local_plugin("lint_disable", {

@@ -24,11 +24,6 @@ function M.register()
     silent = true
   })
 
-  vim.keymap.set("t", "<C-S-x>", function () agent().edit_scrollback() end, {
-    desc = "agent: edit scrollback",
-    silent = true
-  })
-
   map("n", function () agent().new_agent() end, "new (worktree)")
   map("N", function () agent().new_agent_no_prompt() end, "new (worktree, no prompt)")
   map("c", function () agent().checkout_agent() end, "checkout branch (attach or create worktree)")

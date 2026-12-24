@@ -3,7 +3,7 @@ local ui = require("agent.ui")
 local composer = require("agent.composer")
 local recipient = require("agent.recipient")
 local terminals = require("agent.terminals")
-local file = require("utils.file")
+local buf_utils = require("utils.buf")
 local is = require("utils.is")
 local ui_utils = require("utils.ui")
 local notify = require("utils.notify").with_title("agent")
@@ -16,9 +16,9 @@ local M = {}
 function M.send_visual()
   local a, b = vim.fn.line("v"), vim.fn.line(".")
   vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
-  local path = vim.api.nvim_buf_get_name(0)
-  if is.empty(path) then
-    notify.warn("buffer has no file path")
+  local path = buf_utils.file_path(0)
+  if not path then
+    notify.warn("this buffer isn't a file the agent can read")
     return
   end
   if vim.bo.modified then vim.cmd("silent! update") end
@@ -141,14 +141,16 @@ function M.open_or_pick()
   end):raise_on_error()
 end
 
----@param sub  "attach" | "checkout" | "repo"
----@param args string[]
-local function spawn_headless(sub, args)
+---@param sub      "attach" | "checkout" | "repo"
+---@param args     string[]
+---@param on_fail? fun()
+local function spawn_headless(sub, args, on_fail)
   local origin = ui.here()
   vim.async.run(function ()
     local prepared, why = host.prepare(sub, args, origin.cwd)
     if not prepared then
       notify.error("agent spawn failed: " .. why)
+      if on_fail then on_fail() end
       return
     end
     notify.info("spawned " .. prepared.name .. " (also in the `agent` TUI)")
@@ -176,16 +178,20 @@ function M.new_agent_no_prompt()
   end)
 end
 
+--- The prompt of an agent that couldn't be started, for the next try.
+---@type string?
+local unsent
+
 function M.new_agent()
   ui.agent_name("agent name", function (name)
+    local initial = unsent
+    unsent = nil
     ui.new_prompt(function (text)
-      local tmp = vim.fn.tempname() .. ".md"
-      if not file.write(tmp, text) then
-        notify.error("could not write seed file")
-        return
-      end
-      spawn_headless("attach", { name, "--seed", tmp })
-    end)
+      spawn_headless("attach", { name, "--prompt=" .. text }, function ()
+        unsent = text
+        notify.info("the prompt is kept, <leader>an opens it again")
+      end)
+    end, { initial = initial })
   end)
 end
 

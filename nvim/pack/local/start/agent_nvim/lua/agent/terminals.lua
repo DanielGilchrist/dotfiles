@@ -174,6 +174,11 @@ local function run(what)
       { buffer = buf, desc = "agent: go to window " .. direction }
     )
   end
+  vim.keymap.set("t", "<C-S-x>", function () require("agent").edit_scrollback() end, {
+    buffer = buf,
+    desc = "agent: edit scrollback",
+    silent = true
+  })
   vim.api.nvim_create_autocmd("TermClose", {
     buffer = buf,
     once = true,
