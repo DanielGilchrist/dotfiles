@@ -119,6 +119,17 @@ function M.prompt_split(buf)
   return win
 end
 
+M.CANCEL_HINT = "q/<C-c> cancel"
+
+--- The keys that cancel a prompt, the same in every one.
+---@param buf    integer
+---@param cancel fun()
+function M.map_cancel(buf, cancel)
+  local opts = { buffer = buf, nowait = true, silent = true, desc = "agent: cancel" }
+  for _, lhs in ipairs({ "q", "<Esc><Esc>", "<C-c>" }) do vim.keymap.set("n", lhs, cancel, opts) end
+  vim.keymap.set("i", "<C-c>", "<C-g>u<Esc><C-c>", vim.tbl_extend("force", opts, { remap = true }))
+end
+
 ---@class agent.PromptOpts
 ---@field title?       string
 ---@field initial?     string
@@ -130,7 +141,7 @@ end
 ---@param opts?     agent.PromptOpts
 function M.new_prompt(on_submit, opts)
   opts = opts or {}
-  local title = opts.title or " new agent prompt: <C-s> submit, q/<C-c> cancel "
+  local title = opts.title or (" new agent prompt: <C-s> submit, %s "):format(M.CANCEL_HINT)
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].filetype = "markdown"
@@ -167,10 +178,9 @@ function M.new_prompt(on_submit, opts)
 
   local map_opts = { buffer = buf, nowait = true, silent = true }
   vim.keymap.set("n", "<C-s>", submit, map_opts)
-  vim.keymap.set("n", "q", close, map_opts)
+  M.map_cancel(buf, close)
   local remap_opts = { buffer = buf, nowait = true, silent = true, remap = true }
   vim.keymap.set("i", "<C-s>", "<Esc><C-s>", remap_opts)
-  vim.keymap.set("i", "<C-c>", "<Esc>q", remap_opts)
   vim.cmd("startinsert")
 end
 

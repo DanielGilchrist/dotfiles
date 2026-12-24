@@ -1,3 +1,5 @@
+local ui = require("agent.ui")
+
 --- Shows what is about to be sent, a page at a time.
 ---@class AgentReviewPreview
 local M = {}
@@ -45,7 +47,7 @@ function M.open(pages, to, on_send)
     if win and vim.api.nvim_win_is_valid(win) then
       pcall(
         vim.api.nvim_win_set_config, win,
-        float_cfg((" review %d/%d: ]/[ nav, <C-s> send all to %s, q cancel "):format(idx, total, to))
+        float_cfg((" review %d/%d: ]/[ nav, <C-s> send all to %s, %s "):format(idx, total, to, ui.CANCEL_HINT))
       )
       pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
     end
@@ -71,7 +73,7 @@ function M.open(pages, to, on_send)
   vim.keymap.set("n", "<Tab>", function () nav(1) end, kopts)
   vim.keymap.set("n", "<S-Tab>", function () nav(-1) end, kopts)
   vim.keymap.set("n", "<C-s>", send, kopts)
-  vim.keymap.set("n", "q", close_preview, kopts)
+  ui.map_cancel(buf, close_preview)
   vim.keymap.set("n", "<Esc>", close_preview, kopts)
 
   show_page()

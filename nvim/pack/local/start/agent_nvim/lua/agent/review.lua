@@ -560,7 +560,7 @@ function M.add_comment(opts)
     notify.info(("comment added (%d pending)"):format(#review.comments))
   end,
     {
-      title = (" review: %s   (<C-s> submit, q cancel) "):format(format.location(path, draft.place)),
+      title = (" review: %s   (<C-s> submit, %s) "):format(format.location(path, draft.place), ui.CANCEL_HINT),
       split = true,
       on_close = function ()
         clear_highlight(buf)
@@ -583,7 +583,7 @@ function M.set_message()
     notify.info(review.message and "review message set" or "review message cleared")
   end,
     {
-      title = " review message   (<C-s> save, q cancel) ",
+      title = (" review message   (<C-s> save, %s) "):format(ui.CANCEL_HINT),
       initial = review.message or "",
       allow_empty = true,
       split = true
@@ -631,7 +631,7 @@ function M.edit_comment()
     notify.info("comment updated")
   end,
     {
-      title = (" edit comment: %s   (<C-s> save, q cancel) "):format(c.saved.path),
+      title = (" edit comment: %s   (<C-s> save, %s) "):format(c.saved.path, ui.CANCEL_HINT),
       initial = c.saved.text,
       split = true,
       on_close = function () clear_highlight(buf) end

@@ -77,14 +77,16 @@ end
 ---@param name   string
 ---@param cwd    string?
 ---@param origin agent.Origin
+---@return boolean attached
 local function attach_from(name, cwd, origin)
-  if ui.still_at(origin) and terminals.show(name) then return end
+  if ui.still_at(origin) and terminals.show(name) then return true end
   local argv, why = host.attach_cmd(name)
   if not argv then
     notify.error(("can't attach %s: %s"):format(name, why))
-    return
+    return false
   end
   open({ name = name, cwd = cwd, cmd = argv }, origin)
+  return true
 end
 
 --- Jumps to the tab already showing `name`, or attaches the running session.
@@ -100,9 +102,19 @@ local function cant_list(why)
   notify.error("can't list sessions: " .. why)
 end
 
---- Attaches the session the cwd is inside of. Offers the picker when there is
---- none, when it's the one already shown here, where pressing <leader>ao again
---- means switching, and when the cwd is that session's own.
+--- Whether <leader>ao goes to the session the cwd is inside of. Not when it's
+--- the one already shown here, where pressing it again means switching, when
+--- its client just failed, or when this Neovim runs in that session.
+---@param mine   agent.Session
+---@param origin agent.Origin
+---@return boolean
+local function goes_to(mine, origin)
+  return terminals.shown_in(origin.tab) ~= mine.name
+    and not terminals.shows_failure(mine.name)
+    and mine.name ~= vim.env.AGENT_SESSION
+end
+
+--- Attaches the session the cwd is inside of, or offers the picker.
 ---@async
 ---@param sessions agent.Sessions
 ---@param origin   agent.Origin
@@ -113,10 +125,7 @@ local function open_or_pick_from(sessions, origin)
   end
 
   local mine = host.containing(sessions, origin.cwd)
-  if mine and terminals.shown_in(origin.tab) ~= mine.name and origin.cwd ~= mine.cwd then
-    attach_from(mine.name, mine.cwd, origin)
-    return
-  end
+  if mine and goes_to(mine, origin) and attach_from(mine.name, mine.cwd, origin) then return end
 
   if ui.left(origin, "the session list", "<leader>ao") then return end
   ui.pick_session(sessions, function (pick)

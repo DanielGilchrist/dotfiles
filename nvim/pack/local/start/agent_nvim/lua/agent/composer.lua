@@ -53,8 +53,8 @@ end
 local function address(c)
   if sending(c) then return end
   c.to = recipient.here()
-  local bar = c.to and (" prompt to %s: <C-s>/:wq submit, q/<Esc><Esc> cancel "):format(c.to)
-    or " no agent to send to: <leader>ao attaches one, q/<Esc><Esc> cancel "
+  local bar = c.to and (" prompt to %s: <C-s>/:wq submit, %s "):format(c.to, ui.CANCEL_HINT)
+    or (" no agent to send to: <leader>ao attaches one, %s "):format(ui.CANCEL_HINT)
   for _, win in ipairs(vim.fn.win_findbuf(c.buf)) do vim.wo[win].winbar = bar end
 end
 
@@ -122,8 +122,7 @@ local function ensure()
   vim.keymap.set("n", "<C-s>", function () submit(c, true) end, { buffer = buf, silent = true, desc = "agent: submit" })
   vim.keymap.set("i", "<C-s>", "<Esc><C-s>", { buffer = buf, silent = true, remap = true, desc = "agent: submit" })
   vim.keymap.set("n", "ZZ", function () submit(c, true) end, { buffer = buf, silent = true, desc = "agent: submit" })
-  vim.keymap.set("n", "q", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
-  vim.keymap.set("n", "<Esc><Esc>", function () cancel(c) end, { buffer = buf, silent = true, desc = "agent: cancel" })
+  ui.map_cancel(buf, function () cancel(c) end)
 
   local group = vim.api.nvim_create_augroup("agent_nvim_composer", { clear = true })
 

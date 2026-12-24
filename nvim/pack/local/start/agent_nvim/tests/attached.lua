@@ -154,15 +154,17 @@ function M.pick(a, name)
   error("the picker doesn't offer " .. name)
 end
 
---- Attaches `name` through the session picker and waits for its terminal.
+--- Attaches `name` and waits for its terminal, through the session picker
+--- unless the cwd is that agent's own.
 ---@param a    tests.Attached
 ---@param name string
 function M.attach(a, name)
-  local before = #a.pickers
+  local function open() return vim.list_contains(M.seen(), name) and M.client_runs(name) end
+  local before, was_open = #a.pickers, open()
   a.agent.open_or_pick()
-  M.eventually("no picker opened", function () return #a.pickers > before end)
-  M.pick(a, name)
-  M.eventually(name .. " never opened", function () return vim.list_contains(M.seen(), name) and M.client_runs(name) end)
+  M.eventually("nothing opened", function () return #a.pickers > before or not was_open and open() end)
+  if #a.pickers > before then M.pick(a, name) end
+  M.eventually(name .. " never opened", open)
   h.flush()
 end
 

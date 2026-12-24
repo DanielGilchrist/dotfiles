@@ -445,6 +445,36 @@ at.test("an agent opened long after it became ready keeps the error of a client 
   t.eq(at.seen(), { "fix" })
 end)
 
+at.test("opening in an agent's own directory attaches it, and offers the picker when pressed again", function ()
+  return at.running({ fix = vim.fn.getcwd() })
+end, function (a)
+  a.agent.open_or_pick()
+  at.eventually("it never opened", function () return at.client_runs("fix") end)
+  t.eq({ at.seen(), #a.pickers }, { { "fix" }, 0 })
+  a.agent.open_or_pick()
+  at.eventually("no picker opened", function () return #a.pickers == 1 end)
+end)
+
+at.test("opening in an agent's own directory offers the picker while its client's error shows", function ()
+  return at.running({ fix = vim.fn.getcwd() })
+end, function (a)
+  at.attach(a, "fix")
+  t.eq(#a.pickers, 0)
+  at.exit("fix", 3)
+  at.told("warn: attach fix exited with 3")
+  a.agent.open_or_pick()
+  at.eventually("no picker opened", function () return #a.pickers == 1 end)
+end)
+
+at.test("opening in the agent this Neovim runs in offers the picker", function ()
+  return at.running({ fix = vim.fn.getcwd() })
+end, function (a)
+  h.replace(vim.env, "AGENT_SESSION", "fix")
+  a.agent.open_or_pick()
+  at.eventually("no picker opened", function () return #a.pickers == 1 end)
+  t.eq(at.terminals(), {})
+end)
+
 at.test("an attach that finishes after the user moved on opens nothing", elsewhere, function (a)
   local released = false
   a.cli.answers["plugin argv fix"].after = function () return released end

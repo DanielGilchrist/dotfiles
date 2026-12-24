@@ -50,6 +50,8 @@ local PLACES = { ["a split"] = { split = true }, ["a float"] = { split = false }
 local CLOSING = {
   ["q"] = "ihi<Esc>q",
   ["<C-c>"] = "ihi<C-c>",
+  ["<C-c> in normal mode"] = "ihi<Esc><C-c>",
+  ["<Esc><Esc>"] = "ihi<Esc><Esc><Esc>",
   [":q"] = "ihi<Esc>:q<CR>",
   ["<C-w>c"] = "ihi<Esc><C-w>c",
   [":bdelete"] = "ihi<Esc>:bdelete<CR>",

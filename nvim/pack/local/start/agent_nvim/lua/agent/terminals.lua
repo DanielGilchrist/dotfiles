@@ -339,6 +339,14 @@ function M.shown_in(tab)
   return attached and attached.name
 end
 
+--- Whether the error the agent's last client ended with can still be seen.
+---@param name string
+---@return boolean
+function M.shows_failure(name)
+  local buf = ended[name]
+  return buf ~= nil and #vim.fn.win_findbuf(buf) > 0
+end
+
 --- The agent whose terminal can be seen in the current tab.
 ---@return string?
 function M.on_screen()

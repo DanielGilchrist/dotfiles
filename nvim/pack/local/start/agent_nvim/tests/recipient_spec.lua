@@ -41,11 +41,37 @@ at.test("the composer names the tab's agent and sends to it", elsewhere, functio
   at.attach(a, "fix")
   a.cli.answers["prompt fix -- hi"] = {}
   require("agent.composer").show()
-  t.eq(vim.wo.winbar, " prompt to fix: <C-s>/:wq submit, q/<Esc><Esc> cancel ")
+  t.eq(vim.wo.winbar, " prompt to fix: <C-s>/:wq submit, q/<C-c> cancel ")
   write("hi")
   press("<C-s>")
   at.eventually("the composer stayed", function () return vim.bo.buftype ~= "acwrite" end)
   t.eq(last_call(a), "prompt fix -- hi")
+end)
+
+for _, keys in ipairs({ "q", "<Esc><Esc>", "<C-c>", "i<C-c>" }) do
+  at.test(keys .. " cancels the composer and drops its text", elsewhere, function (a)
+    at.attach(a, "fix")
+    local composer = require("agent.composer")
+    composer.show()
+    vim.cmd("stopinsert")
+    write("hi")
+    local buf, calls = vim.api.nvim_get_current_buf(), #a.cli.calls
+    press(keys)
+    t.eq({ h.lines(buf), vim.fn.win_findbuf(buf), #a.cli.calls }, { { "" }, {}, calls })
+  end)
+end
+
+at.test("undo brings back all of a text that <C-c> cancelled while typing", elsewhere, function (a)
+  at.attach(a, "fix")
+  local composer = require("agent.composer")
+  composer.show()
+  vim.cmd("stopinsert")
+  press("ione two<C-c>")
+  composer.show()
+  vim.cmd("stopinsert")
+  t.eq(text(), "")
+  press("u")
+  t.eq(text(), "one two")
 end)
 
 at.test("the composer names the last attached agent in a tab without one", elsewhere, function (a)
@@ -321,11 +347,21 @@ local function told_to_read(a, root)
   return path
 end
 
+for _, keys in ipairs({ "q", "<Esc>", "<C-c>" }) do
+  at.test(keys .. " closes the review preview without sending", elsewhere, function (a)
+    submit(a, at.directory("wt/fix"))
+    preview_title()
+    local calls = #a.cli.calls
+    press(keys)
+    t.eq({ vim.api.nvim_win_get_config(0).relative, #a.cli.calls }, { "", calls })
+  end)
+end
+
 at.test("a review goes to the session it is about, not the one the tab shows", elsewhere, function (a)
   local root = at.directory("wt/fix")
   at.attach(a, "other")
   local review = submit(a, root)
-  t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to fix, q cancel ")
+  t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to fix, q/<C-c> cancel ")
   a.cli.answers[DELIVERY] = {}
   press("<C-s>")
   at.told("info: sent 0 comment(s) to fix")
@@ -356,7 +392,7 @@ at.test("a session reported through a symlink still gets its review", function (
   return at.running({ linked = vim.fn.getcwd() .. "/link" })
 end, function (a)
   submit(a, at.directory("wt/linked"))
-  t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to linked, q cancel ")
+  t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to linked, q/<C-c> cancel ")
 end)
 
 for why, answers in pairs({
@@ -371,7 +407,7 @@ for why, answers in pairs({
     t.eq(at.messages(), { ("warn: can't tell which session works in %s. Pick who gets the review"):format(root) })
     t.eq(h.must(a.pickers[1], "no picker opened").title, "send the review to")
     at.pick(a, "fix")
-    t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to fix, q cancel ")
+    t.eq(preview_title(), " review 1/1: ]/[ nav, <C-s> send all to fix, q/<C-c> cancel ")
     t.eq(written(root), {})
   end)
 end
