@@ -9,6 +9,7 @@ local TIMED_OUT = 124
 ---@class agent.proc.Opts
 ---@field cwd?       string
 ---@field timeout_ms integer
+---@field raw?       boolean Leaves the output's line endings as they are
 
 ---@alias agent.proc.Failure
 ---| "never ran"
@@ -36,7 +37,7 @@ end
 function M.run(cmd, opts)
   local label = table.concat(cmd, " ", 1, math.min(#cmd, 2))
   local res, failure = completed(cmd, {
-    text = true,
+    text = not opts.raw,
     cwd = opts.cwd,
     timeout = opts.timeout_ms
   })

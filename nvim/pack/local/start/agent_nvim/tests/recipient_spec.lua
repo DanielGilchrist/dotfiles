@@ -457,7 +457,7 @@ for _, stop in ipairs({ "reset", "start" }) do
     t.ok(review.status() ~= "", "the review ended")
     review[stop]()
     t.eq(review.status(), "")
-  end)
+  end, { "Ok" })
 end
 
 at.test("a preview that would open after the user moved on doesn't", elsewhere, function (a)
