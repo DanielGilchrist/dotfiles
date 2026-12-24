@@ -17,4 +17,12 @@ function M.confirm(prompt, callback)
   M.choice({ "Ok", "Cancel" }, { prompt = prompt, type = "Question" }, callback)
 end
 
+--- For an option such as 'winbar' or 'titlestring', where a `%` starts a format
+--- item and `%{}` runs what is in it, which the name of a file could hold.
+---@param text string
+---@return string
+function M.escape_format(text)
+  return (vim.fn.strtrans(text):gsub("%%", "%%%%"))
+end
+
 return M

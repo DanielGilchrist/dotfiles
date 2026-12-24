@@ -1,5 +1,6 @@
 local buf_utils = require("utils.buf")
 local is = require("utils.is")
+local ui_utils = require("utils.ui")
 local notify = require("utils.notify").with_title("agent")
 
 ---@class AgentUI
@@ -164,7 +165,7 @@ function M.new_prompt(on_submit, opts)
   end
 
   if opts.split then
-    vim.wo[M.prompt_split(buf)].winbar = title
+    vim.wo[M.prompt_split(buf)].winbar = ui_utils.escape_format(title)
   else
     Snacks.win({
       buf = buf,

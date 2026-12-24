@@ -1,5 +1,6 @@
 local recipient = require("agent.recipient")
 local ui = require("agent.ui")
+local ui_utils = require("utils.ui")
 local buf_utils = require("utils.buf")
 local is = require("utils.is")
 local notify = require("utils.notify").with_title("agent")
@@ -55,7 +56,7 @@ local function address(c)
   c.to = recipient.here()
   local bar = c.to and (" prompt to %s: <C-s>/:wq submit, %s "):format(c.to, ui.CANCEL_HINT)
     or (" no agent to send to: <leader>ao attaches one, %s "):format(ui.CANCEL_HINT)
-  for _, win in ipairs(vim.fn.win_findbuf(c.buf)) do vim.wo[win].winbar = bar end
+  for _, win in ipairs(vim.fn.win_findbuf(c.buf)) do vim.wo[win].winbar = ui_utils.escape_format(bar) end
 end
 
 ---@param c agent.Composer

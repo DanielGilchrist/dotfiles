@@ -49,7 +49,7 @@ function M.title()
 end
 
 function M.refresh_title()
-  vim.o.titlestring = M.title()
+  vim.o.titlestring = require("utils.ui").escape_format(M.title())
 end
 
 --- Build the items shown by the tab picker, one per tab page.

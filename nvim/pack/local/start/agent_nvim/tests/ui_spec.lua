@@ -135,6 +135,26 @@ at.test("the composer and a prompt open the same window", nobody, function ()
   t.eq(expected, { height = 10, wrap = true, linebreak = true, number = false, relativenumber = false })
 end)
 
+t.test("a prompt's title is shown as it is, not run", function ()
+  vim.g.ran = nil
+  local title = " review: %{execute('let g:ran = 1')}%#Error#50%.lua "
+  ui.new_prompt(function () end, { split = true, title = title })
+  local shown = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true, maxwidth = 200 })
+  vim.cmd("bwipeout!")
+  t.eq({ shown.str, vim.g.ran }, { title })
+end)
+
+t.test("a folder's name in the terminal title is shown as it is, not run", function ()
+  vim.g.ran = nil
+  local name, titlestring = "nvim %{execute('let g:ran = 1')}", vim.o.titlestring
+  local tabs = require("config.tabs")
+  h.replace(tabs, "title", function () return name end)
+  tabs.refresh_title()
+  local shown = vim.api.nvim_eval_statusline(vim.o.titlestring, {})
+  vim.o.titlestring = titlestring
+  t.eq({ shown.str, vim.g.ran }, { name })
+end)
+
 at.test("sending from the composer while typing leaves insert mode", here, function (a)
   local code = h.open("code.txt", { "code" })
   at.attach(a, "fix")
