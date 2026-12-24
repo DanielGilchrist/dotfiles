@@ -192,6 +192,12 @@ function M.pending(buf)
   return vim.tbl_map(as_placed, pending_in(buf))
 end
 
+---@param buf integer
+---@return boolean whether a reply is still writing into it
+function M.is_writing(buf)
+  return vim.iter(open_in(buf)):any(function (t) return t.hunk.state == "writing" end)
+end
+
 ---@return integer pending hunks in loaded buffers
 local function pending_count()
   local n = 0

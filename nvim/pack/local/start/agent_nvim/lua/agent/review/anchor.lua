@@ -213,6 +213,7 @@ end
 ---@param after  string[]
 ---@return fun(lnum: integer): integer follow The nearest line that is left, for one that isn't
 function M.follow(before, after)
+  if #before == 0 or #after == 0 then return function (lnum) return lnum end end
   local old, new = table.concat(before, "\n") .. "\n", table.concat(after, "\n") .. "\n"
   ---@type [integer, integer, integer, integer][]
   local hunks = {}

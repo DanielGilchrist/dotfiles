@@ -251,6 +251,7 @@ test("a comment moves with the lines typed above it", ten_lines, function (a)
   comment(a, 2, 3, "rename")
   vim.api.nvim_buf_set_lines(0, 0, 0, false, { "new", "newer" })
   t.eq(marked(), { 4 })
+  vim.cmd("silent write")
   send(a)
   t.ok(read_by_agent(a):find("## 1. src/a.lua:4-5\n", 1, true), read_by_agent(a))
 end)
@@ -585,6 +586,7 @@ test("a review that changes while it is previewed is shown again before it is se
   local buf = vim.api.nvim_get_current_buf()
   a.review.submit()
   vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "new" })
+  vim.api.nvim_buf_call(buf, function () vim.cmd("silent write") end)
   vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "xt", false)
   told("warn: the review changed while you looked at it. This is how it is now")
   t.eq(a.sent, {})
@@ -1219,4 +1221,128 @@ end, function (a)
   reload()
   comment(a, 19, 19, "rows")
   t.eq(listed(a), { "src/a.lua:1 (outdated)  why?", "src/a.lua:19  rows" })
+end)
+
+---@param a tests.Review
+---@return string[] where the agent is told each comment is
+local function headings(a)
+  a.review.submit()
+  local out = {}
+  for _, page in ipairs(previewed()) do table.insert(out, page:match("## %d+%. ([^\n]+)")) end
+  vim.cmd("close")
+  return out
+end
+
+test("an agent is told where comments are in the file, not in unsaved changes", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 2, 2, "above")
+  comment(a, 5, 5, "on")
+  comment(a, 8, 9, "below")
+  vim.api.nvim_buf_set_lines(0, 4, 5, false, { "changed", "line 5.5", "line 5.6" })
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, { "new" })
+  t.eq(listed(a), { "src/a.lua:3  above", "src/a.lua:6-8 (outdated)  on", "src/a.lua:11-12  below" })
+  t.eq(headings(a), { "src/a.lua:2", "src/a.lua:5", "src/a.lua:8-9" })
+  t.eq(marked(), { 3, 6, 11 })
+  send(a)
+  t.ok(read_by_agent(a):find("## 2. src/a.lua:5\n\n```\nline 5\n```\n\non", 1, true), read_by_agent(a))
+end)
+
+test("an agent is told what it changed in the file while there are unsaved changes", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 5, 5, "mid")
+  comment(a, 9, 9, "low")
+  vim.api.nvim_buf_set_lines(0, 4, 5, false, { "typed" })
+  rewrite(a, with(a, 1, 1, { "new", "newer" }))
+  rewrite(a, with(a, 6, 6, { "changed" }))
+  t.eq(headings(a), { "src/a.lua:6 (outdated)", "src/a.lua:10" })
+end)
+
+test("an agent is told what it changed in a file that wasn't read again", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 5, 5, "mid")
+  rewrite(a, with(a, 5, 5, { "new", "changed" }))
+  t.eq(headings(a), { "src/a.lua:5-6 (outdated)" })
+end)
+
+test("a comment in a file that isn't there yet says so", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  open(a, "missing/b.lua")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "one", "two", "three" })
+  comment(a, 2, 2, "why?")
+  t.eq(headings(a), { "missing/b.lua:2 (unsaved)" })
+  vim.cmd("silent write ++p")
+  t.eq(headings(a), { "missing/b.lua:2" })
+end)
+
+for _, case in ipairs({
+  { "new lines", 4, 4, { "typed", "typed too" }, 5, 6, "src/a.lua:5 (unsaved)" },
+  { "a changed line", 4, 5, { "typed" }, 5, 5, "src/a.lua:5 (unsaved)" },
+  { "lines below new ones", 0, 0, { "typed", "typed too" }, 8, 8, "src/a.lua:6" }
+}) do
+  local what, from, to, lines, first, last, heading = unpack(case)
+  test("a comment on " .. what .. " in a file that can't be saved says where that is", ten_lines, function (a)
+    open(a, "src/a.lua")
+    start(a, "Working tree")
+    vim.bo.readonly = true
+    vim.api.nvim_buf_set_lines(0, from, to, false, lines)
+    local code = vim.api.nvim_buf_get_lines(0, first - 1, last, false)
+    comment(a, first, last, "why?")
+    t.ok(vim.bo.modified, "it was saved")
+    t.eq({ shown(), marked() }, { "  ▌ why?", { first } })
+    t.eq(headings(a), { heading })
+    send(a)
+    t.ok(read_by_agent(a):find("\n" .. table.concat(code, "\n") .. "\n```\n\nwhy?", 1, true), read_by_agent(a))
+    t.eq(read_by_agent(a):find("This code is in unsaved changes", 1, true) ~= nil, heading:find("unsaved") ~= nil)
+  end)
+end
+
+test("a comment on unsaved lines is on them in the file once they are saved", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  vim.bo.readonly = true
+  vim.api.nvim_buf_set_lines(0, 4, 4, false, { "typed" })
+  comment(a, 5, 5, "why?")
+  vim.cmd("silent write!")
+  t.eq(headings(a), { "src/a.lua:5" })
+  t.eq(saved_lnum(a), 5)
+end)
+
+test("a comment on a line with equal ones is on its own in a file that can't be saved", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  vim.bo.readonly = true
+  local typed = {}
+  for i = 1, 12 do typed[i] = "typed " .. i end
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, typed)
+  comment(a, 39, 39, "too few")
+  t.eq(headings(a), { "src/a.lua:27" })
+  t.eq(saved_lnum(a), 27)
+end)
+
+test("a file in another encoding is read as its buffer is", repos.new, function (a)
+  a.repo:write("src/a.lua", "one\ncaf\233\nthree\n")
+  a.repo:commit("one")
+  open(a, "src/a.lua")
+  t.eq(vim.bo.fileencoding, "latin1")
+  start(a, "Working tree")
+  comment(a, 2, 2, "accent")
+  t.eq(headings(a), { "src/a.lua:2" })
+end)
+
+test("a comment made while a reply is being written doesn't save half of it", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  local path = a.repo.root .. "/src/a.lua"
+  local before = vim.fn.readfile(path)
+  h.run("generate", "x", "@@ replace lines 2-2 # one\nfirst\nsecond\n", 9)
+  t.eq(vim.bo.modified, true)
+  comment(a, 7, 7, "rename")
+  t.eq({ vim.fn.readfile(path), listed(a) }, { before, { "src/a.lua:7  rename" } })
+  h.resume()
+  comment(a, 9, 9, "why?")
+  t.ok(vim.list_contains(vim.fn.readfile(path), "second"), "a finished reply wasn't saved by a comment")
 end)

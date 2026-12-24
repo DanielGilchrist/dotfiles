@@ -31,32 +31,50 @@ end
 ---@field comment agent.review.Comment
 ---@field place   agent.review.Place
 
+--- Where a comment is in the file as it is on disk.
+---@class agent.review.FilePlace
+---@field kind "file" | "found" | "outdated" | "unsaved" With `unsaved`, its lines are only in unsaved changes, and these a guess
+---@field lnum integer
+---@field last integer
+
+---@class agent.review.Sent
+---@field comment agent.review.Comment
+---@field place   agent.review.FilePlace
+
+---@type table<string, string?>
+local LABELS = { outdated = " (outdated)", unsaved = " (unsaved)" }
+
+---@type table<string, string?>
+local WHY = {
+  outdated = "This code has changed or is gone since the comment, so its line number is a guess. It was:\n",
+  unsaved = "This code is in unsaved changes in the editor and not in the file, so its line number is a guess. It is:\n"
+}
+
 ---@param path  string
----@param place agent.review.Place
+---@param place agent.review.Place | agent.review.FilePlace
 ---@return string
 function M.location(path, place)
   if place.kind == "file" then return path .. " (whole file)" end
   local lines = place.last > place.lnum and ("%d-%d"):format(place.lnum, place.last) or place.lnum
-  return ("%s:%s%s"):format(path, lines, place.kind == "outdated" and " (outdated)" or "")
+  return ("%s:%s%s"):format(path, lines, LABELS[place.kind] or "")
 end
 
----@param located agent.review.Located
+---@param located agent.review.Located | agent.review.Sent
 ---@return string
 function M.body(located)
   local comment = located.comment
   local anchor = comment.anchor
   if anchor.kind == "file" then return comment.text end
   local lines = { "```" .. comment.ft }
-  if located.place.kind == "outdated" then
-    table.insert(lines, 1, "This code has changed or is gone since the comment, so its line number is a guess. It was:\n")
-  end
+  local why = WHY[located.place.kind]
+  if why then table.insert(lines, 1, why) end
   vim.list_extend(lines, anchor.code)
   vim.list_extend(lines, { "```", "", comment.text })
   return table.concat(lines, "\n")
 end
 
 --- What the agent reads, cut into pages.
----@param comments agent.review.Located[]
+---@param comments agent.review.Sent[]
 ---@param message  string?
 ---@return string[]
 function M.pages(comments, message)

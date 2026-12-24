@@ -180,6 +180,10 @@ for _, case in ipairs({
   end)
 end
 
+t.test("lines stay where they are when there is no file before or after", function ()
+  t.eq({ anchors.follow(FILE, {})(5), anchors.follow({}, FILE)(5) }, { 5, 5 })
+end)
+
 t.test("a comment is only certain with the lines around it", function ()
   local anchor = on(7, 7)
   ---@param lines string[]

@@ -16,12 +16,11 @@ local notify = require("utils.notify").with_title("agent review")
 ---@class agent.review.Placed
 ---@field id    integer Its extmark, wherever it is shown
 ---@field bufnr integer?
----@field place agent.review.Place Where it was when last looked for, and is shown
 ---@field saved agent.review.Comment With the lines where they are in the file, or were
 
 ---@class agent.review.CommentItem: snacks.picker.finder.Item
 ---@field file    string
----@field comment agent.review.Placed
+---@field located agent.review.Located
 ---@field pos     snacks.picker.Pos
 
 ---@class agent.review.FileItem: snacks.picker.finder.Item
@@ -127,12 +126,16 @@ local function shown_in(c)
   if buf and vim.api.nvim_buf_is_loaded(buf) then return buf end
 end
 
----@param root string
----@param path string
----@return string[] lines none when the file is gone
-local function read_lines(root, path)
-  local text = file_utils.read(root .. "/" .. path)
-  return text and vim.split((text:gsub("\n$", "")), "\n", { plain = true }) or {}
+---@param file string
+---@param buf? integer The one it is loaded in, which knows its encoding
+---@return agent.review.Text text without lines when the file is gone
+local function text_in(file, buf)
+  local text = file_utils.read(file)
+  if not text then return anchors.text({}) end
+  local encoding = buf and vim.bo[buf].fileencoding or ""
+  if encoding ~= "" and encoding ~= "utf-8" then text = vim.iconv(text, encoding, "utf-8") or text end
+  text = text:gsub("^\239\187\191", ""):gsub("\n$", "")
+  return anchors.text(vim.split(text, "\n", { plain = true }))
 end
 
 ---@param buf integer
@@ -167,10 +170,10 @@ local function save(review)
   end
 end
 
----@param buf integer
----@param c   agent.review.Placed
-local function render(buf, c)
-  local place = c.place
+---@param buf   integer
+---@param c     agent.review.Placed
+---@param place agent.review.Place
+local function render(buf, c, place)
   local cfg = config.review
   local prefix = "  " .. cfg.icon .. " "
   local indent = "    "
@@ -220,13 +223,7 @@ end
 local function placed(saved)
   local id = next_comment_id
   next_comment_id = id + 1
-  local anchor = saved.anchor
-  ---@type agent.review.Place
-  local place = WHOLE_FILE
-  if anchor.kind == "lines" then
-    place = { kind = "found", lnum = anchor.lnum, last = anchor.lnum + math.max(#anchor.code - 1, 0) }
-  end
-  return { id = id, place = place, saved = saved }
+  return { id = id, saved = saved }
 end
 
 ---@param c     agent.review.Placed
@@ -237,26 +234,35 @@ local function followed(c, buf)
   if mark[1] and not (mark[3] and mark[3].invalid) then return mark[1] + 1 end
 end
 
----@param c   agent.review.Placed
----@param buf integer
-local function follow_in(c, buf)
-  vim.api.nvim_buf_set_extmark(buf, code_ns, c.place.lnum - 1, 0, {
+---@param c     agent.review.Placed
+---@param buf   integer
+---@param place agent.review.Place
+local function follow_in(c, buf, place)
+  vim.api.nvim_buf_set_extmark(buf, code_ns, place.lnum - 1, 0, {
     id = c.id,
-    end_row = c.place.last,
+    end_row = place.last,
     end_col = 0,
     strict = false,
     invalidate = true
   })
 end
 
---- Finds the comments on a file where they are now, and shows them there. Where
---- they are in the file, rather than in unsaved changes, is what is saved.
 ---@param review agent.review.Active
 ---@param path   string
-local function look(review, path)
-  local comments = vim.tbl_filter(function (c) return c.saved.path == path end, review.comments)
-  local buf = comments[1] and shown_in(comments[1])
-  local text = buf and text_of(buf) or anchors.text(read_lines(review.root, path))
+---@return agent.review.Placed[]
+local function comments_on(review, path)
+  return vim.tbl_filter(function (c) return c.saved.path == path end, review.comments)
+end
+
+--- Finds the comments on a file in `text`, which is what is in the file, or in
+--- a buffer with unsaved changes to it. Only where they are in the file is saved.
+---@param review  agent.review.Active
+---@param path    string
+---@param text    agent.review.Text
+---@param unsaved boolean
+---@param buf?    integer The one `text` is in
+---@return table<integer, agent.review.Place> places by the id of the comment
+local function find(review, path, text, unsaved, buf)
   local before = review.texts[path]
   local same = before ~= nil and vim.deep_equal(before, text.lines)
   ---@type (fun(lnum: integer): integer)?
@@ -264,57 +270,118 @@ local function look(review, path)
   ---@param lnum integer
   ---@return integer
   local function now(lnum)
-    if not before or same or #text.lines == 0 then return lnum end
+    if not before or same then return lnum end
     follow = follow or anchors.follow(before, text.lines)
     return follow(lnum)
   end
 
+  ---@type table<integer, agent.review.Place>
+  local places = {}
   ---@type agent.review.Lines[]
   local lost = {}
-  local unsaved = buf ~= nil and vim.bo[buf].modified
   local found = false
-  for _, c in ipairs(comments) do
+  for _, c in ipairs(comments_on(review, path)) do
     local anchor = c.saved.anchor
+    places[c.id] = WHOLE_FILE
     if anchor.kind == "lines" then
       local place, certain = anchors.locate(anchor, text, buf and followed(c, buf) or now(anchor.lnum))
       if not certain then anchors.note_copies(anchor, text) end
-      c.place = place
+      places[c.id] = place
       if place.kind == "outdated" then
         lost[#lost + 1] = anchor
-      else
-        if buf then follow_in(c, buf) end
-        if not unsaved then
-          found = true
-          anchor.lnum = place.lnum
-          if certain and not same then anchor.around = anchors.around(text, place.lnum, #anchor.code) end
-        end
+      elseif not unsaved then
+        found = true
+        anchor.lnum = place.lnum
+        if certain and not same then anchor.around = anchors.around(text, place.lnum, #anchor.code) end
       end
     end
-    if buf then render(buf, c) end
   end
-  if not found then return end
+  if not found then return places end
   for _, anchor in ipairs(lost) do anchor.lnum = now(anchor.lnum) end
   review.texts[path] = text.lines
+  return places
 end
 
+--- Shows the comments on a file where they are in its buffer.
 ---@param review agent.review.Active
-local function look_everywhere(review)
-  local paths = {}
-  for _, c in ipairs(review.comments) do paths[c.saved.path] = true end
-  for path in pairs(paths) do look(review, path) end
+---@param path   string
+---@param buf    integer
+---@return table<integer, agent.review.Place> places by the id of the comment
+local function show(review, path, buf)
+  local places = find(review, path, text_of(buf), vim.bo[buf].modified, buf)
+  for _, c in ipairs(comments_on(review, path)) do
+    local place = places[c.id]
+    if place.kind == "found" then follow_in(c, buf, place) end
+    render(buf, c, place)
+  end
+  return places
+end
+
+--- Finds the comments on a file in the file, whatever its buffer has.
+---@param review agent.review.Active
+---@param path   string
+---@param buf?   integer
+---@return table<integer, agent.review.Place> places by the id of the comment
+local function find_in_file(review, path, buf)
+  return find(review, path, text_in(review.root .. "/" .. path, buf), false)
+end
+
+---@generic P: agent.review.Place | agent.review.FilePlace
+---@param review agent.review.Active
+---@param look   fun(path: string, buf: integer?): table<integer, P> The places by the id of the comment
+---@return { comment: agent.review.Comment, place: P }[]
+local function locate(review, look)
+  ---@type table<string, table<integer, P>?>
+  local by_path = {}
+  ---@type { comment: agent.review.Comment, place: P }[]
+  local out = {}
+  for i, c in ipairs(review.comments) do
+    local path = c.saved.path
+    local places = by_path[path] or look(path, shown_in(c))
+    by_path[path] = places
+    out[i] = { comment = c.saved, place = places[c.id] }
+  end
+  return out
+end
+
+--- Where the user finds the comments: in the buffer of a file that is open, else
+--- in the file.
+---@param review agent.review.Active
+---@return agent.review.Located[]
+local function listed(review)
+  return locate(review, function (path, buf)
+    if buf then return show(review, path, buf) end
+    return find_in_file(review, path)
+  end)
+end
+
+--- Where an agent finds the comments, which reads the files and not the buffers.
+---@param review agent.review.Active
+---@return agent.review.Sent[]
+local function to_send(review)
+  return locate(review, function (path, buf)
+    local shown = buf and vim.bo[buf].modified and show(review, path, buf) or {}
+    ---@type table<integer, agent.review.FilePlace>
+    local places = {}
+    for id, place in pairs(find_in_file(review, path, buf)) do
+      local here = shown[id]
+      local unsaved = place.kind == "outdated" and here ~= nil and here.kind == "found"
+      places[id] = { kind = unsaved and "unsaved" or place.kind, lnum = place.lnum, last = place.last }
+    end
+    return places
+  end)
 end
 
 ---@param review agent.review.Active
 ---@return string[]
 local function pages_of(review)
-  look_everywhere(review)
-  return format.pages(vim.tbl_map(function (c) return { comment = c.saved, place = c.place } end, review.comments), review.message)
+  return format.pages(to_send(review), review.message)
 end
 
 --- Shows the comments on the file in `buf`.
 ---@param review agent.review.Active
 ---@param buf    integer
----@return boolean whether it has any
+---@return table<integer, agent.review.Place>? places by the id of the comment, nil when it has none
 local function show_comments(review, buf)
   local file = buf_utils.file_path(buf)
   ---@type string?
@@ -325,8 +392,29 @@ local function show_comments(review, buf)
       path = c.saved.path
     end
   end
-  if path then look(review, path) end
-  return path ~= nil
+  if path then return show(review, path, buf) end
+end
+
+--- The line of the file that a line of its buffer is, or was before the unsaved
+--- changes. All comments on the file have theirs in it from then on.
+---@param review agent.review.Active
+---@param path   string
+---@param buf    integer
+---@param shown  agent.review.Text What is in the buffer
+---@param lnum   integer
+---@return integer
+local function lnum_in_file(review, path, buf, shown, lnum)
+  local now = text_in(review.root .. "/" .. path, buf).lines
+  local before = review.texts[path]
+  if before then
+    local follow = anchors.follow(before, now)
+    for _, c in ipairs(comments_on(review, path)) do
+      local anchor = c.saved.anchor
+      if anchor.kind == "lines" then anchor.lnum = follow(anchor.lnum) end
+    end
+  end
+  review.texts[path] = now
+  return anchors.follow(shown.lines, now)(lnum)
 end
 
 --- Shows the comments anew in a buffer that has other lines or another name.
@@ -828,12 +916,12 @@ function M.add_comment(opts)
     else
       s, e = target_range()
     end
-    if vim.bo[buf].modified then vim.cmd("silent! update") end
+    if vim.bo[buf].modified and not require("agent.generate.hunks").is_writing(buf) then vim.cmd("silent! update") end
     e = math.min(e, vim.api.nvim_buf_line_count(buf))
     s = math.min(s, e)
     local text = text_of(buf)
     local code = vim.list_slice(text.lines, s, e)
-    anchor = { kind = "lines", lnum = s, code = code, around = anchors.around(text, s, #code) }
+    anchor = { kind = "lines", lnum = lnum_in_file(review, path, buf, text, s), code = code, around = anchors.around(text, s, #code) }
     place = { kind = "found", lnum = s, last = e }
     highlight_range(buf, s, e)
   end
@@ -846,7 +934,7 @@ function M.add_comment(opts)
     local c = placed(comment)
     review.comments[#review.comments + 1] = c
     if vim.api.nvim_buf_is_loaded(buf) then
-      if anchor.kind == "lines" then follow_in(c, buf) end
+      if anchor.kind == "lines" then follow_in(c, buf, place) end
       show_comments(review, buf)
     end
     save(review)
@@ -881,13 +969,16 @@ function M.set_message()
 end
 
 ---@param review agent.review.Active
----@return agent.review.Placed? comment, integer? index
+---@return agent.review.Placed? comment
+---@return agent.review.Place? place
+---@return integer? index
 local function comment_at_cursor(review)
   local buf = vim.api.nvim_get_current_buf()
   local line = vim.fn.line(".")
-  show_comments(review, buf)
+  local places = show_comments(review, buf) or {}
   for i, c in ipairs(review.comments) do
-    if c.bufnr == buf and line >= c.place.lnum and line <= c.place.last then return c, i end
+    local place = places[c.id]
+    if place and line >= place.lnum and line <= place.last then return c, place, i end
   end
   notify.info("no comment under cursor")
   return nil
@@ -896,7 +987,7 @@ end
 function M.remove_at_cursor()
   local review = editable(require_review())
   if not review then return end
-  local c, i = comment_at_cursor(review)
+  local c, _, i = comment_at_cursor(review)
   if not (c and i) then return end
   forget(c)
   table.remove(review.comments, i)
@@ -907,15 +998,15 @@ end
 function M.edit_comment()
   local review = editable(require_review())
   if not review then return end
-  local c = comment_at_cursor(review)
-  if not c then return end
+  local c, place = comment_at_cursor(review)
+  if not (c and place) then return end
   local buf = vim.api.nvim_get_current_buf()
-  highlight_range(buf, c.place.lnum, c.place.last)
+  highlight_range(buf, place.lnum, place.last)
   ui.new_prompt(function (text)
     text = vim.trim(text)
     if is.empty(text) or not (is_current(review) and editable(review)) then return end
     c.saved.text = text
-    if shown_in(c) == buf then render(buf, c) end
+    if shown_in(c) == buf then show_comments(review, buf) end
     save(review)
     notify.info("comment updated")
   end,
@@ -930,35 +1021,33 @@ end
 function M.list()
   local review = require_review()
   if not review then return end
-  local comments = review.comments
-  if #comments == 0 then
+  if #review.comments == 0 then
     notify.info("no pending comments")
     return
   end
 
   ---@type agent.review.CommentItem[]
   local items = {}
-  look_everywhere(review)
-  for _, c in ipairs(comments) do
-    local first = vim.split(c.saved.text, "\n", { plain = true })[1]
-    local place = c.place
+  for _, located in ipairs(listed(review)) do
+    local comment, place = located.comment, located.place
+    local first = vim.split(comment.text, "\n", { plain = true })[1]
     items[#items + 1] = {
-      text = vim.fn.strtrans(format.location(c.saved.path, place)) .. "  " .. first,
-      file = review.root .. "/" .. c.saved.path,
+      text = vim.fn.strtrans(format.location(comment.path, place)) .. "  " .. first,
+      file = review.root .. "/" .. comment.path,
       pos = { place.lnum, 0 },
-      comment = c
+      located = located
     }
   end
 
   Snacks.picker.pick({
     source = "agent_review_comments",
-    title = ("review comments (%d)"):format(#comments),
+    title = ("review comments (%d)"):format(#items),
     items = items,
     format = function (item) return { { item.text } } end,
     preview = function (ctx)
-      local comment, place = ctx.item.comment.saved, ctx.item.comment.place
-      local path = comment.path
-      local text = ("# %s\n\n%s"):format(format.location(path, place), format.body({ comment = comment, place = place }))
+      local located = ctx.item.located
+      local path = located.comment.path
+      local text = ("# %s\n\n%s"):format(format.location(path, located.place), format.body(located))
       ctx.preview:set_lines(vim.split(text, "\n", { plain = true }))
       ctx.preview:set_title(vim.fn.strtrans(path))
     end,
