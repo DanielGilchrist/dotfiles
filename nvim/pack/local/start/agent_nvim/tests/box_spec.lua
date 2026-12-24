@@ -268,6 +268,16 @@ t.test("leaving the box cancels it", function ()
   t.eq(vim.api.nvim_win_get_cursor(origin), { 2, 2 })
 end)
 
+for what, first in pairs({ ["the last line"] = 4, ["every line"] = 0 }) do
+  t.test("the box outlives " .. what .. " being deleted under it", function ()
+    local a = h.open("a.lua", A)
+    ask(a, 5)
+    vim.api.nvim_buf_set_lines(a, first, -1, false, {})
+    type_lines({ "one", "two" })
+    t.eq({ #gaps(a), float_config().hide }, { 1, false })
+  end)
+end
+
 t.test("closing the origin window cancels it", function ()
   local a = h.open("a.lua", A)
   vim.cmd("split")

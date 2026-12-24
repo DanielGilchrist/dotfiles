@@ -1,3 +1,4 @@
+local util = require("agent.generate.util")
 require("agent.generate.highlights")
 
 --- The prompt for an ask: a bordered float laid over blank virtual lines
@@ -138,8 +139,7 @@ end
 ---@param box agent.gen.Box
 ---@return integer? row nil once the origin buffer is gone
 local function gap_row(box)
-  if not vim.api.nvim_buf_is_valid(box.origin.buf) then return nil end
-  return vim.api.nvim_buf_get_extmark_by_id(box.origin.buf, M.GAP_NS, box.gap, {})[1]
+  return (util.text_pos_opt(box.origin.buf, M.GAP_NS, box.gap))
 end
 
 ---@param box agent.gen.Box
