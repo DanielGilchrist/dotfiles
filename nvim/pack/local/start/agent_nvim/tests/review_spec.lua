@@ -1333,6 +1333,105 @@ test("a file in another encoding is read as its buffer is", repos.new, function 
   t.eq(headings(a), { "src/a.lua:2" })
 end)
 
+---@param n integer
+---@return string[]
+local function new_lines(n)
+  local out = {}
+  for i = 1, n do out[i] = "new " .. i end
+  return out
+end
+
+test("a comment is on its code when lines are added above that while it is written", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  local buf = vim.api.nvim_get_current_buf()
+  a.review.add_comment({ range = { 27, 27 } })
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, new_lines(18))
+  answer("too few")
+  t.eq({ marked(), listed(a) }, { { 45 }, { "src/a.lua:45  too few" } })
+end)
+
+test("a comment is on its code when an agent writes above that while it is written", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  a.review.add_comment({ range = { 27, 27 } })
+  rewrite(a, with(a, 1, 0, new_lines(18)))
+  reload()
+  answer("too few")
+  t.eq({ marked(), saved_lnum(a) }, { { 45 }, 45 })
+end)
+
+test("a comment is on its code in the file when that is saved while it is written", repetitive, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 3, 3, "first")
+  local buf = vim.api.nvim_get_current_buf()
+  a.review.add_comment({ range = { 27, 27 } })
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, new_lines(18))
+  vim.api.nvim_buf_call(buf, function () vim.cmd("silent write") end)
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "typed" })
+  answer("too few")
+  t.eq(marked(), { 22, 46 })
+  t.eq(headings(a), { "src/a.lua:21", "src/a.lua:45" })
+end)
+
+test("a comment that isn't written after all leaves nothing in the buffer", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  local function marks() return #vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, {}) end
+  local before = marks()
+  a.review.add_comment({ range = { 2, 3 } })
+  vim.api.nvim_feedkeys("q", "xt", false)
+  eventually("marks are left", function () return marks() == before end)
+end)
+
+test("a comment among identical items stays on its own when an agent writes above unsaved changes", function ()
+  local repo = repos.new()
+  repo:write("src/a.lua", ("- name: x\n  retries: 3\n  tags: []\n"):rep(40))
+  repo:commit("one")
+  return repo
+end, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  comment(a, 89, 89, "one")
+  vim.bo.readonly = true
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, new_lines(12))
+  rewrite(a, with(a, 1, 0, new_lines(9)))
+  comment(a, 41, 41, "other")
+  t.eq(headings(a), { "src/a.lua:98", "src/a.lua:38" })
+end)
+
+for _, case in ipairs({
+  { "latin1", "" },
+  { "utf-16le", "\255\254" }
+}) do
+  local encoding, mark = case[1], case[2]
+  test("a file in " .. encoding .. " is read as such once its buffer is closed, and after a resume", ten_lines, function (a)
+    open(a, "src/a.lua")
+    start(a, "Working tree")
+    a.repo:write("src/b.lua", mark .. h.must(vim.iconv("one\ncaf\195\169\nthree\n", "utf-8", encoding), "not converted"))
+    open(a, "src/b.lua")
+    t.eq(vim.bo.fileencoding, encoding)
+    comment(a, 2, 2, "accent")
+    vim.cmd("bdelete")
+    t.eq({ listed(a), headings(a) }, { { "src/b.lua:2  accent" }, { "src/b.lua:2" } })
+    resume_after_kill(a)
+    t.eq({ listed(a), headings(a) }, { { "src/b.lua:2  accent" }, { "src/b.lua:2" } })
+  end)
+end
+
+test("a file saved in another encoding since the comment is read as it is", ten_lines, function (a)
+  open(a, "src/a.lua")
+  start(a, "Working tree")
+  a.repo:write("src/b.lua", "one\ncaf\233\nthree\n")
+  open(a, "src/b.lua")
+  comment(a, 2, 2, "accent")
+  vim.bo.fileencoding = "utf-8"
+  t.eq(headings(a), { "src/b.lua:2" })
+  vim.cmd("silent write | bdelete")
+  t.eq(headings(a), { "src/b.lua:2" })
+end)
+
 test("a comment made while a reply is being written doesn't save half of it", ten_lines, function (a)
   open(a, "src/a.lua")
   start(a, "Working tree")

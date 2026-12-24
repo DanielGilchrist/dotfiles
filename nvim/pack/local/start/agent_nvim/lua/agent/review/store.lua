@@ -36,10 +36,11 @@ local M = {}
 ---@field around? agent.review.Around Nil when saved before it was kept
 
 ---@class agent.review.Comment
----@field path   string Relative to the repository
----@field ft     string
----@field text   string
----@field anchor agent.review.WholeFile | agent.review.Lines
+---@field path      string Relative to the repository
+---@field ft        string
+---@field text      string
+---@field encoding? string The `fileencoding` of its file, nil when saved before it was kept
+---@field anchor    agent.review.WholeFile | agent.review.Lines
 
 ---@class agent.review.Notes
 ---@field reviewed string[] Paths relative to the repository
@@ -175,6 +176,7 @@ local function comment_in(value, what)
     path = path_in(raw.path, what .. ".path"),
     ft = string_in(raw.ft, what .. ".ft"),
     text = string_in(raw.text, what .. ".text"),
+    encoding = raw.encoding ~= nil and string_in(raw.encoding, what .. ".encoding") or nil,
     anchor = anchor_in(raw.anchor, what .. ".anchor")
   }
 end

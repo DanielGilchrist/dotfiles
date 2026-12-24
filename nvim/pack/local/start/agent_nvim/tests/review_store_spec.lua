@@ -62,7 +62,8 @@ local SAVED = {
       ft = "lua",
       text = "x",
       anchor = { kind = "lines", lnum = 2, code = { "b" }, around = { before = { "\ta" }, after = {}, alone = true } }
-    }
+    },
+    { path = "c.lua", ft = "lua", text = "x", encoding = "latin1", anchor = { kind = "file" } }
   }
 }
 
@@ -324,6 +325,7 @@ for _, case in ipairs({
   { with({ message = 1 }), "message isn't a string" },
   { with_comment({ path = "a/../../b" }), "comments[2].path isn't a path in the repository" },
   { with_comment({ text = vim.NIL }), "comments[2].text isn't a string" },
+  { with_comment({ encoding = 1 }), "comments[2].encoding isn't a string" },
   { with_comment({ anchor = { kind = "lines", lnum = 0, code = { "x" } } }), "comments[2].anchor.lnum isn't a line number" },
   { with_comment({ anchor = { kind = "lines", lnum = 1.5, code = { "x" } } }), "comments[2].anchor.lnum isn't a line number" },
   { with_comment({ anchor = { kind = "lines", lnum = 1, code = { 1 } } }), "comments[2].anchor.code[1] isn't a string" },
