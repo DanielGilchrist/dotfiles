@@ -5,6 +5,39 @@ local notify = require("utils.notify").with_title("agent")
 ---@class AgentUI
 local M = {}
 
+--- Where something was asked from, read before anything is awaited.
+---@class agent.Origin
+---@field tab integer
+---@field win integer
+---@field cwd string
+
+---@return agent.Origin
+function M.here()
+  return {
+    tab = vim.api.nvim_get_current_tabpage(),
+    win = vim.api.nvim_get_current_win(),
+    cwd = vim.fn.getcwd()
+  }
+end
+
+---@param origin agent.Origin
+---@return boolean
+function M.still_at(origin)
+  return vim.api.nvim_get_current_win() == origin.win
+end
+
+--- Whether the user has moved on since `origin`, in which case it says that
+--- `what` wasn't opened and which key does.
+---@param origin agent.Origin
+---@param what   string
+---@param key    string
+---@return boolean
+function M.left(origin, what, key)
+  if M.still_at(origin) then return false end
+  notify.info(("didn't open %s, since you moved on. %s asks again"):format(what, key))
+  return true
+end
+
 local NAME_MAX = 48
 local NAME_RULE = "must start with a letter or digit and contain only letters, digits, '.', '-' or '_'"
 
@@ -196,11 +229,12 @@ function M.pick_session(sessions, on_pick)
   pick_with_preview("agent session", items, function (item) on_pick(item.session or "new") end)
 end
 
+---@param title    string
 ---@param sessions agent.Sessions
 ---@param current  string?
 ---@param on_pick  fun(live: agent.Session)
-function M.pick_kill(sessions, current, on_pick)
-  pick_with_preview("kill agent", session_items(sessions, current), function (item) on_pick(item.session) end)
+function M.pick_live(title, sessions, current, on_pick)
+  pick_with_preview(title, session_items(sessions, current), function (item) on_pick(item.session) end)
 end
 
 return M

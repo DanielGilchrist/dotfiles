@@ -1,7 +1,7 @@
 ---@class AgentReviewConfig
 ---@field base        "fork" | "head"   Default diff base: the agent's fork point, or HEAD (uncommitted only)
 ---@field delivery    "file" | "inline" How review comments reach the agent
----@field review_file string            Filename written to the repo root in "file" delivery
+---@field review_file string            Start of the filenames written to the repo root in "file" delivery
 ---@field sign        string            Gutter sign for a commented line (≤2 cells)
 ---@field sign_hl     string            Highlight group for the gutter sign
 ---@field icon        string            Prefix glyph on the virtual note
@@ -34,7 +34,7 @@ local M = {
   review = {
     base = "fork",
     delivery = "file",
-    review_file = ".agent-review.md",
+    review_file = ".agent-review-",
     sign = "▌",
     sign_hl = "DiagnosticInfo",
     icon = "▌",

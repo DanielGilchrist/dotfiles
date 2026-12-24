@@ -8,6 +8,8 @@ local M = {}
 ---@field err?   string
 ---@field code?  integer
 ---@field hangs? boolean Never answers, so the caller's timeout ends it
+---@field runs?  fun() What the command does before it answers
+---@field after? fun(): boolean Answers only once this is true
 
 ---@class tests.agent.Call
 ---@field line string  The arguments joined with spaces
@@ -15,9 +17,29 @@ local M = {}
 
 ---@class tests.Agent
 ---@field calls   tests.agent.Call[] Oldest first
----@field answers table<string, tests.agent.Answer> By the arguments joined with spaces
+---@field answers table<string, tests.agent.Answer> By the arguments joined with spaces, or by how they start and a `*`
 
 local HANG_MS = 30
+
+--- What `agent prompt` ends with when it typed nothing into fix.
+---@type tests.agent.Answer
+M.REFUSED = { code = 1, err = "Error: nothing sent: fix is asking \u{b7} attach to answer\n" }
+
+--- What it ends with when it typed into fix and heard nothing back.
+---@type tests.agent.Answer
+M.SILENT = {
+  code = 1,
+  err = "Error: typing into fix: the host didn't answer within 5s\n\nCaused by:\n    the host didn't answer within 5s\n"
+}
+
+---@param answers table<string, tests.agent.Answer>
+---@param line    string
+---@return tests.agent.Answer?
+local function answer_to(answers, line)
+  for key, answer in pairs(answers) do
+    if key == line or vim.endswith(key, "*") and vim.startswith(line, key:sub(1, -2)) then return answer end
+  end
+end
 
 --- Puts the fake in place until the test ends. A command line without an
 --- answer fails the way an unknown one does.
@@ -36,11 +58,17 @@ function M.install(answers)
     assert(opts and on_exit, "agent was started without options or an exit handler")
     local line = table.concat(cmd, " ", 2)
     table.insert(agent.calls, { line = line, cwd = opts.cwd })
-    local answer = agent.answers[line] or { code = 2, err = "no answer for: " .. line }
+    local answer = answer_to(agent.answers, line) or { code = 2, err = "no answer for: " .. line }
     if answer.hangs then return real({ "sleep", "5" }, { text = true, timeout = HANG_MS }, on_exit) end
-    vim.schedule(function ()
+    if answer.runs then answer.runs() end
+    local function reply()
+      if answer.after and not answer.after() then
+        vim.defer_fn(reply, 5)
+        return
+      end
       on_exit({ code = answer.code or 0, signal = 0, stdout = answer.out or "", stderr = answer.err or "" })
-    end)
+    end
+    vim.schedule(reply)
   end)
   return agent
 end

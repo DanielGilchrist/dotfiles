@@ -53,7 +53,7 @@ t.test("a program's stdout is returned as printed", function ()
 end)
 
 t.test("a program killed by a signal didn't succeed", function ()
-  t.eq({ wait(proc.run, { "sh", "-c", "kill -9 $$" }, { timeout_ms = 3000 }) }, { nil, "`sh -c` was killed by signal 9" })
+  t.eq({ wait(proc.run, { "sh", "-c", "kill -9 $$" }, { timeout_ms = 3000 }) }, { nil, "`sh -c` was killed by signal 9", "failed" })
 end)
 
 t.test("the editor's API can be called once a program has run", function ()
@@ -71,7 +71,7 @@ t.test("a program runs in the directory it is given", function ()
 end)
 
 t.test("a program that runs too long is reported as timed out", function ()
-  t.eq({ wait(proc.run, { "sleep", "5" }, { timeout_ms = 50 }) }, { nil, "`sleep 5` timed out after 0.05s" })
+  t.eq({ wait(proc.run, { "sleep", "5" }, { timeout_ms = 50 }) }, { nil, "`sleep 5` timed out after 0.05s", "failed" })
 end)
 
 t.test("a program that exits by itself when stopped still timed out", function ()
@@ -80,13 +80,14 @@ t.test("a program that exits by itself when stopped still timed out", function (
 end)
 
 t.test("a failure is the program's stderr, else its exit code", function ()
-  t.eq({ wait(proc.run, { "sh", "-c", "echo out; echo broken >&2; exit 3" }, { timeout_ms = 3000 }) }, { nil, "broken" })
-  t.eq({ wait(proc.run, { "sh", "-c", "exit 3" }, { timeout_ms = 3000 }) }, { nil, "`sh -c` exited with 3" })
+  t.eq({ wait(proc.run, { "sh", "-c", "echo out; echo broken >&2; exit 3" }, { timeout_ms = 3000 }) }, { nil, "broken", "failed" })
+  t.eq({ wait(proc.run, { "sh", "-c", "exit 3" }, { timeout_ms = 3000 }) }, { nil, "`sh -c` exited with 3", "failed" })
 end)
 
 t.test("a program that isn't installed is reported without a source line", function ()
-  local out, why = wait(proc.run, { "no-such-program" }, { timeout_ms = 3000 })
+  local out, why, failure = wait(proc.run, { "no-such-program" }, { timeout_ms = 3000 })
   t.eq(out, nil)
+  t.eq(failure, "never ran")
   why = h.must(why, "no reason")
   t.ok(vim.startswith(why, "couldn't run `no-such-program`: ENOENT"), why)
 end)
@@ -150,7 +151,7 @@ t.test("preparing reads the command after other output and runs in the cwd given
     }
   })
   t.eq({ wait(host.prepare, "attach", { "fix", "--no-prompt" }, "/w/repo") }, {
-    { name = "fix", cwd = "/w/repo/fix", cmd = { "agent", "", "a headless_session:b" } }
+    { name = "fix", cwd = "/w/repo/fix", cmd = { "agent", "", "a headless_session:b" }, unlisted = true }
   })
   t.eq(agent.calls, { { line = "attach fix --no-prompt --headless", cwd = "/w/repo" } })
 end)
@@ -168,10 +169,45 @@ t.test("attaching reads one argument per line", function ()
   t.eq({ wait(host.attach_cmd, "none") }, { nil, "agent plugin argv printed nothing" })
 end)
 
-t.test("sending says why it was refused", function ()
-  fake_agent.install({ ["prompt fix -- -hi"] = {}, ["prompt busy -- hi"] = { code = 1, err = "Error: nothing sent\n" } })
-  t.eq({ wait(host.send, "fix", "-hi") }, { true })
-  t.eq({ wait(host.send, "busy", "hi") }, { false, "Error: nothing sent" })
+t.test("sending says whether the text can have arrived", function ()
+  fake_agent.install({
+    ["prompt fix -- -hi"] = {},
+    ["prompt slow -- hi"] = { hangs = true }
+  })
+  t.eq({ wait(host.send, "fix", "-hi") }, { "sent" })
+  t.eq({ wait(host.send, "slow", "hi") }, { "unknown", "`agent prompt` timed out after 15s" })
+end)
+
+for why, answer in pairs({
+  ["it refused"] = fake_agent.REFUSED,
+  ["no such session runs"] = {
+    code = 1,
+    err = "Error: reaching fix: connecting to the host: No such file or directory (os error 2)\n\nCaused by:\n    connecting to the host: No such file or directory (os error 2)\n"
+  },
+  ["the text can't be a prompt"] = {
+    code = 2, err = "error: invalid value 'hi' for '[TEXT]': prompt contains a control character ('\\u{1b}')\n"
+  }
+}) do
+  t.test("nothing was sent when " .. why, function ()
+    fake_agent.install({ ["prompt fix -- hi"] = answer })
+    t.eq({ wait(host.send, "fix", "hi") }, { "refused", vim.trim(h.must(answer.err, "no error")) })
+  end)
+end
+
+for why, answer in pairs({
+  ["the host stays silent"] = fake_agent.SILENT,
+  ["the connection breaks"] = { code = 1, err = "Error: typing into fix: talking to the host: Broken pipe (os error 32)\n" },
+  ["the CLI fails without a word"] = { code = 101 }
+}) do
+  t.test("the text may have arrived when " .. why, function ()
+    fake_agent.install({ ["prompt fix -- hi"] = answer })
+    t.eq(wait(host.send, "fix", "hi"), "unknown")
+  end)
+end
+
+t.test("a CLI that can't start sent nothing", function ()
+  h.replace(vim, "system", function () error("ENOENT: no such file or directory", 0) end)
+  t.eq({ wait(host.send, "fix", "hi") }, { "refused", "couldn't run `agent prompt`: ENOENT: no such file or directory" })
 end)
 
 t.test("only the CLI's refusals to lose work count as refusals", function ()
@@ -263,26 +299,6 @@ t.test("a removal's warnings are shown", function ()
   }, { "Ok" })
   eventually("the warning was never shown", function () return #h.notified == 2 end)
   t.eq(h.notified[2], { level = "warn", msg = "agent rm: warning: deleting x: locked" })
-end)
-
-t.test("a removed agent's tab is closed", function ()
-  vim.cmd("tabnew")
-  vim.t.agent_owner = "fix"
-  vim.t.agent_shown = "fix"
-  local tab = vim.api.nvim_get_current_tabpage()
-  kill_fix({ ["rm fix"] = { out = "agent rm: removed fix\n" } }, { "Ok" })
-  local closed = vim.wait(3000, function () return not vim.api.nvim_tabpage_is_valid(tab) end, 5)
-  vim.cmd("silent! tabonly")
-  t.ok(closed, "the tab is still open")
-end)
-
-t.test("the agent the tab shows is offered first", function ()
-  vim.cmd("tabnew")
-  vim.t.agent_shown = "zed"
-  local kill = kill_fix({ [LIVE] = { out = "fix\t\nzed\t\n" } }, { "Cancel" })
-  eventually("the kill was never confirmed", function () return #kill.asked == 1 end)
-  vim.cmd("silent! tabonly")
-  t.eq(vim.tbl_map(function (item) return item.text end, kill.items), { "(current) zed", "fix" })
 end)
 
 --- Kills `fix`, which the CLI refuses, and types `keys` at the offer to discard.

@@ -1,4 +1,5 @@
 local config = require("agent.config")
+local recipient = require("agent.recipient")
 local ui = require("agent.ui")
 local agent_session = require("agent.session")
 local file_utils = require("utils.file")
@@ -47,7 +48,7 @@ local notify = require("utils.notify").with_title("agent review")
 ---@field comments  ReviewComment[]
 ---@field timers    table<integer, uv.uv_timer_t?>
 ---@field refresh   vim.async.Task<nil>
----@field sending   vim.async.Task<boolean ...>?
+---@field sending   vim.async.Task<agent.Outcome ...>?
 
 ---@class AgentReview
 local M = {}
@@ -820,6 +821,7 @@ end
 function M.start()
   local current = active
   if current then
+    if not editable(current) then return end
     if #current.comments > 0 then
       ui_utils.confirm(("Exit review? %d pending comment(s) will be discarded."):format(#current.comments), function (choice)
         if choice == "Ok" and is_current(current) then finish(current) end
@@ -1162,10 +1164,12 @@ function M.list()
   })
 end
 
+local REVIEW_HEADING = "# Review comments"
+
 ---@param review agent.review.Active
 ---@return string
 local function build_markdown(review)
-  local out = { "# Review comments", "" }
+  local out = { REVIEW_HEADING, "" }
   if review.message then
     out[#out + 1] = "## Overview"
     out[#out + 1] = ""
@@ -1195,39 +1199,82 @@ local function add_local_exclude(root, entry)
   file_utils.append(path, "\n" .. entry .. "\n")
 end
 
----@param review agent.review.Active
-local function deliver(review)
-  local cfg = config.review
-  local count = #review.comments
-  local md = build_markdown(review)
-  local text, sent
-  if cfg.delivery == "inline" then
-    text, sent = md, ("sent %d comment(s) inline"):format(count)
-  else
-    local fname = cfg.review_file
-    local path = review.root .. "/" .. fname
-    if not file_utils.write(path, md) then
-      notify.error("could not write " .. path)
-      return
+local REVIEW_KEPT_S = 7 * 24 * 60 * 60
+
+---@param path string
+---@return boolean
+local function holds_review(path)
+  local file = io.open(path)
+  if not file then return false end
+  local first = file:read("l")
+  file:close()
+  return first == REVIEW_HEADING
+end
+
+--- Deletes the reviews that agents left behind.
+---@param root string
+local function delete_old_review_files(root)
+  local pattern = "^" .. vim.pesc(config.review.review_file) .. ("%w"):rep(6) .. "$"
+  for name in vim.fs.dir(root) do
+    if name:match(pattern) then
+      local path = vim.fs.joinpath(root, name)
+      local stat = vim.uv.fs_lstat(path)
+      local old = stat and stat.type == "file" and os.time() - stat.mtime.sec > REVIEW_KEPT_S
+      if old and holds_review(path) then vim.uv.fs_unlink(path) end
     end
-    add_local_exclude(review.root, fname)
-    text = ("Read `%s` in the repo root. It lists my review comments on your recent changes. Work through each one, then delete the file."):format(fname)
-    sent = ("sent %d comment(s) → %s"):format(count, fname)
+  end
+end
+
+--- Writes the review where the agent can read it, in a file of its own since
+--- the agent may still work through an earlier one.
+---@param root     string
+---@param markdown string
+---@return string? path
+local function write_review_file(root, markdown)
+  local start = config.review.review_file
+  add_local_exclude(root, start .. "*")
+  delete_old_review_files(root)
+  local fd, path = vim.uv.fs_mkstemp(root .. "/" .. start .. "XXXXXX")
+  if not fd then
+    notify.error("could not write the review: " .. path)
+    return nil
+  end
+  local written, why = vim.uv.fs_write(fd, markdown)
+  vim.uv.fs_close(fd)
+  if written == #markdown then return path end
+  vim.fs.rm(path, { force = true })
+  notify.error(("could not write %s: %s"):format(path, why or "the disk is full"))
+  return nil
+end
+
+---@param review agent.review.Active
+---@param to     string
+local function deliver(review, to)
+  local text = build_markdown(review)
+  ---@type string?
+  local path
+  if config.review.delivery == "file" then
+    path = write_review_file(review.root, text)
+    if not path then return end
+    text = ("Read `%s`. It lists my review comments on your recent changes. Work through each one, then delete the file."):format(path)
   end
 
-  local task = vim.async.run(require("agent").send_text, text)
+  local sent = ("sent %d comment(s) to %s"):format(#review.comments, to)
+  local task = vim.async.run(recipient.send, to, text, "The review is kept, <leader>ars sends it again")
   review.sending = task
-  task:on_complete(function (err, ok)
+  task:on_complete(function (err, outcome)
     review.sending = nil
+    if path and outcome == "refused" then vim.fs.rm(path, { force = true }) end
     if err ~= nil then error(task:traceback(err), 0) end
-    if not ok then return end
+    if outcome ~= "sent" then return end
     notify.info(sent)
     if is_current(review) then finish(review) end
   end)
 end
 
 ---@param review agent.review.Active
-local function preview_send(review)
+---@param to     string
+local function preview_send(review, to)
   ---@type string[][]
   local pages = {}
   if review.message then
@@ -1278,7 +1325,7 @@ local function preview_send(review)
     if win and vim.api.nvim_win_is_valid(win) then
       pcall(
         vim.api.nvim_win_set_config, win,
-        float_cfg((" review %d/%d: ]/[ nav, <C-s> send all, q cancel "):format(idx, total))
+        float_cfg((" review %d/%d: ]/[ nav, <C-s> send all to %s, q cancel "):format(idx, total, to))
       )
       pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
     end
@@ -1290,7 +1337,7 @@ local function preview_send(review)
   end
   local function send()
     close_preview()
-    if is_current(review) and editable(review) then deliver(review) end
+    if is_current(review) and editable(review) then deliver(review, to) end
   end
   ---@param delta integer
   local function nav(delta)
@@ -1317,7 +1364,9 @@ function M.submit()
     notify.warn("nothing to send (no comments or message)")
     return
   end
-  preview_send(review)
+  recipient.for_review(review.root, function (to)
+    if is_current(review) and editable(review) then preview_send(review, to) end
+  end)
 end
 
 ---@param review agent.review.Active
@@ -1355,7 +1404,7 @@ local function save_state(review)
 end
 
 function M.reset()
-  local review = require_review()
+  local review = editable(require_review())
   if review then finish(review) end
 end
 

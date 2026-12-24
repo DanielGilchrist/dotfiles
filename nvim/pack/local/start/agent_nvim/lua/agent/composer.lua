@@ -1,3 +1,4 @@
+local recipient = require("agent.recipient")
 local buf_utils = require("utils.buf")
 local is = require("utils.is")
 local notify = require("utils.notify").with_title("agent")
@@ -8,7 +9,10 @@ local M = {}
 
 ---@class agent.Composer
 ---@field buf      integer
----@field sending? vim.async.Task<boolean ...>
+---@field to?      string The agent its window names, and the one that gets the text
+---@field entered  boolean Whether the cursor is in it, which it isn't when `:wa` elsewhere writes it
+---@field sending? vim.async.Task<agent.Outcome ...>
+---@field kept?    integer The changedtick of the text last said to be kept
 
 ---@type agent.Composer?
 local composer
@@ -32,6 +36,17 @@ local function clear(buf)
   vim.bo[buf].modified = false
 end
 
+--- Settles who gets the text and names them above it. Left alone while a text
+--- is on its way to somebody.
+---@param c agent.Composer
+local function address(c)
+  if sending(c) then return end
+  c.to = recipient.here()
+  local bar = c.to and (" prompt to %s: <C-s>/:wq submit, q/<Esc><Esc> cancel "):format(c.to)
+    or " no agent to send to: <leader>ao attaches one, q/<Esc><Esc> cancel "
+  for _, win in ipairs(vim.fn.win_findbuf(c.buf)) do vim.wo[win].winbar = bar end
+end
+
 ---@param c agent.Composer
 local function cancel(c)
   if not sending(c) then clear(c.buf) end
@@ -50,17 +65,26 @@ local function submit(c, close)
     if close then cancel(c) end
     return
   end
+  local to = c.to
+  if not to then
+    recipient.warn_none()
+    return
+  end
   local tick = vim.api.nvim_buf_get_changedtick(buf)
   local task = vim.async.run(function ()
     vim.bo[buf].modifiable = false
-    return require("agent").send_text(text)
+    return recipient.send(to, text, "The text is kept, <C-s> sends it again")
   end)
   c.sending = task
-  task:on_complete(function (err, sent)
+  task:on_complete(function (err, outcome)
     local alive = vim.api.nvim_buf_is_valid(buf)
     if alive then vim.bo[buf].modifiable = true end
     if err ~= nil then error(task:traceback(err), 0) end
-    if not (alive and sent) then return end
+    if not alive then return end
+    if outcome ~= "sent" then
+      vim.bo[buf].modified = true
+      return
+    end
     if vim.api.nvim_buf_get_changedtick(buf) ~= tick then
       notify.info("sent. What was typed while sending is kept")
       return
@@ -80,7 +104,7 @@ local function ensure()
   vim.bo[buf].swapfile = false
   pcall(vim.api.nvim_buf_set_name, buf, "agent-composer")
   ---@type agent.Composer
-  local c = { buf = buf }
+  local c = { buf = buf, entered = false }
   composer = c
 
   vim.keymap.set({ "n", "i" }, "<C-s>", function () submit(c, true) end,
@@ -91,9 +115,35 @@ local function ensure()
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     buffer = buf,
     callback = function ()
+      if not (c.entered or sending(c)) and is.not_empty(vim.trim(buf_utils.text(buf))) then
+        local tick = vim.api.nvim_buf_get_changedtick(buf)
+        if c.kept == tick then return end
+        c.kept = tick
+        notify.info("the prompt you were writing isn't sent, and :wqa won't quit while it's there. <leader>ap opens it, then <C-s> sends or q discards it")
+        return
+      end
       vim.bo[buf].modified = false
       submit(c, false)
     end
+  })
+
+  vim.api.nvim_create_autocmd("QuitPre", {
+    group = vim.api.nvim_create_augroup("agent_nvim_composer", { clear = true }),
+    desc = "Has a :wqa that the text stops say so again",
+    callback = function () c.kept = nil end
+  })
+
+  vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
+    buffer = buf,
+    callback = function ()
+      c.entered = true
+      address(c)
+    end
+  })
+
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
+    buffer = buf,
+    callback = function () c.entered = false end
   })
 
   return c
@@ -102,7 +152,8 @@ end
 --- Focuses the composer window of the current tab, or opens one here and
 --- closes those in other tabs.
 function M.show()
-  local buf = ensure().buf
+  local c = ensure()
+  local buf = c.buf
   local tab = vim.api.nvim_get_current_tabpage()
   ---@type integer?
   local here
@@ -115,12 +166,12 @@ function M.show()
   end
   if here then
     vim.api.nvim_set_current_win(here)
+    address(c)
     return
   end
   vim.cmd("botright 10split")
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
-  vim.wo[win].winbar = " agent prompt: <C-s>/:wq submit, q/<Esc><Esc> cancel "
   vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
 end
 

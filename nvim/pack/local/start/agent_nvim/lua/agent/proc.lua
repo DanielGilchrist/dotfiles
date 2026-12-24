@@ -10,6 +10,10 @@ local TIMED_OUT = 124
 ---@field cwd?       string
 ---@field timeout_ms integer
 
+---@alias agent.proc.Failure
+---| "never ran"
+---| "failed"    It ran, and may have done some of its work
+
 ---@async
 ---@param cmd  string[]
 ---@param opts vim.SystemOpts
@@ -22,13 +26,13 @@ local function completed(cmd, opts)
 end
 
 --- Returns the program's stdout and stderr when it exits with 0, else why it
---- didn't: its stderr when it printed any. Resumes where the editor's API can be
---- called.
+--- didn't, its stderr when it printed any, and how it failed. Resumes where the
+--- editor's API can be called.
 ---@async
 ---@param cmd  string[]
 ---@param opts agent.proc.Opts
 ---@return_overload string, string
----@return_overload nil, string
+---@return_overload nil, string, agent.proc.Failure
 function M.run(cmd, opts)
   local label = table.concat(cmd, " ", 1, math.min(#cmd, 2))
   local res, failure = completed(cmd, {
@@ -38,17 +42,17 @@ function M.run(cmd, opts)
   })
   vim.async.await(1, vim.schedule)
   if not res then
-    return nil, ("couldn't run `%s`: %s"):format(label, (failure:gsub("^[^:]+:%d+: ", "")))
+    return nil, ("couldn't run `%s`: %s"):format(label, (failure:gsub("^[^:]+:%d+: ", ""))), "never ran"
   end
   if res.code == TIMED_OUT then
-    return nil, ("`%s` timed out after %gs"):format(label, opts.timeout_ms / 1000)
+    return nil, ("`%s` timed out after %gs"):format(label, opts.timeout_ms / 1000), "failed"
   end
   if res.signal ~= 0 then
-    return nil, ("`%s` was killed by signal %d"):format(label, res.signal)
+    return nil, ("`%s` was killed by signal %d"):format(label, res.signal), "failed"
   end
   if res.code ~= 0 then
     local stderr = vim.trim(res.stderr or "")
-    return nil, stderr ~= "" and stderr or ("`%s` exited with %d"):format(label, res.code)
+    return nil, stderr ~= "" and stderr or ("`%s` exited with %d"):format(label, res.code), "failed"
   end
   return res.stdout or "", res.stderr or ""
 end

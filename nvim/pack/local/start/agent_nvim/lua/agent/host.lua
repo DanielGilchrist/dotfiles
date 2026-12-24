@@ -1,5 +1,4 @@
 local proc = require("agent.proc")
-local is = require("utils.is")
 
 --- Whatever runs the sessions, asked through the `agent` command, which
 --- routes to the host that owns each session.
@@ -12,10 +11,9 @@ local M = {}
 
 ---@alias agent.Sessions table<string, agent.Session>
 
----@class agent.Prepared
----@field name string
----@field cwd  string
----@field cmd  string[] Starts the session in a terminal
+---@class agent.Prepared: agent.Attachable
+---@field cwd      string
+---@field unlisted true
 
 ---@alias agent.Consent
 ---| "clean"   Remove only what loses no work
@@ -35,6 +33,11 @@ local M = {}
 ---@field kind "failed"
 ---@field why  string
 
+---@alias agent.Outcome
+---| "sent"
+---| "refused" Nothing was typed
+---| "unknown" It may have been typed
+
 local QUICK_MS = 5000
 local PROMPT_MS = 15000
 local DUMP_MS = 10000
@@ -45,12 +48,17 @@ local REMOVE_MS = 60000
 --- before removing, and when it looks again with the agent stopped.
 local REFUSALS = { "Error: refusing to remove ", "Error: would lose work: " }
 
+--- How the errors start that `agent prompt` ends with before it types: the
+--- agent asks, boots or has ended, no session of that name answers, or the
+--- text can't be a prompt.
+local NOTHING_TYPED = { "Error: nothing sent: ", "Error: reaching ", "error: " }
+
 ---@async
 ---@param args       string[]
 ---@param timeout_ms integer
 ---@param cwd?       string
 ---@return_overload string, string
----@return_overload nil, string
+---@return_overload nil, string, agent.proc.Failure
 local function agent(args, timeout_ms, cwd)
   return proc.run(vim.list_extend({ "agent" }, args), { timeout_ms = timeout_ms, cwd = cwd })
 end
@@ -95,14 +103,15 @@ local function parse_prepared(out)
     end
   end
   if not (name and cwd and #cmd > 0) then return nil end
-  return { name = name, cwd = normal(cwd), cmd = cmd }
+  return { name = name, cwd = normal(cwd), cmd = cmd, unlisted = true }
 end
 
----@param why string
+---@param why    string
+---@param starts string[]
 ---@return boolean
-local function is_refusal(why)
+local function has_line_starting(why, starts)
   return vim.iter(lines_of(why)):any(function (line)
-    return vim.iter(REFUSALS):any(function (start) return vim.startswith(line, start) end)
+    return vim.iter(starts):any(function (start) return vim.startswith(line, start) end)
   end)
 end
 
@@ -115,14 +124,15 @@ function M.sessions()
   ---@type agent.Sessions
   local sessions = {}
   for _, live in ipairs(parse_sessions(out)) do
-    if live.cwd and not is.directory(live.cwd) then live.cwd = nil end
+    live.cwd = live.cwd and vim.uv.fs_realpath(live.cwd)
     sessions[live.name] = live
   end
   return sessions
 end
 
 --- The session `dir` belongs to: the one whose cwd contains it, the deepest
---- when a worktree is nested in another session's checkout.
+--- when a worktree is nested in another session's checkout. Nil when two share
+--- that cwd, since either could be meant.
 ---@param sessions agent.Sessions
 ---@param dir      string
 ---@return agent.Session?
@@ -131,24 +141,26 @@ function M.containing(sessions, dir)
   local deepest
   local depth = -1
   for _, live in pairs(sessions) do
-    if live.cwd and #live.cwd > depth and vim.fs.relpath(live.cwd, dir) then
-      deepest, depth = live, #live.cwd
+    if live.cwd and #live.cwd >= depth and vim.fs.relpath(live.cwd, dir) then
+      deepest = #live.cwd > depth and live or nil
+      depth = #live.cwd
     end
   end
   return deepest
 end
 
---- `agent prompt` refuses while the agent asks or boots, or when the session
---- isn't running, and says why.
+--- `agent prompt` types the text and then waits for the session's host to
+--- answer, so most errors leave open whether it arrived.
 ---@async
 ---@param name string
 ---@param text string
----@return_overload true
----@return_overload false, string
+---@return_overload "sent"
+---@return_overload "refused" | "unknown", string
 function M.send(name, text)
-  local out, why = agent({ "prompt", name, "--", text }, PROMPT_MS)
-  if not out then return false, why end
-  return true
+  local out, why, failure = agent({ "prompt", name, "--", text }, PROMPT_MS)
+  if out then return "sent" end
+  if failure == "never ran" or has_line_starting(why, NOTHING_TYPED) then return "refused", why end
+  return "unknown", why
 end
 
 ---@async
@@ -216,7 +228,7 @@ function M.remove(name, consent)
   if consent == "discard" then table.insert(cmd, "--force") end
   local out, said = agent(cmd, REMOVE_MS)
   if out then return { kind = "removed", summary = vim.trim(out), warnings = vim.trim(said) } end
-  if is_refusal(said) then return { kind = "refused", why = said } end
+  if has_line_starting(said, REFUSALS) then return { kind = "refused", why = said } end
   return { kind = "failed", why = said }
 end
 
