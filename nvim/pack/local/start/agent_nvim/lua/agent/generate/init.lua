@@ -621,7 +621,7 @@ end
 local function send(job, running, ask, hovers)
   local anchor = target.anchor(job.buf, job.ns, job.target)
   local window = prompt.window(anchor, vim.api.nvim_buf_line_count(job.buf))
-  place.track(job, window.from, window.to)
+  place.track(job, window.from, window.to, anchor)
   local task = task_of(ask, anchor)
   local msg = prompt.user_message({
     cwd = job.cwd, buf = job.buf, anchor = anchor, window = window, focus = focus(job.request, job.target), request = job.request,

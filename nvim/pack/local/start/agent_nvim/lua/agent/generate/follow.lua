@@ -57,11 +57,13 @@ local function at(m, gone)
 end
 
 --- One over whole lines stays over them, the ones joined onto its last too.
+--- One whose line is gone stays before the next one.
 ---@param by agent.gen.Moved
 ---@param p  agent.gen.MarkAt
 ---@return agent.gen.MarkAt
 local function after(by, p)
   local row, col, gone = by:point(p.row, p.col)
+  gone = gone or p.gone
   if not p.end_row then return { row = row, col = col, gone = gone } end
   if p.end_col == 0 and p.end_row > p.row then
     local first, stop = by:span(p.row, p.end_row)
@@ -87,7 +89,7 @@ end
 ---@param by   agent.gen.Moved
 local function put_taken(self, by)
   for id, m in pairs(self.before.by) do
-    if self.taken[id] then put(self, m, after(by, at(m, false))) end
+    if self.taken[id] then put(self, m, after(by, at(m, self.before.gone[id] == true))) end
   end
   self.taken = {}
 end

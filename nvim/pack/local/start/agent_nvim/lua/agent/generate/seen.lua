@@ -1,4 +1,5 @@
 local util = require("agent.generate.util")
+local file_utils = require("utils.file")
 
 --- Where the lines of a file as Claude read it are in its buffer, which may
 --- have unsaved changes or hold another version of the file. No buffers.
@@ -41,16 +42,6 @@ local function without_cr(lines)
   return vim.tbl_map(function (l) return (l:gsub("\r$", "")) end, lines)
 end
 
---- Converted before it is split, as a line break in UTF-16 is two bytes.
----@param bytes string
----@param enc   string a `fileencoding`
----@return string[]
-local function lines_of(bytes, enc)
-  local text = (enc == "" or enc == "utf-8") and bytes or vim.iconv(bytes, enc, "utf-8") or bytes
-  text = text:gsub("^\239\187\191", ""):gsub("\n$", "")
-  return vim.split(text, "\n", { plain = true })
-end
-
 ---@param old string[]
 ---@param new string[]
 ---@return table<integer, integer> rows 0-based in `new`, by 1-based line of `old`
@@ -66,7 +57,7 @@ end
 ---@param why  agent.gen.ApartWhy
 ---@return agent.gen.Apart
 function M.map(read, enc, now, why)
-  local lines = read and without_cr(lines_of(read, enc)) or {}
+  local lines = read and without_cr(file_utils.lines(read, enc)) or {}
   return { rows = kept(lines, without_cr(now)), count = #lines, why = why }
 end
 

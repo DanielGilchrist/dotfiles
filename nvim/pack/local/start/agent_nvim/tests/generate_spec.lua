@@ -1425,13 +1425,14 @@ end)
 t.test("a line goes by its own text, or that of the lines next to it", function ()
   ---@param old  string[]
   ---@param new  string[]
-  ---@param want string by line, the one it is now, "-" for gone, ">" for between that one and the one above it
+  ---@param want string by line, the ones it is now, "-" for gone, ">" for between that one and the one above it
   local function case(old, new, want)
     local by = moved.by({ first = 0, old = old, new = new, lined = false, whole = true })
     local out = {}
     for row = 0, #old - 1 do
       local first, stop = by:row(row)
-      table.insert(out, first and (first == stop and ">" or "") .. first + 1 or "-")
+      local rows = first and stop and (stop > first + 1 and first + 1 .. "-" .. stop or (first == stop and ">" or "") .. first + 1)
+      table.insert(out, rows or "-")
     end
     t.eq(table.concat(out, " "), want, table.concat(old, "|"))
   end
@@ -1443,6 +1444,26 @@ t.test("a line goes by its own text, or that of the lines next to it", function 
   case({ "a", "f(x)", "b" }, { "a", "f(x, y)", "b" }, "1 2 3")
   case({ "a", "b", "", "c", "d" }, { "a", "p", "q", "d" }, "1 - - - 4")
   case({ "a", "b", "", "d" }, { "a", "d" }, "1 - >2 2")
+  case({ "", "a" }, { "", "", "a" }, "1 3")
+  case({ "", "b", "" }, { "", "", "b" }, "1 3 >4")
+  case({ "a", "f()", "", "f()" }, { "f()", "", "a" }, "3 - - -")
+  case({ "end", "f('a')", "h('c')", "end", "f('a')" }, { 'f("a")', "end", 'h("c")', "end", 'f("a")' }, "- 1 3 4 5")
+  local copied = { "f()", "x()", "", "y()", "end", "f()", "x()", "", "y()", "end" }
+  local tidy = { "f()", "x()", "y()", "end", "f()", "x()", "y()", "end" }
+  case(copied, tidy, "1 2 >3 3 4 5 6 >7 7 8")
+  case({ "if (a) { b() }", "c()", "}", "d()" }, { "if (a) {", "  b();", "}", "c();", "}", "d();" }, "1-3 4 5 6")
+  case({ "if a then b() end", "c('')", "end", "d('')" }, { "if a then", "  b()", "end", 'c("")', "end", 'd("")' }, "1-3 4 5 6")
+  case({ "if (a) { b(); }", "c()", "}", "d()" }, { "if (a) {", "  b()", "}", "c();", "}", "d();" }, "- 4 5 6")
+  case({ "x = 1;", "y = 2" }, { "x = 1", "y = 2;" }, "1 2")
+  case({ "x = 1;", "y;" }, { "x = 1", "y;" }, "1 2")
+end)
+
+t.test("a line a formatter split is replaced with its closing line, whatever changed around it", function ()
+  local old = { "function f(a) {", "  if (a) { return 1 }", "  foo(a)", "}", "bar(a)" }
+  local new = { "function f(a) {", "  if (a) {", "    return 1;", "  }", "  foo(a);", "}", "bar(a);", "last()" }
+  local a = interrupted(old, "@@ after line 5 # n\nlast()", "@@ replace lines 2-2 # n\nnew\n", function (buf) format(buf, new) end)
+  t.eq(h.lines(a), { "function f(a) {", "new", "  foo(a);", "}", "bar(a);", "last()" })
+  t.eq(h.notified, {})
 end)
 
 t.test("a line moved and then edited in one go is still found", function ()
@@ -1450,6 +1471,32 @@ t.test("a line moved and then edited in one go is still found", function ()
     vim.cmd("silent 2move 3 | silent 1delete")
   end)
   t.eq(h.lines(a), { "local c = 3", "x()", "d()", "return b" })
+end)
+
+t.test("lines copied in an edit that isn't a move keep the numbers of the rest", function ()
+  ---@param change fun(buf: integer)
+  ---@param want   string[]
+  local function case(change, want)
+    h.notified = {}
+    local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ after line 3 # n\nnew\n", change)
+    t.eq(h.lines(a), want)
+  end
+  case(function (buf)
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "p()", "q()" })
+    vim.api.nvim_buf_set_lines(buf, 6, 6, false, { "local x = 1" })
+    vim.api.nvim_buf_set_lines(buf, 2, 3, false, {})
+  end, { "p()", "q()", "local c = 3", "new", "local d = 4", "return b", "local x = 1" })
+  t.eq(h.notified, {})
+  case(function (buf)
+    vim.api.nvim_buf_set_lines(buf, 5, 5, false, { "local x = 1" })
+    vim.api.nvim_buf_set_lines(buf, 1, 2, false, { "p()", "q()" })
+  end, { "local a = 1", "p()", "q()", "local c = 3", "new", "local d = 4", "return b", "local x = 1" })
+  t.eq(h.notified, {})
+  case(function (buf)
+    vim.api.nvim_buf_set_lines(buf, 5, 5, false, { "local x = 1" })
+    vim.api.nvim_buf_set_lines(buf, 2, 3, false, {})
+  end, { "local a = 1", "local x = 1", "local d = 4", "return b", "local x = 1" })
+  t.eq(h.message(1), "✗ after line 3: line 3 isn't in a.lua")
 end)
 
 t.test("a range with a line moved into it isn't replaced", function ()
@@ -1466,6 +1513,17 @@ t.test("a block in another file closed meanwhile is refused, and the rest goes o
   h.resume()
   t.eq(h.lines(a), { "x", "own" })
   t.eq(h.message(1), "✗ b.lua lines 1-1: where it was being written is gone, so the rest was left out\n✗ b.lua after line 2: line 2 isn't in b.lua")
+end)
+
+t.test("another file wiped while claude writes to it doesn't stop the reply", function ()
+  h.file("b.lua", A)
+  local a = h.open("a.lua", { "x" })
+  h.run("generate", "x", { text = "@@ replace lines 1-1 of b.lua # nnn\nlocal z = 1\n@@ after line 1 # n\nown\n", pause = 9 })
+  vim.cmd("silent bwipeout! b.lua")
+  h.resume()
+  t.eq(h.lines(a), { "x", "own" })
+  t.eq(#h.notified, 1)
+  t.eq(h.message(1), "✗ b.lua lines 1-1: where it was being written is gone, so the rest was left out")
 end)
 
 t.test("an undo tells whether the cursor's line is gone as it did then", function ()
@@ -1504,6 +1562,46 @@ t.test("a block at the cursor gets a line of its own once the user deleted the c
   t.eq(h.lines(a), { "local a = 1", "new", "local c = 3", "local d = 4", "return b" })
 end)
 
+for name, case in pairs({
+  ["a blank line"] = { lines = { "one", "", "two" }, col = 0, take = "new\nnewer\n", want = { "one", "new", "newer", "cur", "two" } },
+  ["a line it is inside"] = { lines = { "one", "a = b", "two" }, col = 4, take = "new\n", want = { "one", "new", "cur", "two" } },
+  ["a deleted line"] = { lines = { "one", "a = b", "two" }, col = 0, take = "", want = { "one", "cur", "two" } }
+}) do
+  t.test("a block at the cursor goes below the one that replaced its line: " .. name, function ()
+    local a = h.open("a.lua", case.lines)
+    h.cursor(2, case.col)
+    h.run("generate", "x", "@@ replace lines 2-2 # n\n" .. case.take .. "@@ cursor # n\ncur\n")
+    t.eq({ h.lines(a), h.notified }, { case.want, {} })
+    hunks.decline_all()
+    t.eq(h.lines(a), case.lines)
+  end)
+end
+
+t.test("blocks below one that took the cursor's line keep the reply's order", function ()
+  local after, cursor = "@@ after line 2 # n\naft\n", "@@ cursor # n\ncur\n"
+  for want, rest in pairs({ ["one new aft cur two"] = after .. cursor, ["one new cur aft two"] = cursor .. after }) do
+    local a = h.open("a.lua", { "one", "", "two" })
+    h.cursor(2)
+    h.run("generate", "x", "@@ replace lines 2-2 # n\nnew\n" .. rest)
+    t.eq(table.concat(h.lines(a), " "), want)
+    hunks.decline_all()
+    t.eq(h.lines(a), { "one", "", "two" })
+  end
+end)
+
+t.test("blocks go where one was whose code the user deleted", function ()
+  local lines = { "one", "x", "three", "four", "five" }
+  local first = "@@ replace lines 2-2 # n\nnew\n@@ after line 5 # n\nlast"
+  for rest, want in pairs({
+    ["@@ cursor # n\ncur\n"] = "one cur three four five last",
+    ["@@ after line 2 # n\naft\n"] = "one aft three four five last",
+    ["@@ replace lines 3-3 # n\n3\n"] = "one 3 four five last"
+  }) do
+    local a = interrupted(lines, first, rest, function () vim.cmd("silent 2delete") end, function () h.cursor(2) end)
+    t.eq({ table.concat(h.lines(a), " "), h.notified }, { want, {} })
+  end
+end)
+
 t.test("the block being written goes on where it was after a format", function ()
   local a = interrupted(A, "@@ replace lines 2-2 # n\nif x then   y( 1 )", "z()\n@@ after line 3 # n\nnew\n", function (buf)
     format(buf, { "local a = 1", "if x then", "  y(1),", "end", "", "local c = 3", "local d = 4", "return a" })
@@ -1520,6 +1618,13 @@ t.test("the selection and the cursor stay where they are through a format", func
   t.eq(h.lines(a)[4], "  return -x + 1", "cursor")
   a = interrupted(UGLY, first, "@@ cursor # n\nnew\n", function (buf) format(buf, now) end, function () h.cursor(3) end)
   t.eq(vim.list_slice(h.lines(a), 1, 4), { "local M = {}", "", "new", "function M.a(x)" }, "cursor on a blank line that went")
+  a = interrupted(UGLY, first, "@@ cursor # n\nnew\n", function (buf)
+    for _ = 1, 2 do
+      format(buf, now)
+      vim.cmd("let &l:undolevels = &l:undolevels")
+    end
+  end, function () h.cursor(3) end)
+  t.eq(vim.list_slice(h.lines(a), 1, 4), { "local M = {}", "", "new", "function M.a(x)" }, "and a second format")
 end)
 
 t.test("blocks around deleted lines and written code keep their order through a format", function ()

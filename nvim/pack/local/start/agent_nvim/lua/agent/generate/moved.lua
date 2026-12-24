@@ -50,6 +50,12 @@ local function read(line, at)
   return out
 end
 
+---@param list agent.gen.Linked[]
+---@return string[]
+local function texts(list)
+  return vim.tbl_map(function (w) return w.text end, list)
+end
+
 ---@param self agent.gen.Moved
 ---@param old  integer[] lines, by index
 ---@param new  integer[]
@@ -63,9 +69,6 @@ local function link(self, old, new)
     self.new[at] = read(line_at(self.edit.new, at), at)
     vim.list_extend(is, self.new[at])
   end
-  ---@param list agent.gen.Linked[]
-  ---@return string[]
-  local function texts(list) return vim.tbl_map(function (w) return w.text end, list) end
   for i, j in util.same(util.diff(texts(was), texts(is)), #was) do
     local w, n = was[i], is[j]
     if w and n then w.twin, n.twin = n, w end
@@ -74,7 +77,7 @@ end
 
 --- Signs count less than any word, as a formatter changes quotes and commas.
 ---@param list agent.gen.Linked[]
----@return number how much of the text is linked, of 1
+---@return number how much of the text is linked, of 1, not a number when it is blank
 local function linked(list)
   local size, found = 0, 0 ---@type number, number
   for _, w in ipairs(list) do
@@ -82,7 +85,7 @@ local function linked(list)
     size = size + weight
     if w.twin then found = found + weight end
   end
-  return size == 0 and 1 or found / size
+  return found / size
 end
 
 --- A line is where nearly all of it went, as two of one kind already share half,
@@ -170,6 +173,40 @@ local function spread(same, known)
   for j, i in pairs(new) do same.new[j] = i end
 end
 
+---@param same  agent.gen.Same
+---@param i     integer
+---@param stop  integer exclusive
+---@param j     integer
+---@param below integer exclusive
+---@return table<integer, integer> those from `i` with those from `j`, none unless all but the blank ones are equal
+local function equal_between(same, i, stop, j, below)
+  local was, is, out = same.was, same.is, {}
+  while true do
+    while i < stop and was[i + 1] == "" do i = i + 1 end
+    while j < below and is[j + 1] == "" do j = j + 1 end
+    if i >= stop and j >= below then return out end
+    if i >= stop or j >= below or was[i + 1] ~= is[j + 1] then return {} end
+    out[i] = j
+    i, j = i + 1, j + 1
+  end
+end
+
+--- Adds the lines between two known ones when both sides have the same there.
+---@param same  agent.gen.Same
+---@param known table<integer, agent.gen.Rows?>
+local function pair_between(same, known)
+  local from, to = 0, 0
+  for at = 0, #same.was do
+    local rows = known[at]
+    if rows then
+      for i, j in pairs(equal_between(same, from, at, to, rows.first)) do
+        known[i], same.old[i], same.new[j] = { first = j, stop = j + 1 }, j, i
+      end
+      from, to = at + 1, rows.stop
+    end
+  end
+end
+
 --- A line that is there once on both sides is the same one wherever it went,
 --- as after `:sort`.
 ---@param edit agent.gen.Edit
@@ -185,6 +222,7 @@ local function same_lines(edit)
     local j = once[text]
     if j then known[i], same.old[i], same.new[j] = { first = j, stop = j + 1 }, j, i end
   end
+  pair_between(same, known)
   spread(same, known)
   return same
 end
@@ -208,6 +246,36 @@ local function changed_in(lines, same, there, back)
   end
 end
 
+--- A line's last words may be on rows left out above, as the `end` of one a
+--- formatter split is when another `end` is there.
+---@param self agent.gen.Moved
+---@param same agent.gen.Same
+---@param list agent.gen.Linked[]
+---@return boolean whether the rows below it are its last words, or have none of them
+local function link_rest(self, same, list)
+  local last, rest = nil, {} ---@type agent.gen.Linked?, agent.gen.Linked[]
+  for _, w in ipairs(list) do
+    if w.twin then last, rest = w.twin, {} else table.insert(rest, w) end
+  end
+  if not last then return true end
+  local below, rows, at = {}, {}, last.at + 1 ---@type agent.gen.Linked[], table<integer, agent.gen.Linked[]>, integer
+  while #below < #rest and at < #same.is and not (same.new[at] or self.new[at]) do
+    local row = read(line_at(self.edit.new, at), at)
+    vim.list_extend(below, row)
+    rows[at], at = row, at + 1
+  end
+  local wanted = texts(rest)
+  if not vim.deep_equal(wanted, texts(below)) then
+    return not vim.iter(below):any(function (w) return vim.tbl_contains(wanted, w.text) end)
+  end
+  for i, w in ipairs(rest) do
+    local n = below[i]
+    if n then w.twin, n.twin = n, w end
+  end
+  for row, found in pairs(rows) do self.new[row] = found end
+  return true
+end
+
 --- The rest go by their words, between lines that are the same.
 ---@param self agent.gen.Moved
 ---@param same agent.gen.Same
@@ -223,7 +291,9 @@ local function find_changed(self, same)
   for _, h in ipairs(util.diff(a, b)) do
     local changed = was(h[1], h[2])
     link(self, changed, is(h[3], h[4]))
-    for _, at in ipairs(changed) do found[at] = rows_of(self, self.old[at]) end
+    for _, at in ipairs(changed) do
+      if link_rest(self, same, self.old[at]) then found[at] = rows_of(self, self.old[at]) end
+    end
   end
   return found
 end
@@ -253,7 +323,7 @@ local function find_gaps(self)
     local rows, below = self.rows[at], self.rows[at + 1]
     self.gaps[at] = gap
     stays = stays or below ~= nil and below.first == gap
-    if not rows and stays and #self.edit.new > 0 and vim.trim(line) == "" then
+    if not rows and stays and vim.trim(line) == "" then
       rows = { first = gap, stop = gap }
       self.rows[at] = rows
     end
@@ -336,7 +406,6 @@ function M:point(row, col)
   if at < 0 or at >= #edit.old then return self:row(row) --[[@as integer]], col, false end
   local to = self.rows[at]
   if not to or to.first == to.stop then return edit.first + (to and to.first or self.gaps[at]), 0, true end
-  if col == 0 then return edit.first + to.first, 0, false end
   at, col = self:within(at, to, col)
   return edit.first + at, col, false
 end

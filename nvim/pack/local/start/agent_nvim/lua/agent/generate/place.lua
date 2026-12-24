@@ -26,6 +26,7 @@ local M = {}
 ---@field follow   agent.gen.Follow where the lines Claude saw are, by 1-based number
 ---@field apart?   agent.gen.Apart for another file, which follows only the lines it has as Claude read them
 ---@field replaced table<integer, agent.gen.Region?> the block that took each line, numbered as Claude saw it
+---@field cursor?  integer the line the run's cursor is on, numbered as Claude saw it
 
 --- What a buffer held when this reply first touched it. `absent`: no file
 --- on disk and an empty buffer, so a block written there creates the file.
@@ -139,8 +140,10 @@ end
 ---@param job  agent.gen.Placing
 ---@param from integer 0-based
 ---@param to   integer 0-based, inclusive
-function M.track(job, from, to)
-  track_as(job, job.buf, same_rows(from, to), found_as(job.buf))
+---@param at   agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor where its target is
+function M.track(job, from, to, at)
+  local st = track_as(job, job.buf, same_rows(from, to), found_as(job.buf))
+  if at.kind == "insert" then st.cursor = at.row + 1 end
 end
 
 --- A write bumps changedtick without an edit, so a moved tick falls back to
@@ -384,13 +387,21 @@ local function deletes(region)
   return region.takes.kind ~= "nothing" and region.text == ""
 end
 
+---@param job    agent.gen.Placing
+---@param region agent.gen.Region
+---@return boolean whether nothing of it is left, as it deleted its lines or the user deleted what it wrote
+local function is_gone(job, region)
+  if region.text == "" then return deletes(region) end
+  return vim.deep_equal({ util.pos(region.buf, job.ns, region.start) }, { util.pos(region.buf, job.ns, region.stop) })
+end
+
 ---@param job agent.gen.Placing
 ---@param buf integer
 ---@param row integer
 ---@return integer row the row itself, or the last row of the block written over it
 local function past_regions(job, buf, row)
   for _, r in ipairs(job.regions) do
-    if r.buf == buf and not deletes(r) then
+    if r.buf == buf and not is_gone(job, r) then
       local first, last = util.pos(buf, job.ns, r.start), util.pos(buf, job.ns, r.stop)
       if row >= first and row <= last then return last end
     end
@@ -398,10 +409,12 @@ local function past_regions(job, buf, row)
   return row
 end
 
+---@param st   agent.gen.BufState
 ---@param dest agent.gen.Dest
----@return integer?
-local function after_line(dest)
+---@return integer? line the one a block goes after, which the cursor's is once a block took it
+local function after_line(st, dest)
   if dest.kind == "after" or dest.kind == "after_in" then return dest.line end
+  if dest.kind == "here" and st.cursor and st.replaced[st.cursor] then return st.cursor end
 end
 
 --- Lines one block took have only it to go after, so what went after an
@@ -414,19 +427,18 @@ local function last_after(job, st, line)
   local taker = st.replaced[line]
   local last, at = nil, 0 ---@type agent.gen.Region?, integer
   for _, r in ipairs(job.regions) do
-    local d = r.dest
-    local l = r.buf == st.buf and after_line(d)
+    local l = r.buf == st.buf and after_line(st, r.dest)
     if l and at <= l and l <= line and (l == line or taker and st.replaced[l] == taker) then last, at = r, l end
   end
   return last
 end
 
---- A region that deleted its lines left its start where they were.
+--- A region with nothing left has its start where its lines were.
 ---@param job    agent.gen.Placing
 ---@param region agent.gen.Region
 ---@return integer row a line after the region goes at
 local function row_past(job, region)
-  if deletes(region) then return (util.pos(region.buf, job.ns, region.start)) end
+  if is_gone(job, region) then return (util.pos(region.buf, job.ns, region.start)) end
   return past_regions(job, region.buf, (util.text_pos(region.buf, job.ns, region.stop))) + 1
 end
 
@@ -495,7 +507,7 @@ end
 ---@return agent.gen.Region? the first written block on those rows
 local function written_on(job, buf, first, last)
   for _, r in ipairs(job.regions) do
-    if r.buf == buf and not deletes(r)
+    if r.buf == buf and not is_gone(job, r)
       and first <= util.pos(buf, job.ns, r.stop) and util.pos(buf, job.ns, r.start) <= last then
       return r
     end
@@ -571,13 +583,13 @@ local function replace_selection(job, st, first, last, label)
   }
 end
 
---- A block after one that deleted the selection goes where it was.
+--- A block after one with nothing left goes where that was.
 ---@param job  agent.gen.Placing
 ---@param prev agent.gen.Region
 ---@return agent.gen.Room
 local function after_here(job, prev)
   local buf = job.buf
-  if deletes(prev) then return gap_room(buf, row_past(job, prev)) end
+  if is_gone(job, prev) then return gap_room(buf, row_past(job, prev)) end
   local r, c = util.text_pos(buf, job.ns, prev.stop)
   return { kind = "split", row = r, col = c, after = prev.stop }
 end
@@ -589,6 +601,12 @@ local function place_here(job, st)
   local buf = job.buf
   local prev = last_here(job)
   if prev then return { room = after_here(job, prev), landed = HERE, takes = NOTHING } end
+  local below = after_line(st, HERE)
+  if below then
+    local row, err = row_after(job, st, below)
+    if not row then return nil, err end
+    return { room = gap_room(buf, row), landed = HERE, takes = NOTHING }
+  end
   local a = target.anchor(buf, job.ns, job.target)
   if a.kind == "replace" then return replace_selection(job, st, a.first, a.last, "the selection's lines") end
   local room = a.kind == "gap" and gap_room(buf, a.before) or cursor_room(buf, a.row, a.col)
@@ -756,7 +774,7 @@ function M.open_block(job, dest, note)
   if not hunk then return nil, nil, err end
   local buf = st.buf
   local row, col = writes_at(placement.room)
-  local line = after_line(placement.landed)
+  local line = after_line(st, placement.landed)
   if line then push_deleted(job, st, line, row) end
   ---@type agent.gen.Region
   local region = {
@@ -816,9 +834,9 @@ end
 ---@param job    agent.gen.Placing
 ---@param region agent.gen.Region
 local function keep_out_of_selection(job, region)
-  local t = job.target
+  local t, st = job.target, job.bufs[region.buf]
   local sel = open_selection(job, region.buf)
-  if t.kind ~= "replace" or not (sel and after_line(region.dest)) then return end
+  if t.kind ~= "replace" or not (sel and st and after_line(st, region.dest)) then return end
   if util.pos(region.buf, job.ns, region.start) ~= sel.first then return end
   target.start_at(region.buf, job.ns, t, row_past(job, region))
 end
