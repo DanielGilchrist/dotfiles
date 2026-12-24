@@ -249,6 +249,67 @@ t.test("the cursor is tagged in the file and stated after it", function ()
   t.ok(sent:find('\nCursor: line 2, column 7 (before "x = 1")\n', 1, true), "cursor line missing")
 end)
 
+local BODY = { "function total(items)", "  return sum", "end" }
+
+for col, name in pairs({ [0] = "column 0", [1] = "the indent", [2] = "the first character" }) do
+  t.test("code asked for on " .. name .. " of a line goes on its own line above", function ()
+    local a = h.open("a.lua", BODY)
+    h.cursor(2, col)
+    h.run("generate", "x", "@@ cursor # x\n  local sum = 0\n")
+    t.ok(h.sent[#h.sent]:find("\n<cursor/>\n2\t  return sum\n", 1, true), "the cursor isn't shown on its own line")
+    t.ok(h.sent[#h.sent]:find("\nCursor: on a line of its own before line 2\n", 1, true), "cursor line missing")
+    t.eq(h.lines(a), { BODY[1], "  local sum = 0", BODY[2], BODY[3] })
+    hunks.decline_all()
+    t.eq(h.lines(a), BODY)
+  end)
+end
+
+for order, reply in pairs({
+  ["after"] = "@@ replace lines 2-2 # a\n  return a\n@@ cursor # b\n  local b = 2\n",
+  ["before"] = "@@ cursor # b\n  local b = 2\n@@ replace lines 2-2 # a\n  return a\n"
+}) do
+  t.test("code above the cursor's line stays above it when written " .. order .. " that line is replaced", function ()
+    local a = h.open("a.lua", BODY)
+    h.cursor(2, 2)
+    h.run("generate", "x", reply .. "@@ after line 2 # c\n  -- c\n")
+    t.eq(h.lines(a), { BODY[1], "  local b = 2", "  return a", "  -- c", BODY[3] })
+    hunks.decline_all()
+    t.eq(h.lines(a), BODY)
+  end)
+end
+
+t.test("code above the cursor's line goes below a block that replaces the lines around it", function ()
+  local a = h.open("a.lua", BODY)
+  h.cursor(2, 2)
+  h.run("generate", "x", "@@ replace lines 1-2 # a\nfunction t()\n  return a\n@@ cursor # b\n  -- b\n")
+  t.eq(h.lines(a), { "function t()", "  return a", "  -- b", BODY[3] })
+end)
+
+t.test("code asked for inside a line of code goes where the cursor is", function ()
+  local a = h.open("a.lua", BODY)
+  h.cursor(2, 9)
+  h.run("generate", "x", "@@ cursor # x\nitems.")
+  t.eq(h.lines(a), { BODY[1], "  return items.sum", BODY[3] })
+end)
+
+t.test("code above the cursor's line goes below what the reply puts after the line before", function ()
+  local a = h.open("a.lua", BODY)
+  h.cursor(2, 2)
+  h.run("generate", "x", "@@ after line 1 # a\n  local a = 1\n@@ cursor # b\n  local b = 2\n")
+  t.eq(h.lines(a), { BODY[1], "  local a = 1", "  local b = 2", BODY[2], BODY[3] })
+end)
+
+t.test("code above the cursor's line stays next to it when lines are added above meanwhile", function ()
+  local a = h.open("a.lua", BODY)
+  h.cursor(2, 2)
+  h.queue("@@ cursor # b\n  local b = 2\n")
+  h.start("generate")
+  h.answer("x")
+  vim.api.nvim_buf_set_lines(a, 1, 1, false, { "  mine()" })
+  h.await()
+  t.eq(h.lines(a), { BODY[1], "  mine()", "  local b = 2", BODY[2], BODY[3] })
+end)
+
 t.test("a file too long to send whole says which lines are shown", function ()
   local long = {}
   for i = 1, 4000 do long[i] = "line " .. i end
@@ -1620,9 +1681,9 @@ t.test("an undo tells whether the cursor's line is gone as it did then", functio
         vim.cmd("let &l:undolevels = &l:undolevels")
         h.flush()
       end
-    end, function () h.cursor(2, 0) end))
+    end, function () h.cursor(2, 6) end))
   end
-  t.eq(run("2delete|undo"), { "local a = 1", "newlocal x = 1", "local c = 3", "local d = 4", "return b" })
+  t.eq(run("2delete|undo"), { "local a = 1", "local newx = 1", "local c = 3", "local d = 4", "return b" })
   t.eq(run("2delete|1,2delete|undo"), { "local a = 1", "new", "local c = 3", "local d = 4", "return b" })
 end)
 

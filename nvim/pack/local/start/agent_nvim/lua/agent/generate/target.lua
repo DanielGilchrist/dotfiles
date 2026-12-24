@@ -9,6 +9,11 @@ local FIX_MAX_LINES = 20
 ---@field kind "insert"
 ---@field at   integer
 
+--- New lines above the line the mark is on, which the mark follows.
+---@class agent.gen.AboveTarget
+---@field kind "above"
+---@field at   integer
+
 --- Where a pending deletion took lines out, as a gap point's mark.
 ---@class agent.gen.GapTarget
 ---@field kind "gap"
@@ -24,7 +29,7 @@ local FIX_MAX_LINES = 20
 ---@field range integer
 
 --- Positions are extmark ids, so edits made while the prompt is open move them.
----@alias agent.gen.Target agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+---@alias agent.gen.Target agent.gen.InsertTarget | agent.gen.AboveTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
 
 ---@class agent.gen.InsertAnchor
 ---@field kind "insert"
@@ -51,7 +56,7 @@ function M.here_label(t)
   return t.kind == "replace" and "selection" or "cursor"
 end
 
----@param t agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+---@param t agent.gen.InsertTarget | agent.gen.AboveTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
 ---@return integer extmark id on the target's first row
 function M.first_id(t)
   if t.kind == "replace" then return t.range end
@@ -85,13 +90,14 @@ end
 
 ---@param buf integer
 ---@param ns  integer
----@param t   agent.gen.InsertTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
+---@param t   agent.gen.InsertTarget | agent.gen.AboveTarget | agent.gen.GapTarget | agent.gen.ReplaceTarget
 ---@return agent.gen.InsertAnchor | agent.gen.GapAnchor | agent.gen.ReplaceAnchor
 function M.anchor(buf, ns, t)
   if t.kind == "insert" then
     local row, col = util.text_pos(buf, ns, t.at)
     return { kind = "insert", row = row, col = col }
   end
+  if t.kind == "above" then return { kind = "gap", before = (util.text_pos(buf, ns, t.at)), edge = "above" } end
   if t.kind == "gap" then
     local pos = t.edge == "below" and util.text_pos or util.pos
     return { kind = "gap", before = util.gap_before(t.edge, (pos(buf, ns, t.at))), edge = t.edge }
@@ -166,12 +172,18 @@ local function selection(buf, ns)
   return replace_lines(buf, ns, s, e)
 end
 
+--- With nothing but indent before the cursor on a line of code, new code gets
+--- a line of its own above, as it would be joined onto that line otherwise.
 ---@param buf integer
 ---@param ns  integer
 ---@return agent.gen.Target
 local function cursor(buf, ns)
   local cur = vim.api.nvim_win_get_cursor(0)
-  return { kind = "insert", at = vim.api.nvim_buf_set_extmark(buf, ns, cur[1] - 1, cur[2], { right_gravity = cur[2] == 0 }) }
+  local row, col = cur[1] - 1, cur[2]
+  local first = util.line(buf, row):find("%S")
+  local above = first ~= nil and col < first
+  local at = vim.api.nvim_buf_set_extmark(buf, ns, row, col, { right_gravity = above or col == 0 })
+  return above and { kind = "above", at = at } or { kind = "insert", at = at }
 end
 
 --- The cursor row through the end of the diagnostics that start on it, so a
