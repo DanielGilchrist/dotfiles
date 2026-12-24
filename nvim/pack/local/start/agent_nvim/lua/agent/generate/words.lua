@@ -33,7 +33,7 @@ end
 --- Words, runs of blanks, and single other characters.
 ---@param line string
 ---@return agent.gen.Token[]
-local function tokens(line)
+function M.tokens(line)
   local out, i = {}, 1
   while i <= #line do
     local e = token_end(line, i)
@@ -64,7 +64,7 @@ end
 ---@param new string
 ---@return agent.gen.Ranges old_changed, agent.gen.Ranges new_changed
 local function line(old, new)
-  local ta, tb = tokens(old), tokens(new)
+  local ta, tb = M.tokens(old), M.tokens(new)
   local ra, rb = {}, {}
   for _, h in ipairs(util.diff(texts(old, ta), texts(new, tb))) do
     table.insert(ra, span(ta, h[1], h[2]))

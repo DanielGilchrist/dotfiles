@@ -25,7 +25,7 @@ local NOTHING_PENDING = "no pending changes"
 --- The undo state a block was opened at with nothing written yet, which
 --- keeps the hunks it had without it.
 ---@class agent.gen.Opened
----@field state agent.gen.State
+---@field state agent.gen.State<agent.gen.Held[]>
 ---@field spans agent.gen.HunkSpan[]
 
 --- What a buffer held when the run that first touched it began, which
@@ -45,7 +45,7 @@ local NOTHING_PENDING = "no pending changes"
 ---@alias agent.gen.Stamp string
 
 ---@class agent.gen.BufHunks
----@field timeline agent.gen.Timeline
+---@field timeline agent.gen.Timeline<agent.gen.Held[]>
 ---@field origin   agent.gen.Origin
 ---@field disk     agent.gen.Stamp when the first hunk came, or the user last wrote it
 ---@field saved?   table<string, table> the user's own maps on our keys, while ours are there
@@ -83,6 +83,12 @@ local function is_open(h, before, rows)
   return rows > 0 or #spans.original(before) > 0
 end
 
+---@param held agent.gen.Held[]
+---@return boolean
+local function has_open(held)
+  return vim.iter(held):any(function (k) return is_open(k.hunk, k.before, k.rows) end)
+end
+
 ---@param list agent.gen.HunkSpan[]
 ---@return agent.gen.HunkSpan[]
 local function only_open(list)
@@ -93,7 +99,13 @@ end
 ---@return agent.gen.HunkSpan[] of the open hunks, by position
 local function open_in(buf)
   local record = bufs[buf]
-  return record and only_open(record.timeline:spans()) or {}
+  return record and only_open(spans.absolute(record.timeline:state().held)) or {}
+end
+
+---@param list   agent.gen.HunkSpan[]
+---@param state  agent.gen.State<agent.gen.Held[]> the undo state they are at
+local function set_spans(list, state)
+  state.held = spans.relative(list, state.held)
 end
 
 ---@param t agent.gen.HunkSpan
@@ -306,7 +318,7 @@ local function refresh()
   for buf in pairs(touched) do
     redraw(buf)
     refresh_hint(buf)
-    if bufs[buf] and not bufs[buf].timeline:any(is_open) then release(buf) end
+    if bufs[buf] and not bufs[buf].timeline:any(has_open) then release(buf) end
   end
   redraw_count()
 end
@@ -447,7 +459,7 @@ local function decline(t)
   local buf = t.hunk.buf
   local was = open_in(buf)
   vim.api.nvim_buf_set_lines(buf, t.first, t.stop, false, t.original)
-  bufs[buf].timeline:set(spans.swap(was, { t.hunk }, nil, #t.original - (t.stop - t.first)))
+  set_spans(spans.swap(was, { t.hunk }, nil, #t.original - (t.stop - t.first)), bufs[buf].timeline:state())
 end
 
 --- Unloaded or reloaded: the text the hunks marked is gone, the buffer
@@ -496,19 +508,20 @@ local function hold(buf)
   on({ "BufLeave", "WinLeave" }, hide_hint)
   local record ---@type agent.gen.BufHunks
   record = {
-    timeline = timeline.start(buf, {
+    timeline = timeline.start(buf, {}, {
+      unseen = function (near) return near or {} end,
       jumped = function ()
         record.touched = "all"
         touch(buf)
       end,
-      carry = function (was, first, old, new, lined)
-        local touched = record.touched
+      carry = function (held, edit)
+        local touched, was = record.touched, spans.absolute(held)
         if touched ~= "all" then
           for _, t in ipairs(was) do
-            if t.first <= first + #old and first <= t.stop then touched[t.hunk] = true end
+            if t.first <= edit.first + #edit.old and edit.first <= t.stop then touched[t.hunk] = true end
           end
         end
-        return lined and was or spans.carry(buf, only_open(was), first, old, new)
+        return edit.lined and held or spans.relative(spans.carry(buf, only_open(was), edit), held)
       end
     }),
     origin = "scratch",
@@ -561,7 +574,7 @@ local function start_writing(buf, c, provenance, note, apply)
   ---@type agent.gen.Hunk
   local h = { state = "writing", buf = buf }
   if note then table.insert(c.notes, note) end
-  record.timeline:set(spans.put(was, c, h, added))
+  set_spans(spans.put(was, c, h, added), record.timeline:state())
   touch(buf)
   return h
 end
@@ -611,7 +624,7 @@ end
 function M.wrote(h)
   local opened, line = h.opened, bufs[h.buf].timeline
   h.opened = nil
-  if opened and opened.state ~= line:state() then line:set(opened.spans, opened.state) end
+  if opened and opened.state ~= line:state() then set_spans(opened.spans, opened.state) end
 end
 
 ---@param h agent.gen.Hunk
@@ -643,7 +656,7 @@ function M.settle_removed(h, remove)
   end, was)
   if #taken == 1 then return end
   local c = spans.merge(taken, gap.first, gap.first, function (a, b) return lines(buf, a, b) end)
-  bufs[buf].timeline:set(spans.put(was, c, { state = "pending", buf = buf }, 0))
+  set_spans(spans.put(was, c, { state = "pending", buf = buf }, 0), bufs[buf].timeline:state())
   redraw(buf)
 end
 

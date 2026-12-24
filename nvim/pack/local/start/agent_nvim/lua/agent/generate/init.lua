@@ -208,6 +208,7 @@ end
 
 ---@param job agent.gen.Job
 local function clear_marks(job)
+  place.release(job)
   for buf in pairs(vim.tbl_extend("force", { [job.buf] = true }, job.bufs)) do
     if vim.api.nvim_buf_is_loaded(buf) then vim.api.nvim_buf_clear_namespace(buf, job.ns, 0, -1) end
   end
@@ -273,6 +274,7 @@ end
 ---@param running agent.gen.Running
 ---@param result  agent.gen.Result
 local function wrap_up(job, running, result)
+  place.look(job)
   running.view:close(result)
   log.record(job.buf, { transcript = running.transcript, ask = running.ask, steps = running.view.steps, result = result })
   settle(job, running, pending_by_buf(job, result.kind == "cancelled" and job.buf or nil))
@@ -556,6 +558,7 @@ local function start_view(job)
     spot = function ()
       local running = job.phase
       if running.kind ~= "running" then return nil end
+      place.look(job)
       local now = running.now
       if now.kind == "writing" then
         local row = util.text_pos_opt(now.region.buf, job.ns, now.region.stop)

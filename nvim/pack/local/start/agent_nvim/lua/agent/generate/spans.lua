@@ -4,6 +4,24 @@ local util = require("agent.generate.util")
 ---@class AgentGenerateSpans
 local M = {}
 
+--- Rows `first` to `stop` (exclusive) that a hunk holds, 0-based. Equal when
+--- it only removed lines, from between rows `first - 1` and `first`.
+---@class agent.gen.HunkSpan
+---@field hunk   agent.gen.Hunk
+---@field first  integer
+---@field stop   integer
+---@field before agent.gen.Part[] what the rows held before it
+---@field notes  string[] why, from the headers of its block and the hunks it took in
+
+--- A hunk by how far it is below the one before it, so that undo states share
+--- those an edit only moved. Never changed in place.
+---@class agent.gen.Held
+---@field hunk   agent.gen.Hunk
+---@field before agent.gen.Part[]
+---@field notes  string[]
+---@field above  integer rows between the two
+---@field rows   integer
+
 --- Longest run of changed lines worth pairing up, as that costs its square.
 local PAIRED = 100
 
@@ -20,6 +38,32 @@ local PAIRED = 100
 ---@field hunk   agent.gen.Hunk
 ---@field before agent.gen.Part[]
 ---@field lines  string[] its own
+
+---@param spans agent.gen.HunkSpan[]
+---@param like  agent.gen.Held[] of another state, to share those that are the same
+---@return agent.gen.Held[]
+function M.relative(spans, like)
+  local out, row = {}, 0
+  for i, t in ipairs(spans) do
+    local above, rows, k = t.first - row, t.stop - t.first, like[i]
+    local same = k and k.hunk == t.hunk and k.before == t.before and k.notes == t.notes and k.above == above and k.rows == rows
+    out[i] = same and k or { hunk = t.hunk, before = t.before, notes = t.notes, above = above, rows = rows }
+    row = t.stop
+  end
+  return out
+end
+
+---@param held agent.gen.Held[]
+---@return agent.gen.HunkSpan[]
+function M.absolute(held)
+  local out, row = {}, 0
+  for i, k in ipairs(held) do
+    local first = row + k.above
+    row = first + k.rows
+    out[i] = { hunk = k.hunk, before = k.before, notes = k.notes, first = first, stop = row }
+  end
+  return out
+end
 
 ---@param parts agent.gen.Part[]
 ---@return string[] what declining the hunk they are of puts back
@@ -281,14 +325,25 @@ local function as_one(whole, changes)
   }
 end
 
---- Where hunks are once `new` replaced the lines `old` from row `first`.
+--- A buffer that lost all its lines still shows an empty row. To a hunk that
+--- held some of them, that is no line put in their place.
+---@param spans agent.gen.HunkSpan[]
+---@param edit  agent.gen.Edit
+---@return string[]
+local function put_in(spans, edit)
+  local count = #edit.old
+  if not (edit.whole and #edit.new == 1 and edit.new[1] == "" and count > 1) then return edit.new end
+  local partly = vim.iter(spans):any(function (t) return t.stop > 0 and t.stop - t.first < count end)
+  return partly and {} or edit.new
+end
+
+--- Where hunks are once a buffer had an edit.
 ---@param buf   integer
 ---@param spans agent.gen.HunkSpan[]
----@param first integer
----@param old   string[]
----@param new   string[]
+---@param edit  agent.gen.Edit
 ---@return agent.gen.HunkSpan[]
-function M.carry(buf, spans, first, old, new)
+function M.carry(buf, spans, edit)
+  local first, old, new = edit.first, edit.old, put_in(spans, edit)
   local whole = { buf = buf, first = first, old = old, new = new } ---@type agent.gen.Change
   local torn = false
   for _, t in ipairs(spans) do torn = torn or side(t, first, first + #old) == "torn" end

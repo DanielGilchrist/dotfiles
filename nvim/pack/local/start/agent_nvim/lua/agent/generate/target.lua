@@ -114,7 +114,7 @@ end
 ---@param ns     integer
 ---@param before integer 0-based, up to the line count
 ---@return agent.gen.Target
-local function gap(buf, ns, before)
+function M.gap(buf, ns, before)
   local p = util.gap_point(buf, before)
   local id = vim.api.nvim_buf_set_extmark(buf, ns, p.row, p.col, { right_gravity = util.gap_gravity(p.edge) })
   return { kind = "gap", at = id, edge = p.edge }
@@ -194,7 +194,7 @@ end
 local function follow(buf, ns, at)
   if at.kind == "here" then return cursor(buf, ns) end
   if at.kind == "lines" then return replace_lines(buf, ns, at.first, at.last) end
-  return gap(buf, ns, at.before)
+  return M.gap(buf, ns, at.before)
 end
 
 ---@param buf     integer

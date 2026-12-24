@@ -115,6 +115,22 @@ function M.diff(a, b, opt)
   return vim.text.diff(M.as_text(a), M.as_text(b), vim.tbl_extend("force", { result_type = "indices" }, opt or {})) --[[@as agent.gen.DiffHunk[] ]]
 end
 
+---@param hunks agent.gen.DiffHunk[]
+---@param count integer how many lines the old side has
+---@return fun(): integer?, integer? each line in no hunk, by its number on both sides
+function M.same(hunks, count)
+  local line, by, i = 0, 0, 1
+  return function ()
+    line = line + 1
+    local h = hunks[i]
+    while h and line > (h[2] == 0 and h[1] or h[1] - 1) do
+      line, by, i = line + h[2], by + h[4] - h[2], i + 1
+      h = hunks[i]
+    end
+    if line <= count then return line, line + by end
+  end
+end
+
 ---@param buf integer
 ---@return boolean
 function M.is_empty(buf)

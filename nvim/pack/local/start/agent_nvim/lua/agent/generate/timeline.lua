@@ -1,14 +1,15 @@
---- Where hunks are at each undo state of a buffer. Extmarks can't tell: undo
---- puts them back, a redo doesn't, and replaced text collapses them.
----@class agent.gen.Timeline
+--- Where things are at each undo state of a buffer, by row: hunks, or the
+--- lines a reply names. Extmarks can't tell: undo puts them back, a redo
+--- doesn't, and replaced text collapses them. `T` holds where they are.
+---@class agent.gen.Timeline<T>
 ---@field buf      integer
 ---@field text     string[] the buffer's lines
----@field states   table<integer, agent.gen.State> by undo state, as they were when it was left
+---@field states   table<integer, agent.gen.State<T>> by undo state, as they were when it was left
 ---@field seq?     integer the undo state `text` is at, nil after an undo or redo until the next look
 ---@field edit     agent.gen.Still | agent.gen.Editing | agent.gen.Undoing
 ---@field prune_at integer the undo state to drop unreachable ones at
----@field stopped  boolean
----@field on       agent.gen.TimelineEvents
+---@field stopped  boolean by `stop`, or as the buffer was unloaded or its file read again
+---@field on       agent.gen.TimelineEvents<T>
 local M = {}
 M.__index = M
 
@@ -16,31 +17,25 @@ M.__index = M
 --- whole undo tree.
 local PRUNE_EVERY = 100
 
----@class agent.gen.State
----@field held   agent.gen.Held[]
+---@class agent.gen.State<T>
+---@field held   T
 ---@field after? integer the state it was made from, nil when that wasn't seen
 
---- A hunk by how far it is below the one before it, so that undo states share
---- those an edit only moved. Never changed in place.
----@class agent.gen.Held
----@field hunk   agent.gen.Hunk
----@field before agent.gen.Part[]
----@field notes  string[]
----@field above  integer rows between the two
----@field rows   integer
+--- Lines `new` replaced the lines `old` from row `first`.
+---@class agent.gen.Edit
+---@field first integer
+---@field old   string[]
+---@field new   string[]
+---@field lined boolean whether each is at its row, as the bytes only changed inside lines
+---@field whole boolean whether `new` is all the buffer has
+---@field swapped? integer how many of the first lines went below the rest, as `:move` does to either
 
---- Rows `first` to `stop` (exclusive) that a hunk holds, 0-based. Equal when
---- it only removed lines, from between rows `first - 1` and `first`.
----@class agent.gen.HunkSpan
----@field hunk   agent.gen.Hunk
----@field first  integer
----@field stop   integer
----@field before agent.gen.Part[] what the rows held before it
----@field notes  string[] why, from the headers of its block and the hunks it took in
-
----@class agent.gen.TimelineEvents
----@field carry  fun(spans: agent.gen.HunkSpan[], first: integer, old: string[], new: string[], lined: boolean): agent.gen.HunkSpan[] where they are once `new` replaced the lines `old` from row `first`, each at its row when `lined`
----@field jumped fun() an undo or redo moved to another state, or states went out of the undo tree
+---@class agent.gen.TimelineEvents<T>
+---@field starts? fun(text: string[], undoing: boolean) an edit, or an undo or redo, is about to move extmarks and `text`
+---@field bytes?  fun(row: integer, col: integer, end_row: integer, end_col: integer) a step of it is about to move them, replacing the text between the two
+---@field carry   fun(was: T, edit: agent.gen.Edit): T where they are after the edit
+---@field unseen  fun(near: T?, text: string[]): T where they are at a state undo reached that wasn't seen before, `near` at the closest one it follows
+---@field jumped  fun(held: T, text: string[]) they may be anywhere now: undo or redo reached a state
 
 ---@class agent.gen.Still
 ---@field kind "still"
@@ -59,6 +54,21 @@ local PRUNE_EVERY = 100
 ---@field seq   integer the undo state it makes
 ---@field lined boolean whether every line is still at its row, as the bytes only changed inside lines
 ---@field rows? agent.gen.EditedRows nil until the first of them
+---@field move  agent.gen.Unmoved | agent.gen.Copied | agent.gen.Swapped how far it is a `:move`
+
+---@class agent.gen.Unmoved
+---@field kind "none"
+
+--- Its first step, which puts the lines in where they go.
+---@class agent.gen.Copied
+---@field kind  "copied"
+---@field first integer
+---@field lines string[]
+
+--- Its last, which takes them out where they were.
+---@class agent.gen.Swapped
+---@field kind  "swapped"
+---@field count integer as in `agent.gen.Edit`
 
 --- Rows `first` to `stop` (exclusive) held the lines `old` before the edit.
 --- Changed in place.
@@ -71,32 +81,8 @@ local PRUNE_EVERY = 100
 local STILL = { kind = "still" }
 ---@type agent.gen.Undoing
 local UNDOING = { kind = "undoing" }
-
----@param spans agent.gen.HunkSpan[]
----@param like  agent.gen.Held[] of another state, to share those that are the same
----@return agent.gen.Held[]
-local function relative(spans, like)
-  local out, row = {}, 0
-  for i, t in ipairs(spans) do
-    local above, rows, k = t.first - row, t.stop - t.first, like[i]
-    local same = k and k.hunk == t.hunk and k.before == t.before and k.notes == t.notes and k.above == above and k.rows == rows
-    out[i] = same and k or { hunk = t.hunk, before = t.before, notes = t.notes, above = above, rows = rows }
-    row = t.stop
-  end
-  return out
-end
-
----@param held agent.gen.Held[]
----@return agent.gen.HunkSpan[]
-local function absolute(held)
-  local out, row = {}, 0
-  for i, k in ipairs(held) do
-    local first = row + k.above
-    row = first + k.rows
-    out[i] = { hunk = k.hunk, before = k.before, notes = k.notes, first = first, stop = row }
-  end
-  return out
-end
+---@type agent.gen.Unmoved
+local UNMOVED = { kind = "none" }
 
 ---@param list  string[] changed in place
 ---@param first integer 0-based
@@ -119,6 +105,22 @@ end
 local function within(buf, fn)
   if vim.api.nvim_get_current_buf() == buf then return fn() end
   return vim.api.nvim_buf_call(buf, fn)
+end
+
+---@param e     agent.gen.Editing before the step
+---@param text  string[] before it
+---@param first integer
+---@param stop  integer
+---@param new   string[]
+---@return agent.gen.Unmoved | agent.gen.Copied | agent.gen.Swapped
+local function move_after(e, text, first, stop, new)
+  local move = e.move
+  if not e.rows and first == stop then return { kind = "copied", first = first, lines = new } end
+  if move.kind ~= "copied" or #new > 0 then return UNMOVED end
+  local to, count = move.first, #move.lines
+  if not vim.deep_equal(vim.list_slice(text, first + 1, stop), move.lines) then return UNMOVED end
+  if stop <= to then return { kind = "swapped", count = count } end
+  return first >= to + count and { kind = "swapped", count = first - count - to } or UNMOVED
 end
 
 ---@param buf integer
@@ -161,7 +163,7 @@ end
 
 --- Past `undolevels` the oldest states go, and what was the state before
 --- those left is now state 0.
----@param self   agent.gen.Timeline
+---@param self   agent.gen.Timeline<any>
 ---@param parent table<integer, integer>
 ---@return integer count of states in the undo tree
 local function prune(self, parent)
@@ -176,9 +178,10 @@ local function prune(self, parent)
 end
 
 --- A state not seen yet starts with what the nearest one before it had.
----@param self agent.gen.Timeline
+---@generic T
+---@param self agent.gen.Timeline<T>
 ---@param now  integer the undo state the buffer is at
----@return agent.gen.State
+---@return agent.gen.State<T>
 local function arrive(self, now)
   if self.seq then return self.states[self.seq] end
   if now == 0 or not self.states[now] then
@@ -186,38 +189,30 @@ local function arrive(self, now)
     prune(self, parent)
     local seq = now ---@type integer?
     while seq and not self.states[seq] do seq = parent[seq] end
-    self.states[now] = self.states[now] or { held = seq and self.states[seq].held or {}, after = parent[now] }
+    self.states[now] = self.states[now] or { held = self.on.unseen(seq and self.states[seq].held, self.text), after = parent[now] }
   end
   self.seq = now
-  self.on.jumped()
+  self.on.jumped(self.states[now].held, self.text)
   return self.states[now]
 end
 
---- A buffer that lost all its lines still shows an empty row. To a hunk that
---- held some of them, that is no line put in their place.
----@param self  agent.gen.Timeline
----@param rows  agent.gen.EditedRows
----@param spans agent.gen.HunkSpan[] before the edit
----@return string[]
-local function lines_now(self, rows, spans)
-  local count = #rows.old
-  local emptied = #self.text == 1 and self.text[1] == "" and count > 1
-  local partly = emptied and vim.iter(spans):any(function (t)
-    return t.first < count and t.stop > 0 and t.stop - t.first < count
-  end)
-  return partly and {} or vim.list_slice(self.text, rows.first + 1, rows.stop)
-end
-
----@param self agent.gen.Timeline
+---@generic T
+---@param self agent.gen.Timeline<T>
 local function settle(self)
   local e = self.edit
   if e.kind ~= "editing" or not e.rows then return end
   local rows = e.rows
   self.edit = STILL
   local state = arrive(self, self.seq or e.seq)
-  local was = absolute(state.held)
-  local new = lines_now(self, rows, was)
-  local held = relative(self.on.carry(was, rows.first, rows.old, new, e.lined and #rows.old == #new), state.held)
+  local new = vim.list_slice(self.text, rows.first + 1, rows.stop)
+  local held = self.on.carry(state.held, {
+    first = rows.first,
+    old = rows.old,
+    new = new,
+    lined = e.lined and #rows.old == #new,
+    whole = #new == #self.text,
+    swapped = e.move.kind == "swapped" and e.move.count or nil
+  })
   if self.seq == e.seq then
     state.held = held
   else
@@ -226,17 +221,19 @@ local function settle(self)
   end
   if e.seq < self.prune_at then return end
   self.prune_at = e.seq + math.max(PRUNE_EVERY, prune(self, undo_parents(self.buf)))
-  self.on.jumped()
+  self.on.jumped(held, self.text)
 end
 
----@param self agent.gen.Timeline
+---@param self agent.gen.Timeline<any>
 ---@return agent.gen.Editing the edit under way, or a new one in a new undo state
 local function editing(self)
   local seq = change_number(self.buf)
   local e = self.edit
   if e.kind == "editing" and e.seq == seq then return e end
   settle(self)
-  local new = { kind = "editing", seq = seq, lined = true } ---@type agent.gen.Editing
+  if not self.seq then arrive(self, self.states[seq] and seq or undo_parents(self.buf)[seq] or seq) end
+  if self.on.starts then self.on.starts(self.text, false) end
+  local new = { kind = "editing", seq = seq, lined = true, move = UNMOVED } ---@type agent.gen.Editing
   self.edit = new
   return new
 end
@@ -259,7 +256,7 @@ end
 
 --- Emptying a buffer is reported as no lines left when it has one, so a count
 --- that doesn't add up compares all of them.
----@param self  agent.gen.Timeline
+---@param self  agent.gen.Timeline<any>
 ---@param first integer
 ---@param stop  integer
 ---@param new_stop integer
@@ -269,6 +266,7 @@ local function changed(self, first, stop, new_stop)
   local new = vim.api.nvim_buf_get_lines(self.buf, first, new_stop, false)
   if self.edit.kind ~= "undoing" and is_undoing(self.buf) then
     settle(self)
+    if self.on.starts then self.on.starts(self.text, true) end
     self.edit = UNDOING
   end
   if self.edit.kind == "undoing" then
@@ -276,6 +274,7 @@ local function changed(self, first, stop, new_stop)
     return
   end
   local e = editing(self)
+  e.move = move_after(e, self.text, first, stop, new)
   local rows = e.rows or { first = first, stop = first, old = {} } ---@type agent.gen.EditedRows
   widen(rows, self.text, first, stop)
   rows.stop = rows.stop + #new - (stop - first)
@@ -283,16 +282,18 @@ local function changed(self, first, stop, new_stop)
   splice(self.text, first, stop, new)
 end
 
----@param buf integer
----@param on  agent.gen.TimelineEvents
----@return agent.gen.Timeline
-function M.start(buf, on)
+---@generic T
+---@param buf  integer
+---@param held T where they are now
+---@param on   agent.gen.TimelineEvents<T>
+---@return agent.gen.Timeline<T>
+function M.start(buf, held, on)
   local seq = change_number(buf)
-  ---@type agent.gen.Timeline
+  ---@type agent.gen.Timeline<T>
   local self = setmetatable({
     buf = buf,
     text = vim.api.nvim_buf_get_lines(buf, 0, -1, false),
-    states = { [seq] = { held = {} } },
+    states = { [seq] = { held = held } },
     seq = seq,
     edit = STILL,
     prune_at = seq + PRUNE_EVERY,
@@ -300,9 +301,13 @@ function M.start(buf, on)
     on = on
   }, M)
   vim.api.nvim_buf_attach(buf, false, {
-    on_bytes = function (_, _, _, _, _, _, old_rows, _, _, new_rows)
-      local e = editing(self)
-      e.lined = e.lined and old_rows == 0 and new_rows == 0
+    on_bytes = function (_, _, _, row, col, _, old_rows, old_col, _, new_rows)
+      if self.stopped then return true end
+      if self.edit.kind ~= "undoing" then
+        local e = editing(self)
+        e.lined = e.lined and old_rows == 0 and new_rows == 0
+      end
+      if on.bytes then on.bytes(row, col, row + old_rows, old_rows == 0 and col + old_col or old_col) end
     end,
     on_lines = function (_, _, _, first, stop, new_stop)
       if self.stopped then return true end
@@ -312,8 +317,9 @@ function M.start(buf, on)
       settle(self)
       self.edit, self.seq = STILL, nil
     end,
+    on_detach = function () self.stopped = true end,
     -- Without one, undoing past a reload of the file detaches.
-    on_reload = function () end
+    on_reload = function () self.stopped = self.stopped or self.edit.kind ~= "undoing" end
   })
   return self
 end
@@ -322,33 +328,18 @@ function M:stop()
   self.stopped = true
 end
 
----@return agent.gen.State the one the buffer is at, the same table each time it is there
-function M:state()
+---@generic T
+---@param self agent.gen.Timeline<T>
+---@return agent.gen.State<T> the one the buffer is at, the same table each time it is there
+function M.state(self)
   settle(self)
   return arrive(self, self.seq or change_number(self.buf))
 end
 
----@return agent.gen.HunkSpan[] by position
-function M:spans()
-  return absolute(self:state().held)
-end
-
----@param fits fun(hunk: agent.gen.Hunk, before: agent.gen.Part[], rows: integer): boolean
----@return boolean whether any undo state has a hunk that fits
+---@param fits fun(held: T): boolean
+---@return boolean whether any undo state fits
 function M:any(fits)
-  for _, state in pairs(self.states) do
-    for _, k in ipairs(state.held) do
-      if fits(k.hunk, k.before, k.rows) then return true end
-    end
-  end
-  return false
-end
-
----@param spans  agent.gen.HunkSpan[]
----@param state? agent.gen.State another one than the current one
-function M:set(spans, state)
-  state = state or self:state()
-  state.held = relative(spans, state.held)
+  return vim.iter(pairs(self.states)):any(function (_, state) return fits(state.held) end)
 end
 
 return M

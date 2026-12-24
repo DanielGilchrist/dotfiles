@@ -1,6 +1,7 @@
 local t = require("t")
 local h = require("helpers")
 local hunks = require("agent.generate.hunks")
+local moved = require("agent.generate.moved")
 local prompt = require("agent.generate.prompt")
 local generate = require("agent.generate")
 
@@ -1115,4 +1116,459 @@ t.test("a block whose window can't be shown is still closed", function ()
   t.eq(h.notified, { { level = "error", msg = "✗ no window" } })
   hunks.decline_all()
   t.eq(h.lines(a), A)
+end)
+
+local UGLY = {
+  "local M = {}", "", "", "function M.a(x)", "    return   x+1", "end", "", "call(one, two)", "local t = {", "1,", "2 }", "", "return M"
+}
+local PRETTY = {
+  "local M = {}", "", "function M.a(x)", "  return x + 1", "end", "", "call(", "  one,", "  two", ")", "local t = { 1, 2 }", "", "return M"
+}
+
+--- As emmylua_ls does on save: one edit over the whole document.
+---@param buf   integer
+---@param lines string[]
+local function format(buf, lines)
+  local range = { start = { line = 0, character = 0 }, ["end"] = { line = vim.api.nvim_buf_line_count(buf), character = 0 } }
+  vim.lsp.util.apply_text_edits({ { range = range, newText = table.concat(lines, "\n") .. "\n" } }, buf, "utf-8")
+end
+
+--- Runs `reply` in a.lua, calling `meanwhile` once `first` of it is in.
+---@param lines     string[]
+---@param first     string a block with a note
+---@param rest      string
+---@param meanwhile fun(buf: integer)
+---@param setup?    fun(buf: integer) before the run
+---@return integer buf
+local function interrupted(lines, first, rest, meanwhile, setup)
+  vim.cmd("silent! %bwipeout!")
+  local a = h.open("a.lua", lines)
+  if setup then setup(a) end
+  local cut = first:gsub("# n", "# n" .. ("n"):rep(-#first % 5), 1)
+  h.run("generate", "x", { text = cut .. "\n" .. rest, pause = math.floor(#cut / 5) })
+  vim.cmd("let &l:undolevels = &l:undolevels")
+  meanwhile(a)
+  h.resume()
+  return a
+end
+
+local FIRST = "@@ after line 12 # n\nlast()"
+
+---@param block string
+---@return string[] lines without the first block's
+---@return string? said
+local function after_format(block)
+  local a = interrupted(UGLY, FIRST, block, function (buf)
+    local now = vim.list_extend(vim.list_slice(PRETTY, 1, 12), { "last()", "return M" })
+    format(buf, now)
+  end)
+  local said = h.notified[1] and h.message(1)
+  local out = vim.tbl_filter(function (l) return l ~= "last()" end, h.lines(a))
+  hunks.decline_all()
+  t.eq(h.lines(a), PRETTY, "declined after " .. block)
+  h.notified = {}
+  return out, said
+end
+
+---@param first integer
+---@param last  integer inclusive
+---@return string[] PRETTY with a line `new` instead of those
+local function pretty_with(first, last)
+  local out = vim.list_slice(PRETTY, 1, first - 1)
+  table.insert(out, "new")
+  return vim.list_extend(out, PRETTY, last + 1)
+end
+
+t.test("blocks land by the lines claude read after a formatter replaced the whole buffer", function ()
+  t.eq({ after_format("@@ replace lines 5-5 # n\nnew\n") }, { pretty_with(4, 4) }, "reindented")
+  t.eq({ after_format("@@ after line 6 # n\nnew\n") }, { pretty_with(6, 5) }, "same")
+  t.eq({ after_format("@@ replace lines 13-13 # n\nnew\n") }, { pretty_with(13, 13) }, "last")
+  t.eq({ after_format("@@ replace lines 4-6 # n\nnew\n") }, { pretty_with(3, 5) }, "range")
+end)
+
+t.test("a line a formatter split is all of its new lines", function ()
+  t.eq({ after_format("@@ after line 8 # n\nnew\n") }, { pretty_with(11, 10) })
+  t.eq({ after_format("@@ replace lines 8-8 # n\nnew\n") }, { pretty_with(7, 10) })
+end)
+
+t.test("lines a formatter joined are replaced together or not at all", function ()
+  t.eq({ after_format("@@ after line 10 # n\nnew\n") }, { pretty_with(12, 11) })
+  t.eq({ after_format("@@ replace lines 9-11 # n\nnew\n") }, { pretty_with(11, 11) })
+  t.eq({ after_format("@@ replace lines 10-10 # n\nnew\n") }, { PRETTY, "✗ lines 10-10: lines 10-10 are mixed with others in a.lua now" })
+end)
+
+t.test("a blank line a formatter took out still says where it was", function ()
+  t.eq({ after_format("@@ after line 3 # n\nnew\n") }, { pretty_with(3, 2) })
+  t.eq({ after_format("@@ replace lines 3-3 # n\nnew\n") }, { pretty_with(3, 2) })
+  t.eq({ after_format("@@ replace lines 3-4 # n\nnew\n") }, { pretty_with(3, 3) })
+  local both = pretty_with(2, 2)
+  table.insert(both, 3, "more")
+  t.eq({ after_format("@@ after line 3 # n\nmore\n@@ replace lines 2-3 # n\nnew\n") }, { both })
+end)
+
+t.test("a filter over the whole buffer that changes nothing keeps every line", function ()
+  local a = interrupted(A, "@@ replace lines 1-1 # n\nlocal z = 1", "@@ after line 2 # n\nnew\n@@ replace lines 4-5 # n\nend\n", function ()
+    vim.cmd("silent %!cat")
+  end)
+  t.eq(h.lines(a), { "local z = 1", "local x = 1", "new", "local c = 3", "end" })
+  t.eq(h.notified, {})
+end)
+
+t.test("undoing or redoing a format while claude writes keeps the lines", function ()
+  local rest = "@@ replace lines 5-5 # n\nnew\n@@ after line 8 # n\nmore\n"
+  ---@param steps string
+  ---@return string[]
+  local function run(steps)
+    local a = interrupted(UGLY, FIRST, rest, function (buf)
+      format(buf, vim.list_extend(vim.list_slice(PRETTY, 1, 12), { "last()", "return M" }))
+      for _, step in ipairs(vim.split(steps, " ")) do vim.cmd("silent " .. step) end
+    end)
+    t.eq(h.notified, {}, steps)
+    return h.lines(a)
+  end
+  local ugly = vim.deepcopy(UGLY)
+  ugly[5], ugly[8], ugly[12] = "new", "call(one, two)\nmore", "\nlast()"
+  local pretty = pretty_with(4, 4)
+  pretty[10], pretty[12] = ")\nmore", "\nlast()"
+  t.eq(table.concat(run("undo"), "\n"), table.concat(ugly, "\n"))
+  t.eq(table.concat(run("undo redo"), "\n"), table.concat(pretty, "\n"))
+end)
+
+t.test("a line really deleted is refused, through a format and a deletion after it", function ()
+  local a = interrupted(A, "@@ replace lines 1-1 # n\nlocal z = 1", "@@ after line 2 # n\nno\n@@ replace lines 3-3 # n\nno\n@@ after line 4 # n\nnew\n", function (buf)
+    format(buf, { "local z = 1", "local c = 3", "  local d = 4", "return a" })
+    vim.cmd("silent 2delete")
+  end)
+  t.eq(h.lines(a), { "local z = 1", "  local d = 4", "new", "return a" })
+  t.eq(h.notified, { { level = "warn", msg = "✗ after line 2: line 2 isn't in a.lua\n✗ lines 3-3: lines 3-3 aren't all in a.lua" } })
+end)
+
+t.test("undoing a deletion brings the line back, from before the run too", function ()
+  local a = interrupted(A, "@@ replace lines 1-1 # n\nlocal z = 1", "@@ after line 2 # n\nnew\n@@ after line 4 # n\nmore\n", function ()
+    vim.cmd("silent 2delete | silent undo")
+  end)
+  t.eq(h.lines(a), { "local z = 1", "local x = 1", "new", "local c = 3", "local d = 4", "more", "return a" })
+  local b = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ after line 4 # n\nnew\n@@ after line 2 # n\nno\n", function () vim.cmd("silent undo | silent undo") end, function (buf)
+    vim.api.nvim_buf_set_lines(buf, 1, 1, false, { "typed" })
+    vim.cmd("let &l:undolevels = &l:undolevels")
+  end)
+  t.eq(h.lines(b), { "local a = 1", "local x = 1", "local c = 3", "new", "local d = 4", "return a" })
+  t.eq(h.notified, { { level = "warn", msg = "✗ after line 2: line 2 isn't in a.lua" } })
+end)
+
+t.test("lines the user adds above, moves or sorts keep their numbers", function ()
+  local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ after line 2 # n\nnew\n@@ replace lines 4-4 # n\nd()\n", function (buf)
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "-- mine", "-- mine too" })
+    vim.cmd("silent 4move 2")
+    format(buf, { "-- mine", "-- mine too", "local x = 1", "local c = 3", "local a = 1", "local d = 4", "return b" })
+  end)
+  t.eq(h.lines(a), { "-- mine", "-- mine too", "local x = 1", "new", "local c = 3", "local a = 1", "d()", "return b" })
+end)
+
+t.test("lines the user pasted over are refused, whatever is there now", function ()
+  ---@param pasted string[]
+  local function case(pasted)
+    h.notified = {}
+    local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ after line 3 # n\nno\n@@ replace lines 2-2 # n\nno\n", function (buf)
+      vim.api.nvim_buf_set_lines(buf, 1, 4, false, pasted)
+    end)
+    t.eq(h.lines(a), vim.iter({ "local a = 1", pasted, "return b" }):flatten():totable())
+    t.eq(h.notified, { { level = "warn", msg = "✗ after line 3: line 3 isn't in a.lua\n✗ lines 2-2: lines 2-2 aren't all in a.lua" } })
+  end
+  case({ "for i = 1, 10 do", "  print(i)", "end", "print('done')" })
+  case({ "print(1)", "print(2)", "print(3)" })
+  case({ "typed" })
+  case({ "local eps = require('eps')", "local zeta = require('zeta')", "local eta = require('eta')" })
+end)
+
+t.test("undoing or redoing puts the selection, the cursor and the block being written back", function ()
+  local first, rest = "@@ replace lines 5-5 # n\nreturn b", " + 1\n@@ selection # n\nnew\n"
+  local spaced = { "local a = 1", "", "local x = 1", "", "local c = 3", "", "local d = 4", "return b" }
+  ---@param steps string
+  ---@return string[]
+  local function run(steps)
+    return h.lines(interrupted(A, first, "x" .. rest, function (buf)
+      format(buf, spaced)
+      vim.cmd(steps)
+    end, function () h.select(2, 3) end))
+  end
+  t.eq(run("silent undo"), { "local a = 1", "new", "local d = 4", "return b", "x + 1" })
+  t.eq(run("silent undo | silent redo"), { "local a = 1", "", "new", "", "local d = 4", "return b", "x + 1" })
+  local a = interrupted(A, first, "@@ cursor # n\nd = \n", function () vim.cmd("silent 1,2delete | silent undo") end, function () h.cursor(2, 10) end)
+  t.eq(h.lines(a)[2], "local x = d = 1")
+end)
+
+t.test("two formats in a row, or an undo past the start and an edit, lose nothing", function ()
+  local a = interrupted(A, "@@ replace lines 2-2 # n\nlocal x = f(1, 2", ", 3)\n@@ after line 3 # n\nnew\n", function (buf)
+    format(buf, { "", "", "local a = 1", "local x = f(1, 2", "local c = 3", "local d = 4", "return a" })
+    vim.cmd("let &l:undolevels = &l:undolevels")
+    format(buf, { "local a = 1", "local x = f(1, 2", "local c = 3", "local d = 4", "return a" })
+  end)
+  t.eq(vim.list_slice(h.lines(a), 1, 5), { "local a = 1", "local x = f(1, 2", ", 3)", "local c = 3", "new" })
+  a = interrupted(A, "@@ replace lines 7-7 # n\nreturn b", "@@ selection # n\nnew\n@@ after line 5 # n\nlast\n", function (buf)
+    vim.cmd("silent undo | silent undo")
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "-- mine" })
+  end, function (buf)
+    format(buf, { "", "", "local a = 1", "local x = 1", "local c = 3", "local d = 4", "return a" })
+    vim.cmd("let &l:undolevels = &l:undolevels")
+    h.select(4, 5)
+  end)
+  t.eq(h.lines(a), { "-- mine", "local a = 1", "new", "last", "local d = 4", "return a" })
+end)
+
+t.test("the quickfix list has where code is after a format that came last", function ()
+  local a = h.open("a.lua", A)
+  h.run("generate", "x", { text = "@@ after line 4 # nnn\nlocal y = 2\n", after = { { name = "Grep", input = { pattern = "y" } } }, pause = 11 })
+  format(a, { "local a = 1", "", "local x = 1", "local c = 3", "local d = 4", "local y = 2", "return a" })
+  h.resume()
+  t.eq(vim.tbl_map(function (i) return i.lnum end, vim.fn.getqflist()), { 6 })
+end)
+
+t.test("sorted lines keep their numbers, and a joined one isn't replaced on its own", function ()
+  local requires = { "local c = require 'c'", "local b = require 'b'", "local a = require 'a'", "f()", "return a" }
+  local rest = "@@ after line 1 # n\nnew\n@@ replace lines 3-3 # n\nA\n@@ replace lines 4-4 # n\ng()\n@@ after line 4 # n\nh()\n"
+  local a = interrupted(requires, "@@ after line 5 # n\nlast()", rest, function () vim.cmd("1,3sort | 4join") end)
+  t.eq(h.lines(a), { "A", "local b = require 'b'", "local c = require 'c'", "new", "f() return a", "h()", "last()" })
+  t.eq(h.message(1), "✗ lines 4-4: lines 4-4 are mixed with others in a.lua now")
+end)
+
+---@param lines string[]
+---@param first integer
+---@param last  integer
+---@param text  string
+---@return string[]
+local function with(lines, first, last, text)
+  local out = vim.list_slice(lines, 1, first - 1)
+  table.insert(out, text)
+  return vim.list_extend(out, lines, last + 1)
+end
+
+t.test("each line sorted, shuffled or moved is replaced where it went or refused", function ()
+  math.randomseed(1)
+  local names = { "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota", "kappa" }
+  local kinds = { "local NAME = require('NAME')", "import { NAME } from './NAME'", "use crate::NAME::NAME;" }
+  ---@param list string[]
+  ---@param first integer
+  ---@param last  integer
+  local function shuffle(list, first, last)
+    for i = last, first + 1, -1 do
+      local j = math.random(first, i)
+      list[i], list[j] = list[j], list[i]
+    end
+  end
+  for case = 1, 90 do
+    shuffle(names, 1, #names)
+    local count, kind = math.random(3, 8), h.must(kinds[case % 3 + 1], "no kind")
+    local lines = { "-- head" }
+    for i = 1, count do table.insert(lines, (kind:gsub("NAME", h.must(names[i], "no name")))) end
+    vim.list_extend(lines, { "", "return 1" })
+    local at, how = math.random(2, count + 1), ({ "sort", "move", "shuffle", "delete" })[case % 4 + 1]
+    local before ---@type string[]
+    local a = interrupted(lines, ("@@ after line %d # n\nlast()"):format(#lines), ("@@ replace lines %d-%d # n\nnew\n"):format(at, at), function (buf)
+      if how == "sort" then
+        vim.cmd(("silent 2,%dsort"):format(count + 1))
+      elseif how == "move" then
+        vim.cmd(("silent %dmove %d"):format(math.random(2, count + 1), math.random(1, count + 1)))
+      else
+        local now = h.lines(buf)
+        shuffle(now, 2, count + 1)
+        if how == "delete" then table.remove(now, h.index_of(now, h.must(lines[at], "no line"))) end
+        format(buf, now)
+      end
+      before = h.lines(buf)
+    end)
+    local row = how ~= "delete" and h.index_of(before, h.must(lines[at], "no line")) or nil
+    t.eq(h.lines(a), row and with(before, row, row, "new") or before, ("case %d: %s"):format(case, how))
+    t.eq(h.notified[1] and h.message(1), not row and ("✗ lines %d-%d: lines %d-%d aren't all in a.lua"):format(at, at, at, at) or nil)
+    h.notified = {}
+  end
+end)
+
+local TWO = {
+  "local M = {}", "function M.a(x)", "  if x then", "    return x", "  end", "end", "function M.b(y)", "  if y then", "    return y", "  end", "end", "return M"
+}
+
+t.test("a function moved up or down keeps every line's number, equal ones too", function ()
+  local swapped = vim.list_extend(vim.list_slice(TWO, 1, 1), vim.list_slice(TWO, 7, 11))
+  vim.list_extend(swapped, vim.list_slice(TWO, 2, 6))
+  vim.list_extend(swapped, { "return M", "last()" })
+  for _, move in ipairs({ "2,6move 11", "7,11move 1" }) do
+    for at = 2, 11 do
+      local a = interrupted(TWO, FIRST, ("@@ replace lines %d-%d # n\nnew\n"):format(at, at), function () vim.cmd("silent " .. move) end)
+      local row = at < 7 and at + 5 or at - 5
+      t.eq(h.lines(a), with(swapped, row, row, "new"), ("%s, line %d"):format(move, at))
+    end
+  end
+  t.eq(h.notified, {})
+end)
+
+t.test("one of several equal lines that nothing tells apart is refused", function ()
+  local a = interrupted({ "f()", "c()", "f()", "a()", "return 1" }, "@@ after line 5 # n\nlast()", "@@ replace lines 1-1 # n\nno\n@@ replace lines 3-3 # n\nno\n", function ()
+    vim.cmd("silent 1,4sort")
+  end)
+  t.eq(h.lines(a), { "a()", "c()", "f()", "f()", "return 1", "last()" })
+  t.eq(h.message(1), "✗ lines 1-1: lines 1-1 aren't all in a.lua\n✗ lines 3-3: lines 3-3 aren't all in a.lua")
+end)
+
+t.test("equal lines between ones a formatter changed keep their numbers", function ()
+  local quoted = { "f('a') {", "g('b')", "}", "f('c') {", "g('d')", "}", "f('e') {", "g('f')", "}" }
+  for _, at in ipairs({ 3, 6, 9 }) do
+    local before ---@type string[]
+    local a = interrupted(quoted, "@@ after line 9 # n\nlast()", ("@@ replace lines %d-%d # n\nnew\n"):format(at, at), function (buf)
+      before = vim.tbl_map(function (l) return (l:gsub("'", '"')) end, h.lines(buf))
+      format(buf, before)
+    end)
+    t.eq(h.lines(a), with(before, at, at, "new"))
+  end
+end)
+
+t.test("a line goes by its own text, or that of the lines next to it", function ()
+  ---@param old  string[]
+  ---@param new  string[]
+  ---@param want string by line, the one it is now, "-" for gone, ">" for between that one and the one above it
+  local function case(old, new, want)
+    local by = moved.by({ first = 0, old = old, new = new, lined = false, whole = true })
+    local out = {}
+    for row = 0, #old - 1 do
+      local first, stop = by:row(row)
+      table.insert(out, first and (first == stop and ">" or "") .. first + 1 or "-")
+    end
+    t.eq(table.concat(out, " "), want, table.concat(old, "|"))
+  end
+  case({ "f()", "a", "f()", "b" }, { "x", "f()", "a", "y", "f()", "b" }, "2 3 5 6")
+  case({ "a", "f()", "z()", "f()", "b" }, { "a", "f()", "b" }, "1 - - - 3")
+  case({ "f(4)", "f(2)", "f(2)", "f(4)" }, { "f(2)", "f(2)", "f(4)", "f(4)" }, "- - - -")
+  case({ "a", "local eps = require('eps')", "b" }, { "a", "local zeta = require('zeta')", "b" }, "1 - 3")
+  case({ "a", "f(x)", "b" }, { "a", "for i = 1, limit do print(f(x)) end", "b" }, "1 - 3")
+  case({ "a", "f(x)", "b" }, { "a", "f(x, y)", "b" }, "1 2 3")
+  case({ "a", "b", "", "c", "d" }, { "a", "p", "q", "d" }, "1 - - - 4")
+  case({ "a", "b", "", "d" }, { "a", "d" }, "1 - >2 2")
+end)
+
+t.test("a line moved and then edited in one go is still found", function ()
+  local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ replace lines 2-2 # n\nx()\n@@ replace lines 4-4 # n\nd()\n", function ()
+    vim.cmd("silent 2move 3 | silent 1delete")
+  end)
+  t.eq(h.lines(a), { "local c = 3", "x()", "d()", "return b" })
+end)
+
+t.test("a range with a line moved into it isn't replaced", function ()
+  local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ replace lines 1-2 # n\nno\n", function () vim.cmd("silent 4move 1") end)
+  t.eq(h.lines(a), { "local a = 1", "local d = 4", "local x = 1", "local c = 3", "return b" })
+  t.eq(h.message(1), "✗ lines 1-2: lines 1-2 are mixed with others in a.lua now")
+end)
+
+t.test("a block in another file closed meanwhile is refused, and the rest goes on", function ()
+  h.file("b.lua", A)
+  local a = h.open("a.lua", { "x" })
+  h.run("generate", "x", { text = "@@ replace lines 1-1 of b.lua # nnn\nlocal z = 1\n@@ after line 2 of b.lua # n\nno\n@@ after line 1 # n\nown\n", pause = 9 })
+  vim.cmd("silent bdelete! b.lua")
+  h.resume()
+  t.eq(h.lines(a), { "x", "own" })
+  t.eq(h.message(1), "✗ b.lua lines 1-1: where it was being written is gone, so the rest was left out\n✗ b.lua after line 2: line 2 isn't in b.lua")
+end)
+
+t.test("an undo tells whether the cursor's line is gone as it did then", function ()
+  ---@param steps string
+  ---@return string[]
+  local function run(steps)
+    return h.lines(interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ cursor # n\nnew\n", function ()
+      for _, step in ipairs(vim.split(steps, "|")) do
+        vim.cmd("silent " .. step)
+        vim.cmd("let &l:undolevels = &l:undolevels")
+        h.flush()
+      end
+    end, function () h.cursor(2, 0) end))
+  end
+  t.eq(run("2delete|undo"), { "local a = 1", "newlocal x = 1", "local c = 3", "local d = 4", "return b" })
+  t.eq(run("2delete|1,2delete|undo"), { "local a = 1", "new", "local c = 3", "local d = 4", "return b" })
+end)
+
+t.test("the progress marker follows its line through a format", function ()
+  local lines ---@type integer[]
+  interrupted(A, "@@ after line 2 # n\nnew", "\n", function (buf)
+    format(buf, { "", "", "local a = 1", "local x = 1", "new", "local c = 3", "local d = 4", "return a" })
+    vim.wait(400, function ()
+      lines = {}
+      for _, m in ipairs(h.extmarks(buf, -1)) do
+        if vim.inspect(m[4].virt_text):find("claude writing", 1, true) then table.insert(lines, m[2] + 1) end
+      end
+      return lines[1] == 5
+    end)
+  end)
+  t.eq(lines, { 5 })
+end)
+
+t.test("a block at the cursor gets a line of its own once the user deleted the cursor's", function ()
+  local a = interrupted(A, "@@ replace lines 5-5 # n\nreturn b", "@@ cursor # n\nnew\n", function () vim.cmd("silent 2delete") end, function () h.cursor(2) end)
+  t.eq(h.lines(a), { "local a = 1", "new", "local c = 3", "local d = 4", "return b" })
+end)
+
+t.test("the block being written goes on where it was after a format", function ()
+  local a = interrupted(A, "@@ replace lines 2-2 # n\nif x then   y( 1 )", "z()\n@@ after line 3 # n\nnew\n", function (buf)
+    format(buf, { "local a = 1", "if x then", "  y(1),", "end", "", "local c = 3", "local d = 4", "return a" })
+  end)
+  t.eq(h.lines(a), { "local a = 1", "if x then", "  y(1),", "z()", "end", "", "local c = 3", "new", "local d = 4", "return a" })
+end)
+
+t.test("the selection and the cursor stay where they are through a format", function ()
+  local first = "@@ replace lines 13-13 # n\nreturn N"
+  local now = vim.list_extend(vim.list_slice(PRETTY, 1, 12), { "return N" })
+  local a = interrupted(UGLY, first, "@@ selection # n\nnew\n", function (buf) format(buf, now) end, function () h.select(8, 10) end)
+  t.eq(h.lines(a), vim.list_extend(vim.list_slice(pretty_with(7, 11), 1, 8), { "return N" }), "selection")
+  a = interrupted(UGLY, first, "@@ cursor # n\n-\n", function (buf) format(buf, now) end, function () h.cursor(5, 13) end)
+  t.eq(h.lines(a)[4], "  return -x + 1", "cursor")
+  a = interrupted(UGLY, first, "@@ cursor # n\nnew\n", function (buf) format(buf, now) end, function () h.cursor(3) end)
+  t.eq(vim.list_slice(h.lines(a), 1, 4), { "local M = {}", "", "new", "function M.a(x)" }, "cursor on a blank line that went")
+end)
+
+t.test("blocks around deleted lines and written code keep their order through a format", function ()
+  local a = interrupted(A, "@@ replace lines 2-3 # n\n@@ after line 4 # n\nafter 4", "@@ after line 3 # n\nafter 3\n@@ after line 4 # n\nmore\n", function (buf)
+    format(buf, { "local a = 1 ", "  local d = 4", "  after 4", "return a" })
+  end)
+  t.eq(h.lines(a), { "local a = 1 ", "after 3", "  local d = 4", "  after 4", "more", "return a" })
+  t.eq(h.notified, {})
+end)
+
+t.test("another file claude writes to may be formatted, undone or reloaded meanwhile", function ()
+  ---@param meanwhile fun(b: integer)
+  ---@param want      string[]
+  local function case(meanwhile, want)
+    h.file("b.lua", UGLY)
+    interrupted({ "x" }, "@@ after line 1 of b.lua # n\none", "@@ replace lines 5-5 of b.lua # n\nnew\n", function ()
+      local b = vim.fn.bufnr("b.lua")
+      vim.api.nvim_buf_call(b, function ()
+        vim.cmd("let &l:undolevels = &l:undolevels")
+        meanwhile(b)
+      end)
+    end)
+    t.eq(h.lines(vim.fn.bufnr("b.lua")), want)
+    for _, n in ipairs(h.notified) do t.ok(n.msg:find("was reloaded", 1, true), n.msg) end
+  end
+  local pretty = pretty_with(4, 4)
+  table.insert(pretty, 2, "one")
+  local ugly = vim.deepcopy(UGLY)
+  ugly[5] = "new"
+  table.insert(ugly, 2, "one")
+  ---@param b integer
+  local function formats(b) format(b, vim.list_extend({ PRETTY[1], "one" }, PRETTY, 2)) end
+  case(formats, pretty)
+  case(function (b)
+    formats(b)
+    vim.cmd("silent undo")
+  end, ugly)
+  table.remove(ugly, 2)
+  case(function ()
+    h.file("b.lua", UGLY)
+    vim.cmd("silent edit!")
+  end, ugly)
+  case(function ()
+    h.file("b.lua", vim.list_extend({ "-- new" }, UGLY))
+    vim.cmd("silent edit!")
+  end, vim.list_extend({ "-- new" }, ugly))
+  case(function ()
+    vim.cmd("silent write")
+    h.file("b.lua", vim.list_extend({ "-- new", "-- newer" }, UGLY))
+    vim.cmd("silent checktime")
+  end, vim.list_extend({ "-- new", "-- newer" }, ugly))
 end)

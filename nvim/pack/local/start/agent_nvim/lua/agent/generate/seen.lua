@@ -55,13 +55,8 @@ end
 ---@param new string[]
 ---@return table<integer, integer> rows 0-based in `new`, by 1-based line of `old`
 local function kept(old, new)
-  local rows, line, by = {}, 1, -1
-  for _, h in ipairs(util.diff(old, new)) do
-    local above = h[2] == 0 and h[1] or h[1] - 1
-    for l = line, above do rows[l] = l + by end
-    line, by = above + h[2] + 1, by + h[4] - h[2]
-  end
-  for l = line, #old do rows[l] = l + by end
+  local rows = {}
+  for was, is in util.same(util.diff(old, new), #old) do rows[was] = is - 1 end
   return rows
 end
 
