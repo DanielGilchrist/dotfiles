@@ -73,6 +73,16 @@ claude/*
 !claude/settings.json
 !claude/statusline-fish-tide.sh
 
+gemini/*
+!gemini/config/
+gemini/config/*
+!gemini/config/AGENTS.md
+!gemini/config/config.json
+!gemini/config/mcp_config.json
+!gemini/antigravity-cli/
+gemini/antigravity-cli/*
+!gemini/antigravity-cli/settings.json
+
 # Misc
 arkrc
 micro/

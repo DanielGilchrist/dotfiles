@@ -1,0 +1,16 @@
+{
+  "model": "Gemini Helium (High)",
+  "permissions": {
+    "allow": [
+      "command(*)",
+      "read_file(/Users/daniel/repos/**)",
+      "write_file(/Users/daniel/repos/**)",
+      "read_file(/Users/daniel/worktrees/**)",
+      "write_file(/Users/daniel/worktrees/**)",
+      "read_file(/Users/daniel/.local/share/mise/installs/**)"
+    ]
+  },
+  "trustedWorkspaces": [
+    "/Users/daniel/repos/DanielGilchrist/agent"
+  ]
+}

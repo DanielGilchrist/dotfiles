@@ -199,6 +199,18 @@ else
   echo "~/.claude symlink already exists."
 fi
 
+if [ ! -L "$HOME/.gemini" ]; then
+  if [ -d "$HOME/.gemini" ]; then
+    echo "Moving existing ~/.gemini contents to $CONFIG_DIR/gemini..."
+    cp -rn "$HOME/.gemini/." "$CONFIG_DIR/gemini/" 2>/dev/null
+    rm -rf "$HOME/.gemini"
+  fi
+  echo "Symlinking ~/.gemini -> $CONFIG_DIR/gemini..."
+  ln -s "$CONFIG_DIR/gemini" "$HOME/.gemini"
+else
+  echo "~/.gemini symlink already exists."
+fi
+
 echo
 echo "Installation complete!"
 echo "Start a new terminal session to use fish shell."

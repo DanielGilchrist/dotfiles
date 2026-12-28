@@ -44,3 +44,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 _if_installed "$PERSONAL_DIR/thefug/target/release/thefug" init fish | source
 _if_installed "$PERSONAL_DIR/tanda_cli/bin/tanda_cli" completions fish | source
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "/Users/daniel/.local/bin" $PATH
+
+# opencode
+fish_add_path /Users/daniel/.opencode/bin
