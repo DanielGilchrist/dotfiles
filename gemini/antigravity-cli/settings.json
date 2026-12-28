@@ -1,5 +1,5 @@
 {
-  "model": "Gemini Helium (High)",
+  "model": "Gemini Neon (Medium)",
   "permissions": {
     "allow": [
       "command(*)",
