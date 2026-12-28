@@ -33,6 +33,7 @@ data
 
 # opencode
 opencode/AGENTS_LOCAL.md
+opencode/service.json
 
 # zed
 conversations/

@@ -156,13 +156,6 @@
     "~/worktrees"
   ],
   "mcpServers": {
-    "circleci": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@circleci/mcp-server-circleci@latest"
-      ]
-    },
     "sentry-server": {
       "type": "http",
       "url": "https://mcp.sentry.dev/mcp"

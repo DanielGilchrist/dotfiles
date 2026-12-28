@@ -1,90 +1,36 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "opencode-claude-auth"
-  ],
   "instructions": [
     "~/.config/opencode/AGENTS_LOCAL.md"
   ],
   "mcp": {
-    "linear": {
-      "type": "local",
-      "command": [
-        "npx",
-        "-y",
-        "mcp-remote",
-        "https://mcp.linear.app/sse"
-      ],
-      "enabled": true
-    },
-    "circleci": {
-      "type": "local",
-      "command": [
-        "npx",
-        "-y",
-        "@circleci/mcp-server-circleci@latest"
-      ],
-      "enabled": true
+    "servers": {
+      "linear": {
+        "type": "remote",
+        "url": "https://mcp.linear.app/mcp"
+      }
     }
   },
-  "permission": {
-    "edit": "allow",
-    "webfetch": "ask",
-    "external_directory": {
-      "~/repos/**": "allow",
-      "~/.local/share/mise/installs/**": "allow",
-      "~/worktrees/**": "allow"
+  "permissions": [
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "allow"
     },
-    "bash": {
-      "*": "ask",
-      "git status*": "allow",
-      "git log*": "allow",
-      "git show*": "allow",
-      "git diff*": "allow",
-      "git blame*": "allow",
-      "git shortlog*": "allow",
-      "git worktree*": "allow",
-      "git fetch*": "allow",
-      "git branch*": "allow",
-      "git add*": "allow",
-      "git commit*": "allow",
-      "rg*": "allow",
-      "ls*": "allow",
-      "grep*": "allow",
-      "find*": "allow",
-      "fd*": "allow",
-      "sed*": "allow",
-      "cat*": "allow",
-      "head*": "allow",
-      "tail*": "allow",
-      "pwd": "allow",
-      "cd*": "allow",
-      "mkdir*": "allow",
-      "uniq*": "allow",
-      "echo*": "allow",
-      "bundle exec srb tc*": "allow",
-      "yarn test*": "allow",
-      "npm test*": "allow",
-      "awk*": "allow",
-      "wc*": "allow",
-      "sort*": "allow",
-      "xargs*": "allow",
-      "bin/dev*": "allow",
-      "cargo*": "allow",
-      "crystal*": "allow",
-      "bundle*": "allow",
-      "bun*": "allow",
-      "gh issue view*": "allow",
-      "gh issue list*": "allow",
-      "gh repo view*": "allow",
-      "gh pr view*": "allow",
-      "gh pr create*": "allow",
-      "gh pr list*": "allow",
-      "gh pr diff*": "allow",
-      "gh search*": "allow",
-      "gh release view*": "allow",
-      "gh release list*": "allow",
-      "which*": "allow"
+    {
+      "action": "external_directory",
+      "resource": "~/repos/**",
+      "effect": "allow"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.local/share/mise/installs/**",
+      "effect": "allow"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/worktrees/**",
+      "effect": "allow"
     }
-  }
+  ]
 }
