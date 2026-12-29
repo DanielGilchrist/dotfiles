@@ -48,7 +48,7 @@ cwd = "{path}"
 # Repos the `p` picker and the `n` form offer beyond the ones shown: each
 # entry is a repo or a directory of repos.
 [repos]
-dirs = ["~/repos/TandaHQ", "~/repos/DanielGilchrist"]
+dirs = ["~/repos"]
 
 # How Claude Code is launched. Without these it uses its own settings.
 [harness.claude]
