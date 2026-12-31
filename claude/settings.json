@@ -99,7 +99,12 @@
       "WebSearch"
     ],
     "deny": [],
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "additionalDirectories": [
+      "~/repos",
+      "~/worktrees",
+      "~/.local/share/mise/installs"
+    ]
   },
   "enabledPlugins": {
     "developer-tooling@tanda-plugins": true
@@ -150,11 +155,6 @@
   "idleCompaction": false,
   "skipAutoPermissionPrompt": true,
   "defaultMode": "acceptEdits",
-  "additionalDirectories": [
-    "~/repos",
-    "~/.local/share/mise/installs",
-    "~/worktrees"
-  ],
   "mcpServers": {
     "sentry-server": {
       "type": "http",
